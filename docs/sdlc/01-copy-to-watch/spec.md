@@ -49,13 +49,13 @@ Terms are in [the glossary](../../product/glossary.md).
 
 - **C1** I pick albums, tracks, episodes and books. The app shows the count, the size to copy, and the free space left afterwards.
 - **C2** Picks that do not fit: Copy is off and the app says by how much. Nothing is copied.
-- **C3** Files the watch cannot play (FLAC, WMA, OGG, Opus, ALAC) are converted during the copy. Tags and cover art are kept. The originals are not touched and no temporary file is left behind.
+- **C3** Files the watch cannot play (FLAC, WMA, OGG, Opus, ALAC) are converted during the copy. Tags and cover art are kept. The originals are not touched and no temporary file is left behind. A file that cannot be converted fails alone with a reason I can read (for example "the file has no audio in it"), and the rest still copies.
 - **C4** Each file lands in the watch folder for its kind and is tagged so the watch files it under that kind ⟨probe⟩. Names are made safe for the watch.
 - **C5** Nothing on the watch is ever overwritten. Copying the same pick twice copies nothing the second time and says "already on the watch".
 - **C6** Every file is checked on the watch after it is sent. A file that is missing or the wrong size is cleaned up and reported as failed.
 - **C7** Progress shows each item as waiting, converting, copying, checking, done or failed, plus the total. Cancel stops after the current file and leaves the rest as it was.
 - **C8** If the copy breaks part-way (unplugged, watch stops answering), the finished files stay. The app says "7 of 9 copied", lists the failed ones with the reason, and Retry copies only those.
-- **C9** After a copy the app says to unplug the watch so it can index the new files. The copied items show as on the watch.
+- **C9** After a copy that finished or was cancelled, the app says to unplug the watch so it can index the new files. After a copy that broke part-way it offers Retry first, and says it once the retry has finished. The copied items show as on the watch.
 - **C10** The app warns before a copy that takes the watch past 500 audio files ⟨probe⟩.
 
 ### Platform and look

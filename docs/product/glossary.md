@@ -20,6 +20,10 @@ _Avoid_: sync, transfer, upload, send
 Stored on the watch right now.
 _Avoid_: synced, transferred, downloaded
 
+**Simulated watch**:
+A folder on the computer that stands in for the watch, for trying the app and for tests. The page marks it as simulated.
+_Avoid_: fake watch, mock, virtual watch
+
 ## Kinds
 
 **Kind**:
