@@ -37,5 +37,13 @@ jobs:
         run: |
           brew install ffmpeg
           ffmpeg -version
+      # The browser tests drive Google Chrome, which GitHub's Linux and macOS
+      # machines come with; they fail, never skip, without a browser.
+      - name: Google Chrome (Linux)
+        if: runner.os == 'Linux'
+        run: google-chrome --version
+      - name: Google Chrome (macOS)
+        if: runner.os == 'macOS'
+        run: '"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version'
       - name: make check
         run: make check

@@ -13,7 +13,7 @@ Target watches: tactix 8, and anything from the fēnix 8 generation on. It handl
 
 ## Build and run
 
-Needs Rust 1.90 or newer (cargo). Building and checking also need ffmpeg (`apt install ffmpeg`, `brew install ffmpeg`): the tests convert audio with it.
+Needs Rust 1.90 or newer (cargo). Checking also needs ffmpeg (`apt install ffmpeg`, `brew install ffmpeg`): the tests convert audio with it. And it needs Chromium or Google Chrome: the browser tests drive the page in a headless browser. They find Google Chrome or Chromium in the usual places; name another one with `GMM_CHROME=<path to the browser program>`.
 
 ```sh
 make check            # format check, lint, tests

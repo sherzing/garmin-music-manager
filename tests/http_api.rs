@@ -49,6 +49,26 @@ async fn the_root_serves_the_ui_page_as_html() {
     assert!(body.contains("garmin-music-manager"));
 }
 
+#[tokio::test]
+async fn the_pages_stylesheet_and_script_are_served_with_their_content_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), "");
+    let app = app_from(&config);
+
+    let (_, _, page) = get(&app, "/").await;
+    let (css_status, css_type, css) = get(&app, "/style.css").await;
+    let (js_status, js_type, js) = get(&app, "/app.js").await;
+
+    assert!(page.contains(r#"href="/style.css""#), "{page}");
+    assert!(page.contains(r#"src="/app.js""#), "{page}");
+    assert_eq!(css_status, StatusCode::OK);
+    assert!(css_type.unwrap().starts_with("text/css"));
+    assert!(css.contains("--accent"), "{css}");
+    assert_eq!(js_status, StatusCode::OK);
+    assert!(js_type.unwrap().starts_with("text/javascript"));
+    assert!(js.contains("/api/status"), "{js}");
+}
+
 fn json(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap()
 }

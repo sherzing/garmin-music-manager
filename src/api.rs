@@ -21,8 +21,16 @@ use crate::store::{Kept, Listening, Store};
 use crate::watch::WatchFile;
 use crate::watch::keeper::{Keeper, Seen};
 
-/// The placeholder page, embedded in the program.
+/// The UI: plain files in `ui/`, embedded in the program at build time, so
+/// it runs with no network and no build step.
 const UI_PAGE: &str = include_str!("../ui/index.html");
+const UI_STYLE: &str = include_str!("../ui/style.css");
+const UI_SCRIPT: &str = include_str!("../ui/app.js");
+
+/// One embedded UI file with its content type.
+fn ui_file(content_type: &'static str, body: &'static str) -> Response {
+    ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
+}
 
 pub(crate) struct AppState {
     pub config: LoadedConfig,
@@ -36,6 +44,14 @@ pub(crate) struct AppState {
 pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
     Router::new()
         .route("/", get(|| async { Html(UI_PAGE) }))
+        .route(
+            "/style.css",
+            get(|| async { ui_file("text/css; charset=utf-8", UI_STYLE) }),
+        )
+        .route(
+            "/app.js",
+            get(|| async { ui_file("text/javascript; charset=utf-8", UI_SCRIPT) }),
+        )
         .route("/api/status", get(status))
         .route("/api/library", get(library_units))
         .route("/api/library/album", get(album))

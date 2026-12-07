@@ -1,0 +1,381 @@
+//! The browser seam: the real program, started in this process over a
+//! fixture library and a simulated watch whose switches the test holds, and
+//! a real headless Chromium pointed at it. Each test gets its own app, its
+//! own browser and its own page.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use chromiumoxide::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType};
+use chromiumoxide::handler::viewport::Viewport;
+use chromiumoxide::{Browser, BrowserConfig, Page};
+use futures_util::StreamExt;
+use garmin_music_manager::App;
+use garmin_music_manager::watch::simulated::SimulatedWatch;
+
+use crate::common;
+
+/// The environment variable that names the browser to use.
+pub const BROWSER_VARIABLE: &str = "GMM_CHROME";
+
+/// The Chromium or Chrome to drive: `GMM_CHROME` first, then the usual
+/// places on Linux and macOS. Panics, naming the variable, when there is
+/// none: the browser tests fail, never skip, without a browser.
+pub fn find_browser() -> PathBuf {
+    if let Some(path) = std::env::var_os(BROWSER_VARIABLE) {
+        let path = PathBuf::from(path);
+        assert!(
+            path.exists(),
+            "{BROWSER_VARIABLE} names {}, which does not exist",
+            path.display()
+        );
+        return path;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // A Chromium that Playwright downloaded, newest first.
+    if let Some(home) = std::env::var_os("HOME") {
+        for cache in [".cache/ms-playwright", "Library/Caches/ms-playwright"] {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(Path::new(&home).join(cache))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("chromium-"))
+                })
+                .collect();
+            found.sort();
+            for folder in found.into_iter().rev() {
+                candidates.push(folder.join("chrome-linux64/chrome"));
+                candidates.push(folder.join("chrome-linux/chrome"));
+                candidates.push(folder.join("chrome-mac/Chromium.app/Contents/MacOS/Chromium"));
+                candidates
+                    .push(folder.join("chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium"));
+            }
+        }
+    }
+    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+    candidates.push("/Applications/Chromium.app/Contents/MacOS/Chromium".into());
+    if let Some(path) = std::env::var_os("PATH") {
+        for folder in std::env::split_paths(&path) {
+            for name in [
+                "google-chrome",
+                "google-chrome-stable",
+                "chromium",
+                "chromium-browser",
+            ] {
+                candidates.push(folder.join(name));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "the browser tests need Chromium or Google Chrome, and none was found. \
+                 Install one, or name it with {BROWSER_VARIABLE}=<path to the browser program>"
+            )
+        })
+}
+
+/// Writes the dotfile's text, given the test's temp folder.
+pub type MakeConfig = Box<dyn FnOnce(&Path) -> String>;
+
+/// What a test starts with.
+pub struct Setup {
+    /// The dotfile's text, given the test's temp folder; `None` writes no
+    /// dotfile at all.
+    pub config: Option<MakeConfig>,
+    /// Whether the simulated watch is plugged in at the start.
+    pub plugged_in: bool,
+    /// Audio files on the watch at the start, put there by "another tool":
+    /// (path on the watch, fixture name).
+    pub on_watch: Vec<(&'static str, &'static str)>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for Setup {
+    /// The filter library (see `common::filter_library`), a watch that is
+    /// plugged in and holds the album's first track, the tagged episode and
+    /// a file that is not in the library, in a 1440x900 window.
+    fn default() -> Setup {
+        Setup {
+            config: Some(Box::new(common::filter_library)),
+            plugged_in: true,
+            on_watch: vec![
+                ("Music/Band/First Light/morning.mp3", "morning.mp3"),
+                ("Music/Other/mixtape.ogg", "untagged.ogg"),
+                ("Podcasts/Show/episode.mp3", "episode.mp3"),
+            ],
+            width: 1440,
+            height: 900,
+        }
+    }
+}
+
+/// The app and the browser page on it.
+pub struct Ui {
+    pub page: Page,
+    pub watch: SimulatedWatch,
+    /// The app's listening state and copy record.
+    pub store: std::sync::Arc<garmin_music_manager::store::Store>,
+    pub dir: tempfile::TempDir,
+    browser: Browser,
+    browser_events: tokio::task::JoinHandle<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+/// Collects errors the page throws or logs, so a test can say there were
+/// none.
+const ERROR_TRAP: &str = r#"
+window.__errors = [];
+window.addEventListener('error', e => window.__errors.push(String(e.message)));
+window.addEventListener('unhandledrejection', e => window.__errors.push('rejected: ' + String(e.reason)));
+const __consoleError = console.error;
+console.error = (...a) => { window.__errors.push(a.map(String).join(' ')); __consoleError(...a); };
+"#;
+
+impl Ui {
+    /// Starts the app and a browser, and opens the page.
+    pub async fn open(setup: Setup) -> Ui {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        // The app listens on a free port of this computer only.
+        if let Some(make) = setup.config {
+            let config = make(dir.path());
+            let config = format!("{config}\n[server]\naddress = \"127.0.0.1\"\nport = 0\n");
+            std::fs::write(&config_path, config).unwrap();
+        }
+        let watch = SimulatedWatch::new(&dir.path().join("watch")).unwrap();
+        for (path, fixture) in &setup.on_watch {
+            common::put(watch.folder(), path, fixture);
+        }
+        if !setup.plugged_in {
+            watch.unplug();
+        }
+        let app = App::with_timing(
+            &config_path,
+            watch.clone(),
+            common::places(dir.path()),
+            common::fast_watch_timing(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = app.router();
+        let store = app.store();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let config = BrowserConfig::builder()
+            .chrome_executable(find_browser())
+            .new_headless_mode()
+            // The tests only ever open our own local page; on some Linux
+            // set-ups (AppArmor) Chromium's sandbox cannot start at all.
+            .no_sandbox()
+            .user_data_dir(dir.path().join("browser"))
+            .window_size(setup.width, setup.height)
+            .viewport(Viewport {
+                width: setup.width,
+                height: setup.height,
+                device_scale_factor: Some(1.0),
+                emulating_mobile: false,
+                is_landscape: setup.width > setup.height,
+                has_touch: false,
+            })
+            .launch_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let (browser, mut handler) = Browser::launch(config)
+            .await
+            .unwrap_or_else(|e| panic!("cannot start the browser: {e}"));
+        let browser_events = tokio::spawn(async move { while handler.next().await.is_some() {} });
+        let page = browser.new_page("about:blank").await.unwrap();
+        page.add_init_script(ERROR_TRAP).await.unwrap();
+        page.goto(format!("http://{address}/")).await.unwrap();
+        Ui {
+            page,
+            watch,
+            store,
+            dir,
+            browser,
+            browser_events,
+            server,
+        }
+    }
+
+    /// The value of a JavaScript expression on the page.
+    pub async fn eval<T: serde::de::DeserializeOwned>(&self, expression: &str) -> T {
+        self.page
+            .evaluate(expression)
+            .await
+            .unwrap_or_else(|e| panic!("cannot evaluate {expression}: {e}"))
+            .into_value()
+            .unwrap_or_else(|e| panic!("{expression} gave an unexpected value: {e}"))
+    }
+
+    /// The visible text of the first element `selector` names, or "" when
+    /// there is none.
+    pub async fn text(&self, selector: &str) -> String {
+        self.eval(&format!(
+            "(document.querySelector({}) || {{innerText: ''}}).innerText",
+            js_string(selector)
+        ))
+        .await
+    }
+
+    /// Waits until the JavaScript condition `condition` holds, checking
+    /// every 50 ms, for at most `limit`. Panics naming `what` and showing
+    /// the page's text when it does not.
+    pub async fn wait_until(&self, what: &str, condition: &str, limit: Duration) {
+        let started = Instant::now();
+        loop {
+            let holds: bool = self
+                .page
+                .evaluate(format!("!!({condition})"))
+                .await
+                .ok()
+                .and_then(|r| r.into_value().ok())
+                .unwrap_or(false);
+            if holds {
+                return;
+            }
+            if started.elapsed() > limit {
+                let text = self.text("body").await;
+                panic!("not within {limit:?}: {what}\n--- the page says:\n{text}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Waits up to 10 s until the text of `selector` contains `text`.
+    pub async fn wait_for_text(&self, selector: &str, text: &str) {
+        self.wait_until(
+            &format!("{selector} shows {text:?}"),
+            &format!(
+                "(document.querySelector({}) || {{innerText: ''}}).innerText.includes({})",
+                js_string(selector),
+                js_string(text)
+            ),
+            Duration::from_secs(10),
+        )
+        .await;
+    }
+
+    /// Clicks the first element `selector` names, as a mouse would.
+    pub async fn click(&self, selector: &str) {
+        self.page
+            .find_element(selector)
+            .await
+            .unwrap_or_else(|e| panic!("no {selector} to click: {e}"))
+            .click()
+            .await
+            .unwrap();
+    }
+
+    /// Clicks the button whose text is `text` inside `scope`.
+    pub async fn click_button(&self, scope: &str, text: &str) {
+        let found: bool = self
+            .eval(&format!(
+                "(() => {{ const b = [...document.querySelectorAll({} + ' button')]
+                     .find(b => b.innerText.trim() === {});
+                   if (!b) return false; b.setAttribute('data-test-click', '1'); return true; }})()",
+                js_string(scope),
+                js_string(text)
+            ))
+            .await;
+        assert!(found, "no button {text:?} in {scope}");
+        self.click("[data-test-click]").await;
+        let _: bool = self
+            .eval("(() => { document.querySelectorAll('[data-test-click]').forEach(b => b.removeAttribute('data-test-click')); return true; })()")
+            .await;
+    }
+
+    /// Types `text` into the page as a keyboard would, into what has focus.
+    pub async fn type_text(&self, text: &str) {
+        for c in text.chars() {
+            self.key(&c.to_string(), Some(&c.to_string())).await;
+        }
+    }
+
+    /// Presses one key, such as "Escape" or "/", on what has focus.
+    pub async fn press(&self, key: &str) {
+        let text = match key {
+            // Enter types a carriage return, which is what activates a button.
+            "Enter" => Some("\r"),
+            _ => (key.chars().count() == 1).then_some(key),
+        };
+        self.key(key, text).await;
+    }
+
+    async fn key(&self, key: &str, text: Option<&str>) {
+        let code = match key {
+            "Escape" => Some(27),
+            "Enter" => Some(13),
+            "Tab" => Some(9),
+            " " => Some(32),
+            _ => None,
+        };
+        let mut down = DispatchKeyEventParams::builder()
+            .r#type(if text.is_some() {
+                DispatchKeyEventType::KeyDown
+            } else {
+                DispatchKeyEventType::RawKeyDown
+            })
+            .key(key);
+        let mut up = DispatchKeyEventParams::builder()
+            .r#type(DispatchKeyEventType::KeyUp)
+            .key(key);
+        if let Some(code) = code {
+            down = down
+                .windows_virtual_key_code(code)
+                .native_virtual_key_code(code);
+            up = up
+                .windows_virtual_key_code(code)
+                .native_virtual_key_code(code);
+        }
+        if let Some(text) = text {
+            down = down.text(text);
+        }
+        self.page.execute(down.build().unwrap()).await.unwrap();
+        self.page.execute(up.build().unwrap()).await.unwrap();
+    }
+
+    /// Saves a PNG of the page as it is now.
+    pub async fn screenshot(&self, path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let png = self
+            .page
+            .screenshot(
+                chromiumoxide::page::ScreenshotParams::builder()
+                    .format(
+                        chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat::Png,
+                    )
+                    .build(),
+            )
+            .await
+            .unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+
+    /// Closes the browser and the app, after checking the page threw and
+    /// logged no errors.
+    pub async fn close(mut self) {
+        let errors: Vec<String> = self.eval("window.__errors || []").await;
+        self.browser.close().await.ok();
+        self.browser.wait().await.ok();
+        self.browser_events.abort();
+        self.server.abort();
+        assert!(errors.is_empty(), "the page had errors: {errors:?}");
+    }
+}
+
+/// `text` as a JavaScript string literal.
+pub fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap()
+}

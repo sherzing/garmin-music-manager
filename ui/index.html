@@ -4,14 +4,23 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>garmin-music-manager</title>
-<style>
-  body { margin: 0; padding: 2rem; background: #111; color: #ddd; font: 14px/1.5 ui-monospace, Menlo, monospace; }
-  h1 { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: #888; font-weight: normal; }
-</style>
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<h1>garmin-music-manager</h1>
-<p>The app is running. The watch and the library appear here in a later build.</p>
-<p>Status as JSON: <a href="/api/status" style="color:#8ab">/api/status</a></p>
+<div class="A" id="app">
+  <section class="panel" id="watch" aria-label="Watch"></section>
+  <section class="panel quiet" id="library" aria-label="Library">
+    <div id="libnotes"></div>
+    <div class="search"><label for="q">search</label>
+      <input id="q" type="search" autocomplete="off" spellcheck="false" placeholder="title, artist, show, author"><kbd>/</kbd></div>
+    <div class="filters" id="filters"></div>
+    <hr class="sep">
+    <p class="label" id="shown">Library</p>
+    <div id="list" class="list" role="list"></div>
+    <div id="more" aria-hidden="true"></div>
+    <div class="tray" id="tray" aria-label="Copy tray"></div>
+  </section>
+</div>
+<script src="/app.js"></script>
 </body>
 </html>
