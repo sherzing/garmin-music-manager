@@ -1,0 +1,129 @@
+//! The name guard. The probe only ever creates files named
+//! `gmm-probe-<YYYYMMDD>-<HHMMSS>-<tag>.<ext>` and only ever deletes objects whose name passes
+//! [`is_probe_name`]. Uploads take a [`ProbeName`], which can only be built here, so no other
+//! name can reach the watch.
+
+use std::fmt;
+
+pub const PREFIX: &str = "gmm-probe-";
+
+/// A file name the probe is allowed to create. Built only by [`ProbeName::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeName(String);
+
+impl ProbeName {
+    /// `tag` is restricted to `[a-z0-9-]` and `ext` to `[a-z0-9]`, so the name stays plain ASCII.
+    pub fn new(stamp: &str, tag: &str, ext: &str) -> Self {
+        assert!(is_stamp(stamp), "stamp must be YYYYMMDD-HHMMSS");
+        assert!(
+            !tag.is_empty()
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "tag must be [a-z0-9-]+"
+        );
+        assert!(
+            !ext.is_empty()
+                && ext
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
+            "ext must be [a-z0-9]+"
+        );
+        let name = format!("{PREFIX}{stamp}-{tag}.{ext}");
+        debug_assert!(is_probe_name(&name));
+        ProbeName(name)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ProbeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The current local time as `YYYYMMDD-HHMMSS`.
+pub fn stamp_now() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+fn is_stamp(s: &str) -> bool {
+    is_stamp_bytes(s.as_bytes())
+}
+
+fn is_stamp_bytes(b: &[u8]) -> bool {
+    b.len() == 15
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'-'
+        && b[9..].iter().all(u8::is_ascii_digit)
+}
+
+/// True only for names the probe could have created: `gmm-probe-` followed by a
+/// `YYYYMMDD-HHMMSS` timestamp. Everything else on the watch is off limits for deletion.
+pub fn is_probe_name(name: &str) -> bool {
+    match name.strip_prefix(PREFIX) {
+        // Bytes, not str slicing: a non-ASCII name must be refused, not panic.
+        Some(rest) => {
+            let b = rest.as_bytes();
+            b.len() > 15 && is_stamp_bytes(&b[..15]) && b[15] == b'-'
+        }
+        None => false,
+    }
+}
+
+/// The last path component of `path` (`Music/x.mp3` -> `x.mp3`).
+pub fn leaf(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_names_pass_the_guard() {
+        let n = ProbeName::new("20261207-101500", "write", "mp3");
+        assert_eq!(n.as_str(), "gmm-probe-20261207-101500-write.mp3");
+        assert!(is_probe_name(n.as_str()));
+    }
+
+    #[test]
+    fn the_guard_refuses_everything_else() {
+        for bad in [
+            "song.mp3",
+            "GarminDevice.xml",
+            "gmm-probe.mp3",
+            "gmm-probe-.mp3",
+            "gmm-probe-x.mp3",
+            "gmm-probe-2026120-101500-a.mp3",
+            "gmm-probe-20261207-10150-a.mp3",
+            "gmm-probe-20261207-101500.mp3",
+            "GMM-PROBE-20261207-101500-a.mp3",
+            " gmm-probe-20261207-101500-a.mp3",
+            "Music",
+            "",
+            "gmm-probe-2026120\u{e9}-101500-a.mp3",
+            "gmm-probe-\u{1f3b5}\u{1f3b5}\u{1f3b5}\u{1f3b5}-a.mp3",
+        ] {
+            assert!(!is_probe_name(bad), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn leaf_takes_the_last_component() {
+        assert_eq!(leaf("Music/gmm-probe-x.mp3"), "gmm-probe-x.mp3");
+        assert_eq!(leaf("a.mp3"), "a.mp3");
+    }
+
+    #[test]
+    #[should_panic]
+    fn odd_tags_cannot_be_built() {
+        let _ = ProbeName::new("20261207-101500", "../Music", "mp3");
+    }
+}

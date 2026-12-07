@@ -1,0 +1,161 @@
+//! gmm-probe: a throwaway probe that runs the real-watch checks from
+//! docs/sdlc/01-copy-to-watch/research.md ("Needs the real device") over mtp-rs.
+//! See probe/README.md for the order to run the commands in.
+
+mod audio;
+mod identify;
+mod identity;
+mod info;
+mod look;
+mod names;
+mod props;
+mod snapshot;
+mod transfer;
+mod watch;
+mod writes;
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "gmm-probe",
+    about = "Probe a Garmin music watch over MTP (spike, throwaway)"
+)]
+struct Cli {
+    /// Seconds mtp-rs waits on one USB transfer. A send may take this plus 1 s per 4 MiB to be answered.
+    #[arg(long, global = true, default_value_t = 120)]
+    timeout_secs: u64,
+    /// Use a virtual watch (a folder on disk) instead of USB. Default folder: probe/out/virtual-watch.
+    #[arg(long = "virtual", global = true)]
+    virtual_watch: bool,
+    /// Folder for the virtual watch (implies --virtual).
+    #[arg(long, global = true)]
+    virtual_dir: Option<PathBuf>,
+    /// Do not let mtp-rs list folders with GetObjectPropList (use one GetObjectInfo per object).
+    #[arg(long, global = true)]
+    no_prop_list: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// USB identity of vendor-091e devices, interface strings, and whether another program holds the watch.
+    Identify,
+    /// Model, firmware, operations, events, object properties per audio format (0xDC91?), storages.
+    Info,
+    /// Root listing, GARMIN/ names (one level), and every other folder in full with sizes and dates.
+    Tree {
+        /// Walk again with the GetObjectPropList listing path toggled and compare.
+        #[arg(long)]
+        compare: bool,
+    },
+    /// The media folders declared in GARMIN/GarminDevice.xml (nothing else from that file is shown).
+    MediaFolders,
+    /// Send one gmm-probe-* MP3, list it, compare size, read it back, time the watch's answer.
+    WriteTest {
+        /// Folder to send into (must exist; never created).
+        #[arg(long, default_value = "Music")]
+        folder: String,
+        /// Send a file of about this many MiB instead of a 5 s tone (for check 14: try 100 and 1024).
+        #[arg(long)]
+        size_mb: Option<u64>,
+    },
+    /// Delete gmm-probe-* files. Refuses any other name.
+    DeleteTest {
+        /// Paths like Music/gmm-probe-20261207-101500-write.mp3
+        paths: Vec<String>,
+        /// Delete every gmm-probe-* file in Music/, Podcasts/ and Audiobooks/.
+        #[arg(long)]
+        all_probe_files: bool,
+    },
+    /// Free and total space as the watch reports it.
+    Space,
+    /// Send four tagged MP3s for the category rule (research check 5).
+    CategoryTest {
+        /// Also send case E: an .m4b with no genre into Music/.
+        #[arg(long)]
+        with_m4b: bool,
+    },
+    /// Send the same gmm-probe-* path twice (research check 9). Can burn that name on the watch.
+    OverwriteTest {
+        /// Required: you accept that this one throwaway name may stay unusable until a factory reset.
+        #[arg(long)]
+        yes_burn_a_name: bool,
+        /// Delete the first copy before sending the second (the "remembered name" variant).
+        #[arg(long)]
+        after_delete: bool,
+        #[arg(long, default_value = "Music")]
+        folder: String,
+    },
+    /// All readable properties of every audio file, to probe/out/snapshot-*.json (git-ignored).
+    Snapshot {
+        /// A word to put in the file name, e.g. before or after.
+        #[arg(long)]
+        label: Option<String>,
+        /// Only these root folders (default: every root folder except GARMIN).
+        #[arg(long = "root")]
+        roots: Vec<String>,
+    },
+    /// Compare two snapshots.
+    Diff { before: PathBuf, after: PathBuf },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let virtual_dir = match (cli.virtual_dir, cli.virtual_watch) {
+        (Some(d), _) => Some(d),
+        (None, true) => Some(watch::default_virtual_dir()),
+        (None, false) => None,
+    };
+    let opts = watch::Opts {
+        timeout: Duration::from_secs(cli.timeout_secs),
+        virtual_dir,
+        use_prop_list: !cli.no_prop_list,
+    };
+    if opts.virtual_dir.is_some() && matches!(cli.cmd, Cmd::Identify) {
+        eprintln!("identify looks at real USB devices only; it has no virtual mode");
+        return ExitCode::from(1);
+    }
+    let started = std::time::Instant::now();
+    let result: anyhow::Result<()> = match &cli.cmd {
+        Cmd::Identify => identify::run(),
+        Cmd::Info => info::run(&opts).await,
+        Cmd::Tree { compare } => look::tree(&opts, *compare).await,
+        Cmd::MediaFolders => look::media_folders(&opts).await,
+        Cmd::WriteTest { folder, size_mb } => writes::write_test(&opts, folder, *size_mb).await,
+        Cmd::DeleteTest {
+            paths,
+            all_probe_files,
+        } => writes::delete_test(&opts, paths, *all_probe_files).await,
+        Cmd::Space => look::space(&opts).await,
+        Cmd::CategoryTest { with_m4b } => writes::category_test(&opts, *with_m4b).await,
+        Cmd::OverwriteTest {
+            yes_burn_a_name,
+            after_delete,
+            folder,
+        } => writes::overwrite_test(&opts, folder, *after_delete, *yes_burn_a_name).await,
+        Cmd::Snapshot { label, roots } => snapshot::snapshot(&opts, label.as_deref(), roots)
+            .await
+            .map(|_| ()),
+        Cmd::Diff { before, after } => snapshot::diff(before, after),
+    };
+    println!("  [{:>10}] total", watch::secs(started.elapsed()));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!();
+            if e.downcast_ref::<transfer::GuardRefusal>().is_some() {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            } else {
+                eprintln!("error: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    }
+}

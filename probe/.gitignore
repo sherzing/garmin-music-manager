@@ -1,0 +1,3 @@
+target/
+# Snapshots hold the names of someone's private audio; the virtual watch lives here too.
+out/
