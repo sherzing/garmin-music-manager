@@ -102,10 +102,15 @@ async fn a_copy_runs_to_the_end_and_its_items_then_show_as_on_the_watch() {
         finished["unplug"],
         "Unplug the watch so it can index the new files."
     );
-    // 1472 + 1472 + 3384
+    // 1472 + 1472 for the music, and the book's file as it arrived: it
+    // carries the kind tag.
+    let book = std::fs::metadata(dir.path().join("watch/Audiobooks/Fixture Book/01.m4b"))
+        .unwrap()
+        .len();
+    let sent = 1472 + 1472 + book;
     assert_eq!(
         finished["totals"],
-        json!({ "files": 3, "files_done": 3, "bytes": 6328, "bytes_done": 6328 })
+        json!({ "files": 3, "files_done": 3, "bytes": sent, "bytes_done": sent })
     );
     assert_eq!(finished["items"][0]["step"], "done");
     assert_eq!(
@@ -329,5 +334,97 @@ async fn without_a_watch_or_with_an_unknown_id_nothing_is_planned_or_copied() {
     assert_eq!(
         unknown["error"],
         "Nothing with id music:nothing in the library."
+    );
+}
+
+#[tokio::test]
+async fn the_status_says_whether_converting_is_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with(dir.path(), simulated_watch(dir.path())).await;
+    let (_, status) = get_json(&app, "/api/status").await;
+
+    assert_eq!(
+        status["convert"]["available"], true,
+        "{}",
+        status["convert"]
+    );
+    assert_eq!(status["convert"]["note"], serde_json::Value::Null);
+
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-ffmpeg");
+    let config = format!(
+        "{}\n[convert]\nffmpeg = {:?}\n",
+        filter_library(dir.path()),
+        missing.to_str().unwrap()
+    );
+    let app = start_with_watch(dir.path(), &config, simulated_watch(dir.path()));
+    let (_, status) = get_json(&app, "/api/status").await;
+
+    assert_eq!(status["convert"]["available"], false);
+    let note = status["convert"]["note"].as_str().unwrap();
+    assert!(
+        note.contains("[convert] ffmpeg") && note.contains("no-such-ffmpeg"),
+        "{note}"
+    );
+}
+
+#[tokio::test]
+async fn the_plan_and_the_progress_show_a_file_being_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let ffmpeg = common::gated_ffmpeg(dir.path(), &gate);
+    let mut config = filter_library(dir.path());
+    common::put(
+        &dir.path().join("share"),
+        "Music/Flac Album/1.flac",
+        "tagged.flac",
+    );
+    config.push_str(&format!(
+        "\n[convert]\nffmpeg = {:?}\n",
+        ffmpeg.to_str().unwrap()
+    ));
+    let app = start_with_watch(dir.path(), &config, simulated_watch(dir.path()));
+    wait_for_scan(&app).await;
+    wait_for_watch(&app, "plugged_in").await;
+
+    let (code, plan) = post_body(
+        &app,
+        "/api/copy/plan",
+        json!({ "ids": ["music:Flac Album"] }),
+    )
+    .await;
+    post_body(&app, "/api/copy", json!({ "ids": ["music:Flac Album"] })).await;
+    let converting = wait_for_copy(&app, |c| c["items"][0]["step"] == "converting").await;
+    std::fs::write(&gate, b"").unwrap();
+    let finished = wait_for_copy_end(&app).await;
+
+    assert_eq!(code, 200, "{plan}");
+    // 30 % of the FLAC file's 12068 bytes, rounded up.
+    assert_eq!(
+        (
+            &plan["files"],
+            &plan["converting"],
+            &plan["bytes"],
+            &plan["estimated"]
+        ),
+        (&json!(1), &json!(1), &json!(3621), &json!(true))
+    );
+    assert_eq!(plan["items"][0]["files"][0]["action"], "convert");
+    assert_eq!(plan["items"][0]["files"][0]["estimated"], true);
+    assert_eq!(converting["state"], "running");
+    assert_eq!(converting["items"][0]["files"][0]["step"], "converting");
+    assert_eq!(finished["line"], "1 of 1 copied.");
+    assert_eq!(
+        finished["items"][0]["files"][0]["watch_path"],
+        "Music/Fixture Band/First Light/1.mp3"
+    );
+    assert_eq!(on_watch(&app, "music:Flac Album").await, "yes");
+    assert!(
+        !dir.path().join("temp").exists()
+            || std::fs::read_dir(dir.path().join("temp"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "a temp file is left"
     );
 }

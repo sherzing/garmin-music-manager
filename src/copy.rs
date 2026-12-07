@@ -5,19 +5,21 @@
 //! needs converting, whether it fits. [`run`] does it through the watch port,
 //! file by file, and keeps [`Progress`] up to date as it goes.
 //!
-//! Part one copies only files the watch can play as they are. Files that
-//! need converting are planned as [`Action::NeedsConverting`] and left out;
-//! part two (bead .18) converts them during the run.
+//! Files the watch cannot play are converted to MP3 during the run
+//! ([`Action::Convert`]), into a temp file that is removed after its send.
+//! Without ffmpeg they are planned as [`Action::NeedsConverting`] and left
+//! out, and the rest still copies.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::Serialize;
 
+use crate::convert::{Converter, TempFile};
 use crate::library::{AudioFile, Kind, Library, Unit};
 use crate::on_watch::Matches;
-use crate::store::{Copied, SendEnd};
-use crate::watch::{Handle, Session, Space, Stop, WatchError, WatchFile, audio_files};
+use crate::store::{Copied, SendEnd, Sending};
+use crate::watch::{Handle, Object, Session, Space, Stop, WatchError, WatchFile, audio_files};
 
 /// The watch as it is now: its space and its audio files.
 #[derive(Clone, Debug)]
@@ -34,6 +36,35 @@ pub fn look(session: &mut dyn Session, stop: &Stop) -> Result<WatchNow, WatchErr
     })
 }
 
+/// Whether the sent copy of an episode or a book file gets its kind as its
+/// genre (`Podcast`, `Audiobook`), so the watch files it under that kind
+/// (spec C4). Whether the watch needs this is open until the probe has run
+/// on the real watch: this is the one place to switch it off.
+pub const KIND_TAG: bool = true;
+
+/// The genre the sent copy of a file of `kind` gets: none for music, which
+/// keeps its own.
+fn kind_genre(kind: Kind) -> Option<&'static str> {
+    if !KIND_TAG {
+        return None;
+    }
+    match kind {
+        Kind::Music => None,
+        Kind::Podcast => Some("Podcast"),
+        Kind::Audiobook => Some("Audiobook"),
+    }
+}
+
+/// What the copy works with besides the library and the watch.
+#[derive(Clone, Debug)]
+pub struct Tools {
+    /// ffmpeg, for files the watch cannot play.
+    pub converter: Converter,
+    /// Where the files the copy sends from, other than library files, are
+    /// made. Each is removed after its send.
+    pub temp_folder: PathBuf,
+}
+
 /// The number of audio files above which the watch may not list them all
 /// (spec C10, to be confirmed by the probe).
 pub const FILE_LIMIT: usize = 500;
@@ -44,9 +75,12 @@ pub const FILE_LIMIT: usize = 500;
 pub enum Action {
     /// Copied as it is.
     Copy,
+    /// Converted to MP3, then copied.
+    Convert,
     /// Already on the watch: skipped.
     AlreadyOnWatch,
-    /// The watch cannot play it as it is. Not copied in part one.
+    /// The watch cannot play it as it is, and there is no ffmpeg to convert
+    /// it: left out.
     NeedsConverting,
 }
 
@@ -55,11 +89,17 @@ pub enum Action {
 pub struct PlannedFile {
     pub id: String,
     pub title: String,
+    /// Bytes to send: an estimate for a file to convert.
     pub size: u64,
+    /// Whether `size` is an estimate (the file is converted first).
+    pub estimated: bool,
     pub action: Action,
     /// The library file.
     #[serde(skip)]
     pub path: PathBuf,
+    /// Its format, as the library gives it.
+    #[serde(skip)]
+    pub format: String,
     /// The folders below the watch's folder for the kind, as named in the
     /// library (made safe for the watch when copied).
     #[serde(skip)]
@@ -79,10 +119,14 @@ pub struct PlannedItem {
 #[derive(Clone, Debug, Serialize)]
 pub struct Plan {
     pub items: Vec<PlannedItem>,
-    /// Files to copy.
+    /// Files to copy, converted or as they are.
     pub files: usize,
+    /// Of those, the files converted first.
+    pub converting: usize,
     /// Bytes to copy.
     pub bytes: u64,
+    /// Whether `bytes` holds estimates: the sizes of files to convert.
+    pub estimated: bool,
     /// Free space on the watch now.
     pub free: u64,
     /// Free space after the copy; 0 when it does not fit.
@@ -92,8 +136,10 @@ pub struct Plan {
     pub short_by: u64,
     /// Files skipped because they are on the watch already.
     pub already_on_watch: usize,
-    /// Files left out because they need converting.
+    /// Files left out because they need converting and there is no ffmpeg.
     pub needs_converting: usize,
+    /// Why files that need converting are left out, when some are.
+    pub convert_note: Option<String>,
     /// Audio files on the watch after the copy.
     pub watch_files_after: usize,
     /// Set when the copy takes the watch past [`FILE_LIMIT`] audio files.
@@ -214,7 +260,9 @@ pub fn plan(
     picks: &[String],
     now: &WatchNow,
     copied: &[Copied],
+    tools: &Tools,
 ) -> Result<Plan, PlanError> {
+    let can_convert = tools.converter.ffmpeg().is_some();
     let matches = Matches::new(library, &now.files, copied);
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::new();
@@ -224,19 +272,31 @@ pub fn plan(
             .files
             .into_iter()
             .filter(|(file, _)| seen.insert(file.id.clone()))
-            .map(|(file, folders)| PlannedFile {
-                id: file.id.clone(),
-                title: file.title.clone(),
-                size: file.size,
-                action: if matches.has(file) {
+            .map(|(file, folders)| {
+                let action = if matches.has(file) {
                     Action::AlreadyOnWatch
+                } else if file.needs_converting && can_convert {
+                    Action::Convert
                 } else if file.needs_converting {
                     Action::NeedsConverting
                 } else {
                     Action::Copy
-                },
-                path: file.path.clone(),
-                folders,
+                };
+                let estimated = action == Action::Convert;
+                PlannedFile {
+                    id: file.id.clone(),
+                    title: file.title.clone(),
+                    size: if estimated {
+                        converted_size(file)
+                    } else {
+                        file.size
+                    },
+                    estimated,
+                    action,
+                    path: file.path.clone(),
+                    format: file.format.clone(),
+                    folders,
+                }
             })
             .collect();
         if files.is_empty() {
@@ -251,11 +311,9 @@ pub fn plan(
     }
     let all_files = || items.iter().flat_map(|i| &i.files);
     let count = |action: Action| all_files().filter(|f| f.action == action).count();
-    let files = count(Action::Copy);
-    let bytes: u64 = all_files()
-        .filter(|f| f.action == Action::Copy)
-        .map(|f| f.size)
-        .sum();
+    let sent = |f: &&PlannedFile| matches!(f.action, Action::Copy | Action::Convert);
+    let files = all_files().filter(sent).count();
+    let bytes: u64 = all_files().filter(sent).map(|f| f.size).sum();
     let free = now.space.free;
     let fits = bytes <= free;
     let short_by = bytes.saturating_sub(free);
@@ -266,33 +324,60 @@ pub fn plan(
              It may not list more than {FILE_LIMIT}."
         )
     });
+    let converting = count(Action::Convert);
+    let estimated = converting > 0;
+    let about = if estimated { "about " } else { "" };
     let message = if !fits {
         format!(
-            "Does not fit: {} too much. {} to copy, {} free.",
+            "Does not fit: {about}{} too much. {about}{} to copy, {} free.",
             size_text(short_by),
             size_text(bytes),
             size_text(free)
         )
     } else if files == 0 {
         "Nothing to copy.".to_string()
+    } else if estimated {
+        format!(
+            "About {} free after the copy. Converted sizes are estimates.",
+            size_text(free - bytes)
+        )
     } else {
         format!("{} free after the copy.", size_text(free - bytes))
     };
     let plan = Plan {
         files,
+        converting,
         bytes,
+        estimated,
         free,
         free_after: free.saturating_sub(bytes),
         fits,
         short_by,
         already_on_watch: count(Action::AlreadyOnWatch),
         needs_converting: count(Action::NeedsConverting),
+        convert_note: (count(Action::NeedsConverting) > 0)
+            .then(|| tools.converter.note().map(str::to_string))
+            .flatten(),
         watch_files_after,
         warning,
         message,
         items,
     };
     Ok(plan)
+}
+
+/// The estimated size of `file` converted to MP3 (VBR quality 2, about
+/// 190 kbit/s), as a share of its size: about a third of a lossless file
+/// (FLAC, ALAC) and more than a lossy one, which is usually smaller per
+/// second (Ogg Vorbis and WMA by half again, Opus two and a half times).
+/// Rounded up. The run uses the real size.
+fn converted_size(file: &AudioFile) -> u64 {
+    let percent: u64 = match file.format.as_str() {
+        "flac" | "alac" => 30,
+        "opus" => 250,
+        _ => 150,
+    };
+    (file.size * percent).div_ceil(100)
 }
 
 /// A size for people: `512 B`, `1.5 kB`, `12.3 MB`, `1.2 GB` (powers of 1000,
@@ -329,11 +414,12 @@ pub enum RunState {
     Refused,
 }
 
-/// Where a file or an item is in the copy. Part two adds `converting`.
+/// Where a file or an item is in the copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     Waiting,
+    Converting,
     Copying,
     Checking,
     Done,
@@ -342,7 +428,7 @@ pub enum Step {
     NotCopied,
     /// Skipped: it is on the watch already.
     AlreadyOnWatch,
-    /// Left out: the watch cannot play it as it is (part two converts it).
+    /// Left out: the watch cannot play it as it is, and there is no ffmpeg.
     NeedsConverting,
 }
 
@@ -413,6 +499,9 @@ impl Report {
     }
 }
 
+/// Why a file that needs converting was not copied.
+const NO_FFMPEG: &str = "needs converting, and ffmpeg was not found";
+
 /// The line that tells to unplug the watch (spec C9).
 pub const UNPLUG: &str = "Unplug the watch so it can index the new files.";
 
@@ -469,16 +558,18 @@ pub fn run(
     picks: &[String],
     session: &mut dyn Session,
     store: &crate::store::Store,
+    tools: &Tools,
     progress: &Progress,
 ) -> Report {
     let stop = Stop::new();
+    crate::convert::remove_left_over(&tools.temp_folder);
     // A failed clean-up leaves the note of the send under way for the next
     // time; the look below tells whether the watch is there.
     let _ = clean_up(session, store, &stop);
     let planned = look(session, &stop)
         .map_err(|e| e.to_string())
         .and_then(|now| {
-            plan(library, picks, &now, store.kept().copied()).map_err(|e| e.to_string())
+            plan(library, picks, &now, store.kept().copied(), tools).map_err(|e| e.to_string())
         });
     let plan = match planned {
         Ok(plan) => plan,
@@ -496,13 +587,14 @@ pub fn run(
         session,
         store,
         progress,
+        tools,
         stop,
         folders: HashMap::new(),
     };
     let mut end = RunState::Done;
     'items: for (item, planned) in plan.items.iter().enumerate() {
         for (file, planned_file) in planned.files.iter().enumerate() {
-            if planned_file.action != Action::Copy {
+            if !matches!(planned_file.action, Action::Copy | Action::Convert) {
                 continue;
             }
             if progress.is_cancelled() {
@@ -540,29 +632,52 @@ pub fn run(
     progress.report()
 }
 
-/// Removes what a send cut off by an unplug left on the watch, and never
-/// uses its name again. The copy does this first; the app also does it
-/// whenever it takes hold of the watch.
+/// Settles a send that was under way when the program last let go of the
+/// watch (cut off by an unplug, or the program ended before it noted the
+/// end). The copy does this first; the app also does it whenever it takes
+/// hold of the watch. What is at the noted path decides:
+///
+/// - nothing: the name is never used again;
+/// - a file of exactly the full size: it arrived whole, so it is kept and
+///   goes into the copy record;
+/// - a smaller file: the part a cut-off send left, so it is removed and its
+///   name never used again;
+/// - a larger file, a folder, or any file when the note has no size (an
+///   older state file): not this program's part, so it is left alone.
 pub fn clean_up(
     session: &mut dyn Session,
     store: &crate::store::Store,
     stop: &Stop,
 ) -> Result<(), WatchError> {
-    let Some(path) = store.sending_now() else {
+    let Some(sending) = store.sending_now() else {
         return Ok(());
     };
-    if let Some(handle) = find(session, &path, stop)? {
-        session.delete(handle, stop)?;
-    }
-    if let Err(error) = store.end_send(&path, SendEnd::Gone) {
+    let end = match find(session, &sending.watch_path, stop)? {
+        None => SendEnd::Gone,
+        Some(object) if object.is_folder => SendEnd::LeftAlone,
+        Some(object) => match (sending.size, &sending.library_id) {
+            (Some(size), Some(library_id)) if object.size == size => SendEnd::Copied(Copied {
+                library_id: library_id.clone(),
+                watch_path: sending.watch_path.clone(),
+                size,
+                copied_at: now_secs(),
+            }),
+            (Some(size), _) if object.size < size => {
+                session.delete(object.handle, stop)?;
+                SendEnd::Gone
+            }
+            _ => SendEnd::LeftAlone,
+        },
+    };
+    if let Err(error) = store.end_send(&sending.watch_path, end) {
         eprintln!("gmm: cannot keep the copy record: {error}");
     }
     Ok(())
 }
 
-/// The file at `path` (folders by `/`) on the watch, names compared without
-/// regard to case.
-fn find(session: &mut dyn Session, path: &str, stop: &Stop) -> Result<Option<Handle>, WatchError> {
+/// The file or folder at `path` (folders by `/`) on the watch, names
+/// compared without regard to case.
+fn find(session: &mut dyn Session, path: &str, stop: &Stop) -> Result<Option<Object>, WatchError> {
     let mut handle = Handle::TOP;
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -570,13 +685,14 @@ fn find(session: &mut dyn Session, path: &str, stop: &Stop) -> Result<Option<Han
         let found = session
             .list(handle, stop)?
             .into_iter()
-            .find(|o| o.is_folder != last && o.name.to_lowercase() == part.to_lowercase());
+            .find(|o| (last || o.is_folder) && o.name.to_lowercase() == part.to_lowercase());
         match found {
+            Some(object) if last => return Ok(Some(object)),
             Some(object) => handle = object.handle,
             None => return Ok(None),
         }
     }
-    Ok(Some(handle))
+    Ok(None)
 }
 
 /// Where a file is in the report.
@@ -591,6 +707,7 @@ struct Copier<'a> {
     session: &'a mut dyn Session,
     store: &'a crate::store::Store,
     progress: &'a Progress,
+    tools: &'a Tools,
     stop: Stop,
     /// Folders found or made so far, by their path in lower case.
     folders: HashMap<String, (Handle, String)>,
@@ -610,7 +727,12 @@ impl Copier<'_> {
     /// by listing. Fails with the watch's error when the watch is gone or
     /// stopped answering: then the run cannot go on.
     fn copy_file(&mut self, kind: Kind, planned: &PlannedFile, at: At) -> Result<(), WatchError> {
-        self.set(at, Step::Copying, None);
+        let first = if planned.action == Action::Convert {
+            Step::Converting
+        } else {
+            Step::Copying
+        };
+        self.set(at, first, None);
         match self.send_and_check(kind, planned, at) {
             Ok(watch_path) => {
                 self.progress.update(|r| {
@@ -635,14 +757,37 @@ impl Copier<'_> {
         planned: &PlannedFile,
         at: At,
     ) -> Result<String, Failure> {
+        let prepared = self.prepare(kind, planned)?;
+        let unreadable =
+            |e: std::io::Error| Failure::file(format!("cannot read the library file: {e}"));
+        let mut source = std::fs::File::open(prepared.path()).map_err(unreadable)?;
+        let size = source.metadata().map_err(unreadable)?.len();
+        if size != planned.size {
+            // A converted file's real size replaces the estimate.
+            self.progress.update(|r| {
+                r.totals.bytes = (r.totals.bytes + size).saturating_sub(planned.size);
+                r.items[at.item].files[at.file].size = size;
+            });
+        }
+        if prepared.temp.is_some() {
+            // The plan's fit check used an estimate: check the real size.
+            let free = self.session.space(&self.stop)?.free;
+            if size > free {
+                let once = if planned.action == Action::Convert {
+                    " once converted"
+                } else {
+                    ""
+                };
+                return Err(Failure::file(format!(
+                    "does not fit on the watch{once}: {} needed, {} free",
+                    size_text(size),
+                    size_text(free)
+                )));
+            }
+        }
+        self.set(at, Step::Copying, None);
         let (folder, folder_path) = self.folder(kind, &planned.folders)?;
-        let name = safe_file_name(
-            &planned
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        );
+        let name = safe_file_name(&prepared.name);
         let listed = self.session.list(folder, &self.stop)?;
         let taken: std::collections::HashSet<String> =
             listed.iter().map(|o| o.name.to_lowercase()).collect();
@@ -652,11 +797,12 @@ impl Copier<'_> {
                 || kept.was_deleted(&format!("{folder_path}/{candidate}"))
         });
         let watch_path = format!("{folder_path}/{name}");
-        let unreadable =
-            |e: std::io::Error| Failure::file(format!("cannot read the library file: {e}"));
-        let mut source = std::fs::File::open(&planned.path).map_err(unreadable)?;
-        let size = source.metadata().map_err(unreadable)?.len();
-        if let Err(error) = self.store.begin_send(&watch_path) {
+        let sending = Sending {
+            watch_path: watch_path.clone(),
+            library_id: Some(planned.id.clone()),
+            size: Some(size),
+        };
+        if let Err(error) = self.store.begin_send(&sending) {
             return Err(Failure::file(format!(
                 "cannot keep the copy record, so nothing was sent: {error}"
             )));
@@ -710,6 +856,59 @@ impl Copier<'_> {
         Ok(watch_path)
     }
 
+    /// What to send for `planned`, a file of `kind`: a temp file converted
+    /// from it, a temp copy of it with its kind as its genre, or the library
+    /// file as it is.
+    fn prepare(&self, kind: Kind, planned: &PlannedFile) -> Result<Prepared, Failure> {
+        let file_name = planned
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let genre = kind_genre(kind);
+        let as_it_is = |temp: Option<TempFile>| Prepared {
+            name: file_name.clone(),
+            library_file: planned.path.clone(),
+            temp,
+        };
+        if planned.action == Action::Convert {
+            let temp = TempFile::new(&self.tools.temp_folder, "mp3").map_err(|e| {
+                Failure::file(format!("cannot make a temp file to convert into: {e}"))
+            })?;
+            self.tools
+                .converter
+                .to_mp3(&planned.path, genre, &temp)
+                .map_err(|why| Failure::file(format!("could not convert it: {why}")))?;
+            let (stem, _) = split_extension(&file_name);
+            return Ok(Prepared {
+                name: format!("{stem}.mp3"),
+                library_file: planned.path.clone(),
+                temp: Some(temp),
+            });
+        }
+        let Some(genre) = genre else {
+            return Ok(as_it_is(None));
+        };
+        match crate::convert::with_genre(
+            &self.tools.converter,
+            &planned.path,
+            &planned.format,
+            genre,
+            &self.tools.temp_folder,
+        ) {
+            Ok(temp) => Ok(as_it_is(temp)),
+            Err(why) => {
+                // The kind tag helps the watch file it; without it the file
+                // still lands in the folder for its kind.
+                eprintln!(
+                    "gmm: sending {} without the kind tag: {why}",
+                    planned.path.display()
+                );
+                Ok(as_it_is(None))
+            }
+        }
+    }
+
     /// Keeps how a send ended. A state file that cannot be written does not
     /// stop the copy: the file on the watch still matches by its tags.
     fn note(&self, watch_path: &str, end: SendEnd) {
@@ -754,6 +953,23 @@ impl Copier<'_> {
             (handle, path) = (next, real);
         }
         Ok((handle, path))
+    }
+}
+
+/// What a file's send reads from: the library file, or a temp file made
+/// from it, which is removed when this is dropped.
+struct Prepared {
+    /// The file name it gets on the watch, before it is made safe.
+    name: String,
+    library_file: PathBuf,
+    temp: Option<TempFile>,
+}
+
+impl Prepared {
+    fn path(&self) -> &std::path::Path {
+        self.temp
+            .as_ref()
+            .map_or(self.library_file.as_path(), TempFile::path)
     }
 }
 
@@ -922,12 +1138,12 @@ fn start(report: &mut Report, plan: &Plan) {
                         title: f.title.clone(),
                         size: f.size,
                         step: match f.action {
-                            Action::Copy => Step::Waiting,
+                            Action::Copy | Action::Convert => Step::Waiting,
                             Action::AlreadyOnWatch => Step::AlreadyOnWatch,
                             Action::NeedsConverting => Step::NeedsConverting,
                         },
                         watch_path: None,
-                        why: None,
+                        why: (f.action == Action::NeedsConverting).then(|| NO_FFMPEG.to_string()),
                     })
                     .collect(),
             })
@@ -964,7 +1180,9 @@ fn item_step(files: &[FileReport]) -> Step {
         };
     }
     let all = |step: Step| copied.iter().all(|s| *s == step);
-    if has(Step::Copying) {
+    if has(Step::Converting) {
+        Step::Converting
+    } else if has(Step::Copying) {
         Step::Copying
     } else if has(Step::Checking) {
         Step::Checking
@@ -986,7 +1204,13 @@ fn item_step(files: &[FileReport]) -> Step {
 fn settle(report: &mut Report) {
     for item in &mut report.items {
         item.step = item_step(&item.files);
-        item.why = item.files.iter().find_map(|f| f.why.clone());
+        // The reason of its first file in the same step: why it failed,
+        // or why it was not copied.
+        item.why = item
+            .files
+            .iter()
+            .filter(|f| f.step == item.step)
+            .find_map(|f| f.why.clone());
     }
     let with_copies = report
         .items
@@ -1033,7 +1257,7 @@ fn line(report: &Report) -> String {
             "files need converting and were"
         };
         line.push_str(&format!(
-            " {converting} {files} left out: converting comes in a later version."
+            " {converting} {files} not copied: ffmpeg was not found."
         ));
     }
     line

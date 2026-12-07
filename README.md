@@ -13,7 +13,7 @@ Target watches: tactix 8, and anything from the fēnix 8 generation on. It handl
 
 ## Build and run
 
-Needs Rust 1.90 or newer (cargo).
+Needs Rust 1.90 or newer (cargo). Building and checking also need ffmpeg (`apt install ffmpeg`, `brew install ffmpeg`): the tests convert audio with it.
 
 ```sh
 make check            # format check, lint, tests
@@ -27,6 +27,9 @@ The config file is `~/.config/garmin-music-manager/config.toml` (or `--config <f
 music = ["<library folder>/Music"]
 podcasts = ["<library folder>/Podcasts"]
 audiobooks = ["<library folder>/Audiobooks"]
+
+[convert]
+ffmpeg = "ffmpeg"       # optional: the ffmpeg program, a name or a path
 
 [server]
 address = "127.0.0.1"   # one specific address; 0.0.0.0 and :: are refused
@@ -42,6 +45,8 @@ No real watch is built in yet, so the app reports "no watch". To try the watch s
 ```sh
 cargo run -- serve --simulated-watch <folder>
 ```
+
+Files the watch cannot play (FLAC, Ogg Vorbis, Opus, WMA, Apple Lossless) are converted to MP3 during a copy with the ffmpeg program, keeping their tags and cover art; the library files are never changed. The app finds ffmpeg on the PATH, in `/opt/homebrew/bin` or in `/usr/local/bin`, or uses the program named under `[convert] ffmpeg`. Without ffmpeg everything else still copies, and the files that need converting are named as not copied.
 
 A library folder may start with `~` (your home folder) and may hold `*` in a folder name, such as `"<library folder>/*/Podcasts"`. Where library folders nest, the deepest one decides the kind. An unknown key (say `podcast` for `podcasts`) is an error that names the key.
 

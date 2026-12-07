@@ -22,6 +22,17 @@ pub fn default_path() -> Option<PathBuf> {
 pub struct Config {
     pub library: LibraryConfig,
     pub server: ServerConfig,
+    pub convert: ConvertConfig,
+}
+
+/// Converting what the watch cannot play (spec C3, P2).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConvertConfig {
+    /// The ffmpeg program: a path, or a name looked up like `ffmpeg` is.
+    /// Unset: `ffmpeg` on the PATH, else in `/opt/homebrew/bin` or
+    /// `/usr/local/bin`.
+    pub ffmpeg: Option<PathBuf>,
 }
 
 /// Library folders per kind. A folder may hold `*` in a folder name.
@@ -149,6 +160,11 @@ impl Config {
         })?;
         if let Some(home) = home {
             config.library.expand_home(home);
+            if let Some(ffmpeg) = &mut config.convert.ffmpeg
+                && let Ok(rest) = ffmpeg.strip_prefix("~")
+            {
+                *ffmpeg = home.join(rest);
+            }
         }
         Ok(LoadedConfig {
             config,

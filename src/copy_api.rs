@@ -83,8 +83,14 @@ fn plan_for(state: &AppState, ids: &[String]) -> Result<copy::Plan, Response> {
         return Err(refused(StatusCode::CONFLICT, NO_WATCH));
     };
     let library = state.scanner.library();
-    copy::plan(&library, ids, &now, state.store.kept().copied())
-        .map_err(|e| refused(StatusCode::NOT_FOUND, e.to_string()))
+    copy::plan(
+        &library,
+        ids,
+        &now,
+        state.store.kept().copied(),
+        &state.tools,
+    )
+    .map_err(|e| refused(StatusCode::NOT_FOUND, e.to_string()))
 }
 
 /// What a copy of the picks would do. Never touches the watch: it plans
@@ -139,12 +145,13 @@ fn start_copy(state: &AppState, ids: Vec<String>) -> Response {
     drop(current);
     let library = state.scanner.library();
     let store = state.store.clone();
+    let tools = state.tools.clone();
     let shared = state.copier.current.clone();
     let job_progress = progress.clone();
     state.keeper.run_job(Box::new(move |session| {
         match session {
             Ok(session) => {
-                copy::run(&library, &ids, session, &store, &job_progress);
+                copy::run(&library, &ids, session, &store, &tools, &job_progress);
             }
             Err(error) => job_progress.refuse(error.to_string()),
         }

@@ -71,11 +71,59 @@ pub struct Kept {
     /// uses them again (compared without regard to case).
     #[serde(default)]
     deleted: Vec<String>,
-    /// The watch path of the send under way. Set before the send starts and
-    /// cleared when it ends, so a send cut off by an unplug leaves a trace
-    /// and its partial file can be removed when the watch is next seen.
+    /// The send under way. Set before the send starts and cleared when it
+    /// ends, so a send cut off by an unplug leaves a trace and its partial
+    /// file can be removed when the watch is next seen.
     #[serde(default)]
-    sending: Option<String>,
+    sending: Option<Sending>,
+}
+
+/// A send under way: where it goes, what it is and how big it is whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredSending")]
+pub struct Sending {
+    /// From the top of the watch, as in [`Copied::watch_path`].
+    pub watch_path: String,
+    /// The library file being sent. `None` in a state file written before
+    /// the id was noted.
+    pub library_id: Option<String>,
+    /// The size of the whole file, in bytes. `None` in a state file written
+    /// before the size was noted.
+    pub size: Option<u64>,
+}
+
+/// A send under way as stored: the full note, or only the watch path, as
+/// an older version of this program wrote it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredSending {
+    Full {
+        watch_path: String,
+        library_id: Option<String>,
+        size: Option<u64>,
+    },
+    PathOnly(String),
+}
+
+impl From<StoredSending> for Sending {
+    fn from(stored: StoredSending) -> Sending {
+        match stored {
+            StoredSending::Full {
+                watch_path,
+                library_id,
+                size,
+            } => Sending {
+                watch_path,
+                library_id,
+                size,
+            },
+            StoredSending::PathOnly(watch_path) => Sending {
+                watch_path,
+                library_id: None,
+                size: None,
+            },
+        }
+    }
 }
 
 /// How a send ended, for [`Store::end_send`].
@@ -86,6 +134,8 @@ pub enum SendEnd {
     /// The file is not on the watch (it went missing, or was removed): its
     /// name is not used again.
     Gone,
+    /// Whatever is at the path was left alone: only the note is dropped.
+    LeftAlone,
 }
 
 impl Kept {
@@ -104,9 +154,9 @@ impl Kept {
         self.deleted.iter().any(|d| d.to_lowercase() == path)
     }
 
-    /// The watch path of a send that was under way and did not end.
-    pub fn sending(&self) -> Option<&str> {
-        self.sending.as_deref()
+    /// The send that was under way and did not end.
+    pub fn sending(&self) -> Option<&Sending> {
+        self.sending.as_ref()
     }
 
     fn add_deleted(&mut self, watch_path: &str) {
@@ -451,7 +501,7 @@ impl Store {
 
     /// The send that was under way and did not end, as stored now: read
     /// from the state file, so it is right even before the store has loaded.
-    pub fn sending_now(&self) -> Option<String> {
+    pub fn sending_now(&self) -> Option<Sending> {
         let places = self.places.lock().unwrap();
         if !places.places.is_empty()
             && let Ok(Some(kept)) = places.read(places.current)
@@ -461,9 +511,9 @@ impl Store {
         self.memory.lock().unwrap().sending.clone()
     }
 
-    /// Notes that a send to `watch_path` starts, before the first byte goes.
-    pub fn begin_send(&self, watch_path: &str) -> std::io::Result<()> {
-        self.change(|kept| kept.sending = Some(watch_path.to_string()))?;
+    /// Notes that a send starts, before the first byte goes.
+    pub fn begin_send(&self, sending: &Sending) -> std::io::Result<()> {
+        self.change(|kept| kept.sending = Some(sending.clone()))?;
         Ok(())
     }
 
@@ -471,7 +521,11 @@ impl Store {
     /// among the names never used again. Clears the send under way.
     pub fn end_send(&self, watch_path: &str, end: SendEnd) -> std::io::Result<()> {
         self.change(|kept| {
-            if kept.sending.as_deref() == Some(watch_path) {
+            if kept
+                .sending
+                .as_ref()
+                .is_some_and(|s| s.watch_path == watch_path)
+            {
                 kept.sending = None;
             }
             match &end {
@@ -482,6 +536,7 @@ impl Store {
                     kept.copied.push(entry.clone());
                 }
                 SendEnd::Gone => kept.add_deleted(watch_path),
+                SendEnd::LeftAlone => {}
             }
         })?;
         Ok(())

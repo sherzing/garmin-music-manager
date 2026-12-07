@@ -3,6 +3,7 @@
 
 mod api;
 pub mod config;
+pub mod convert;
 pub mod copy;
 mod copy_api;
 mod guard;
@@ -28,13 +29,16 @@ use crate::watch::keeper::Keeper;
 use crate::watch::{Watch, WatchTiming};
 
 /// The folders of this computer the app uses outside the library.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Places {
     /// The home folder, for a leading `~` in a library folder.
     pub home: Option<PathBuf>,
     /// The user's cache folder (`$XDG_CACHE_HOME`, else `~/.cache`). The
     /// library index lives in `garmin-music-manager/` below it.
     pub cache_home: Option<PathBuf>,
+    /// The folder the copy makes its temp files in (converted files, and
+    /// copies that get the kind tag). Each is removed after its send.
+    pub temp_folder: PathBuf,
 }
 
 impl Places {
@@ -48,7 +52,11 @@ impl Places {
         let home = absolute("HOME");
         let cache_home =
             absolute("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache")));
-        Places { home, cache_home }
+        Places {
+            home,
+            cache_home,
+            temp_folder: std::env::temp_dir().join("garmin-music-manager"),
+        }
     }
 
     /// `~/.config/garmin-music-manager`, where the dotfile lives: the
@@ -145,6 +153,10 @@ impl App {
             }
         });
         let keeper = Keeper::start(Box::new(watch), timing, on_open);
+        let tools = copy::Tools {
+            converter: convert::Converter::find(&config.config.convert),
+            temp_folder: places.temp_folder.clone(),
+        };
         Ok(App {
             state: Arc::new(AppState {
                 config,
@@ -152,6 +164,7 @@ impl App {
                 keeper,
                 store,
                 copier: Default::default(),
+                tools,
             }),
             guard,
             listen,

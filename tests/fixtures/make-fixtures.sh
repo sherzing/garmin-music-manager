@@ -37,3 +37,21 @@ tone book.m4b -ac 1 -c:a aac -b:a 16k -f ipod -metadata title="Chapter One" \
     -metadata artist="Fixture Author" -metadata album="Fixture Book"
 tone tagged.flac -ac 1 -c:a flac -metadata title="Flac Song" -metadata artist="Fixture Band" \
     -metadata album="First Light"
+
+# Tagged, one per format the watch cannot play, for the converting tests.
+tone tagged.ogg -ac 1 -c:a libvorbis -ar 8000 -q:a 0 -metadata title="Ogg Song" \
+    -metadata artist="Fixture Band" -metadata album="Converted"
+tone tagged.opus -ac 1 -c:a libopus -ar 8000 -b:a 6k -metadata title="Opus Song" \
+    -metadata artist="Fixture Band" -metadata album="Converted"
+tone tagged.wma -ac 1 -c:a wmav2 -b:a 24k -metadata title="Wma Song" \
+    -metadata artist="Fixture Band" -metadata album="Converted"
+tone tagged-alac.m4a -ac 1 -c:a alac -metadata title="Alac Song" \
+    -metadata artist="Fixture Band" -metadata album="Converted"
+
+# Cover art: an 8x8 red PNG, and a tagged FLAC that carries it.
+ffmpeg -nostdin -loglevel error -y -f lavfi -i "color=c=red:s=8x8" -frames:v 1 \
+    -fflags +bitexact -flags +bitexact cover.png
+ffmpeg -nostdin -loglevel error -y -f lavfi -i "sine=frequency=440:duration=1:sample_rate=8000" \
+    -i cover.png -map 0 -map 1 -map_metadata -1 -fflags +bitexact -flags:a +bitexact \
+    -ac 1 -c:a flac -c:v copy -disposition:v attached_pic -metadata title="Covered Song" \
+    -metadata artist="Fixture Band" -metadata album="Converted" covered.flac

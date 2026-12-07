@@ -30,6 +30,7 @@ pub(crate) struct AppState {
     pub keeper: Keeper,
     pub store: Arc<Store>,
     pub copier: crate::copy_api::Copier,
+    pub tools: crate::copy::Tools,
 }
 
 pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
@@ -56,6 +57,18 @@ struct Status {
     scan: ScanStatus,
     watch: serde_json::Value,
     state_file: crate::store::WhereKept,
+    convert: ConvertStatus,
+}
+
+/// Whether files the watch cannot play can be converted (spec P2), so the
+/// UI can say so before a copy.
+#[derive(Serialize)]
+struct ConvertStatus {
+    available: bool,
+    /// The ffmpeg program in use.
+    ffmpeg: Option<PathBuf>,
+    /// Why converting is not available, when it is not.
+    note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -126,6 +139,11 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
         },
         watch: watch_status(&state.keeper.seen(), state.keeper.is_simulated()),
         state_file: state.store.where_kept(),
+        convert: ConvertStatus {
+            available: state.tools.converter.ffmpeg().is_some(),
+            ffmpeg: state.tools.converter.ffmpeg().map(PathBuf::from),
+            note: state.tools.converter.note().map(str::to_string),
+        },
     })
 }
 

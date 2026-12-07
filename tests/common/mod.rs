@@ -19,6 +19,83 @@ pub fn put(root: &Path, rel: &str, name: &str) -> PathBuf {
     target
 }
 
+/// The converter with ffmpeg as found on this computer. Panics when there
+/// is none: the converting tests need ffmpeg and must never pass without it.
+pub fn ffmpeg() -> garmin_music_manager::convert::Converter {
+    let converter = garmin_music_manager::convert::Converter::find(&Default::default());
+    assert!(
+        converter.ffmpeg().is_some(),
+        "these tests need ffmpeg: install it (apt install ffmpeg, brew install ffmpeg)"
+    );
+    converter
+}
+
+/// An ffmpeg that waits until the file `gate` exists, then runs the real
+/// one: a shell script in `dir`, for tests that catch a copy mid-conversion.
+/// Gives its path, for the dotfile's `[convert] ffmpeg`.
+pub fn gated_ffmpeg(dir: &Path, gate: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let real = ffmpeg().ffmpeg().unwrap().to_path_buf();
+    let script = dir.join("gated-ffmpeg");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
+            gate.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// The audio format of a file as its bytes say (not its name): `mpeg` for
+/// MP3, `mp4`, `flac`, and so on.
+pub fn audio_format(path: &Path) -> String {
+    let file_type = lofty::probe::Probe::open(path)
+        .unwrap()
+        .guess_file_type()
+        .unwrap()
+        .file_type()
+        .unwrap_or_else(|| panic!("{} is no known audio format", path.display()));
+    format!("{file_type:?}").to_lowercase()
+}
+
+/// Title, artist and album of an audio file, read back with a tag reader.
+pub fn tags(path: &Path) -> (String, String, String) {
+    use lofty::file::TaggedFileExt;
+    use lofty::tag::Accessor;
+    let file = lofty::read_from_path(path).unwrap();
+    let tag = file
+        .primary_tag()
+        .or_else(|| file.first_tag())
+        .unwrap_or_else(|| panic!("{} has no tags", path.display()));
+    let text = |value: Option<std::borrow::Cow<'_, str>>| value.unwrap_or_default().into_owned();
+    (text(tag.title()), text(tag.artist()), text(tag.album()))
+}
+
+/// The bytes of the pictures (cover art) in an audio file's tags.
+pub fn pictures(path: &Path) -> Vec<Vec<u8>> {
+    use lofty::file::TaggedFileExt;
+    let file = lofty::read_from_path(path).unwrap();
+    file.tags()
+        .iter()
+        .flat_map(|t| t.pictures())
+        .map(|p| p.data().to_vec())
+        .collect()
+}
+
+/// The genre tag of an audio file, if it has one.
+pub fn genre(path: &Path) -> Option<String> {
+    use lofty::file::TaggedFileExt;
+    use lofty::tag::Accessor;
+    let file = lofty::read_from_path(path).unwrap();
+    file.primary_tag()
+        .or_else(|| file.first_tag())
+        .and_then(|t| t.genre().map(|g| g.into_owned()))
+}
+
 /// Writes a small non-audio file at `root/rel`.
 pub fn put_text(root: &Path, rel: &str, text: &str) -> PathBuf {
     let target = root.join(rel);
@@ -52,6 +129,7 @@ pub fn places(dir: &Path) -> Places {
     Places {
         home: Some(dir.join("home")),
         cache_home: Some(dir.join("cache")),
+        temp_folder: dir.join("temp"),
     }
 }
 

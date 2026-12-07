@@ -7,19 +7,23 @@ mod common;
 use std::sync::Arc;
 
 use common::watch::{WatchUnderTest, simulated_with_capacity};
-use garmin_music_manager::config::LibraryConfig;
-use garmin_music_manager::copy::{self, Plan, Progress, Report};
+use garmin_music_manager::config::{ConvertConfig, LibraryConfig};
+use garmin_music_manager::convert::Converter;
+use garmin_music_manager::copy::{self, Plan, Progress, Report, Tools};
 use garmin_music_manager::library::{self, Library};
 use garmin_music_manager::store::Store;
 use garmin_music_manager::watch::Stop;
 
 /// The filter library in a temp folder, its scan, the state store next to
-/// it, and a simulated watch.
+/// it, a simulated watch, and the tools: ffmpeg as found on this computer
+/// and a temp folder of the test's own.
 struct Setup {
     dir: tempfile::TempDir,
     library: Library,
     store: Arc<Store>,
     watch: WatchUnderTest,
+    temp: tempfile::TempDir,
+    tools: Tools,
 }
 
 fn setup_with_capacity(capacity: u64) -> Setup {
@@ -39,11 +43,18 @@ fn setup_with(capacity: u64, more: impl FnOnce(&std::path::Path)) -> Setup {
     };
     let library = library::scan(&config, None);
     let store = Store::open(&config, None);
+    let temp = tempfile::tempdir().unwrap();
+    let tools = Tools {
+        converter: common::ffmpeg(),
+        temp_folder: temp.path().to_path_buf(),
+    };
     Setup {
         dir,
         library,
         store,
         watch: simulated_with_capacity(capacity),
+        temp,
+        tools,
     }
 }
 
@@ -64,6 +75,7 @@ impl Setup {
             &Self::ids(ids),
             &now,
             self.store.kept().copied(),
+            &self.tools,
         )
         .unwrap()
     }
@@ -81,8 +93,28 @@ impl Setup {
             &Self::ids(ids),
             session.as_mut(),
             &self.store,
+            &self.tools,
             progress,
         )
+    }
+
+    /// The files left in the copy's temp folder.
+    fn temp_files(&self) -> Vec<String> {
+        std::fs::read_dir(self.temp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The size of the file at `rel` on the watch.
+    fn watch_size(&self, rel: &str) -> u64 {
+        std::fs::metadata(self.watch_file(rel)).unwrap().len()
+    }
+
+    /// The file at `rel` on the watch.
+    fn watch_file(&self, rel: &str) -> std::path::PathBuf {
+        self.watch.sim().folder().join(rel)
     }
 
     /// The paths of the files below the watch's kind folders, sorted.
@@ -198,14 +230,19 @@ fn each_file_lands_in_the_watch_folder_for_its_kind_and_goes_into_the_copy_recor
         Some("Unplug the watch so it can index the new files.")
     );
     assert!(report.items.iter().all(|i| i.step == copy::Step::Done));
-    // 1472 + 1472 + 1467 + 1459 + 3384 + 3275
+    // The music goes as it is: 1472 + 1472 + 1467. The episode and the
+    // books carry the kind tag, so they are sent as the sizes that arrived.
+    let book = s.watch_size("Audiobooks/Fixture Book/01.m4b");
+    let single = s.watch_size("Audiobooks/Single/Single.m4b");
+    let episode = s.watch_size("Podcasts/Fixture Show/ep.mp3");
+    let sent = 1472 + 1472 + 1467 + episode + book + single;
     assert_eq!(
         report.totals,
         copy::Totals {
             files: 6,
             files_done: 6,
-            bytes: 12529,
-            bytes_done: 12529
+            bytes: sent,
+            bytes_done: sent
         }
     );
     let mut record: Vec<(String, String, u64)> = s
@@ -222,12 +259,12 @@ fn each_file_lands_in_the_watch_folder_for_its_kind_and_goes_into_the_copy_recor
             (
                 "audiobook:Book/01.m4b".into(),
                 "Audiobooks/Fixture Book/01.m4b".into(),
-                3384
+                book
             ),
             (
                 "audiobook:Single.m4b".into(),
                 "Audiobooks/Single/Single.m4b".into(),
-                3275
+                single
             ),
             (
                 "music:Band/First Light/1.mp3".into(),
@@ -247,7 +284,7 @@ fn each_file_lands_in_the_watch_folder_for_its_kind_and_goes_into_the_copy_recor
             (
                 "podcast:Show/ep.mp3".into(),
                 "Podcasts/Fixture Show/ep.mp3".into(),
-                1459
+                episode
             ),
         ]
     );
@@ -283,11 +320,21 @@ fn copying_the_same_pick_twice_copies_nothing_the_second_time_and_says_already_o
     );
 }
 
+/// The tools with the dotfile's `[convert] ffmpeg` naming a program that
+/// does not exist: no converting.
+fn without_ffmpeg(s: &mut Setup) {
+    let config = ConvertConfig {
+        ffmpeg: Some(s.dir.path().join("no-such-ffmpeg")),
+    };
+    s.tools.converter = Converter::find(&config);
+}
+
 #[test]
-fn files_that_need_converting_are_planned_as_such_and_left_out_while_the_rest_copies() {
-    let s = setup_with(10_000_000, |share| {
+fn without_ffmpeg_files_that_need_converting_are_marked_and_not_copied_while_the_rest_copies() {
+    let mut s = setup_with(10_000_000, |share| {
         common::put(share, "Music/Band/First Light/3.flac", "tagged.flac");
     });
+    without_ffmpeg(&mut s);
 
     let plan = s.plan(&["music:Band/First Light"]);
     let report = s.copy(&["music:Band/First Light"]);
@@ -296,8 +343,22 @@ fn files_that_need_converting_are_planned_as_such_and_left_out_while_the_rest_co
         (plan.files, plan.bytes, plan.needs_converting),
         (2, 2944, 1)
     );
+    let planned_flac = plan.items[0]
+        .files
+        .iter()
+        .find(|f| f.id.ends_with("3.flac"))
+        .unwrap();
+    assert_eq!(planned_flac.action, copy::Action::NeedsConverting);
+    assert!(
+        plan.convert_note
+            .as_deref()
+            .is_some_and(|n| n.contains("ffmpeg")),
+        "{:?}",
+        plan.convert_note
+    );
     let album = &report.items[0];
     assert_eq!(album.step, copy::Step::Done);
+    assert_eq!(album.why, None);
     let flac = album
         .files
         .iter()
@@ -305,8 +366,12 @@ fn files_that_need_converting_are_planned_as_such_and_left_out_while_the_rest_co
         .unwrap();
     assert_eq!(flac.step, copy::Step::NeedsConverting);
     assert_eq!(
+        flac.why.as_deref(),
+        Some("needs converting, and ffmpeg was not found")
+    );
+    assert_eq!(
         report.line,
-        "1 of 1 copied. 1 file needs converting and was left out: converting comes in a later version."
+        "1 of 1 copied. 1 file needs converting and was not copied: ffmpeg was not found."
     );
     assert_eq!(
         s.on_watch(),
@@ -319,7 +384,7 @@ fn files_that_need_converting_are_planned_as_such_and_left_out_while_the_rest_co
     assert_eq!(again.items[0].step, copy::Step::NeedsConverting);
     assert_eq!(
         again.line,
-        "Nothing copied. 1 file needs converting and was left out: converting comes in a later version."
+        "Nothing copied. 1 file needs converting and was not copied: ffmpeg was not found."
     );
 }
 
@@ -456,8 +521,9 @@ fn unplugged_part_way_the_finished_files_stay_and_retry_copies_only_the_failed_o
         "audiobook:Book",
         "audiobook:Single.m4b",
     ];
-    // rain.mp3 and ep.mp3 arrive, the book's file is cut off after 1000 bytes.
-    s.watch.sim().unplug_after_bytes(1467 + 1459 + 1000);
+    // rain.mp3 and ep.mp3 (2538 bytes with the kind tag) arrive, the book's
+    // file is cut off after 1000 bytes.
+    s.watch.sim().unplug_after_bytes(1467 + 2538 + 1000);
 
     let broken = s.copy(&picks);
 
@@ -500,6 +566,349 @@ fn unplugged_part_way_the_finished_files_stay_and_retry_copies_only_the_failed_o
         ]
     );
     assert_eq!(s.store.kept().copied().len(), 4);
+}
+
+/// Leaves rain.mp3 (1467 bytes) half sent: the cable is pulled after 1000
+/// bytes, so the send under way stays noted. Gives its path in the
+/// simulated watch's folder.
+fn half_sent_rain(s: &Setup) -> std::path::PathBuf {
+    s.watch.sim().unplug_after_bytes(1000);
+    let broken = s.copy(&["music:rain.mp3"]);
+    assert_eq!(broken.state, copy::RunState::Stopped);
+    s.watch.sim().plug_in();
+    let path = s
+        .watch
+        .sim()
+        .folder()
+        .join("Music/Other Band/Second Wind/rain.mp3");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 1000);
+    path
+}
+
+#[test]
+fn a_file_noted_as_being_sent_that_is_whole_on_the_watch_is_kept_and_recorded_as_copied() {
+    let s = setup();
+    let path = half_sent_rain(&s);
+    // The watch got the whole file after all; the program never recorded it.
+    std::fs::copy(common::fixture("rain.mp3"), &path).unwrap();
+
+    let again = s.copy(&["music:rain.mp3"]);
+
+    assert_eq!(
+        again.line,
+        "Nothing copied: everything picked is already on the watch."
+    );
+    assert_eq!(s.on_watch(), ["Music/Other Band/Second Wind/rain.mp3"]);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(common::fixture("rain.mp3")).unwrap()
+    );
+    let kept = s.store.kept();
+    let record: Vec<(&str, &str, u64)> = kept
+        .copied()
+        .iter()
+        .map(|c| (c.library_id.as_str(), c.watch_path.as_str(), c.size))
+        .collect();
+    assert_eq!(
+        record,
+        [(
+            "music:rain.mp3",
+            "Music/Other Band/Second Wind/rain.mp3",
+            1467
+        )]
+    );
+}
+
+#[test]
+fn a_larger_file_at_the_path_noted_as_being_sent_is_left_alone() {
+    let s = setup();
+    let path = half_sent_rain(&s);
+    // Another tool put its own file at that path in the meantime.
+    std::fs::write(&path, vec![7u8; 2000]).unwrap();
+
+    let again = s.copy(&["music:rain.mp3"]);
+
+    assert_eq!(again.line, "1 of 1 copied.");
+    assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 2000]);
+    assert_eq!(
+        s.on_watch(),
+        [
+            "Music/Other Band/Second Wind/rain-2.mp3",
+            "Music/Other Band/Second Wind/rain.mp3",
+        ]
+    );
+    let kept = s.store.kept();
+    let paths: Vec<&str> = kept
+        .copied()
+        .iter()
+        .map(|c| c.watch_path.as_str())
+        .collect();
+    assert_eq!(paths, ["Music/Other Band/Second Wind/rain-2.mp3"]);
+}
+
+#[test]
+fn a_folder_at_the_path_noted_as_being_sent_is_left_alone() {
+    let s = setup();
+    let path = half_sent_rain(&s);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("inside.txt"), b"kept").unwrap();
+
+    let again = s.copy(&["music:rain.mp3"]);
+
+    assert_eq!(again.line, "1 of 1 copied.");
+    assert_eq!(std::fs::read(path.join("inside.txt")).unwrap(), b"kept");
+    assert_eq!(s.store.sending_now(), None);
+}
+
+#[test]
+fn an_older_state_file_noting_only_the_path_being_sent_leaves_the_file_there_alone() {
+    let s = setup();
+    s.watch
+        .put_foreign_fixture("Music/Other Band/Second Wind/rain.mp3", "rain.mp3");
+    let state = s
+        .dir
+        .path()
+        .join("share/Music/.garmin-music-manager/state.json");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(
+        &state,
+        r#"{ "version": 1, "sending": "Music/Other Band/Second Wind/rain.mp3" }"#,
+    )
+    .unwrap();
+
+    let again = s.copy(&["podcast:Show/ep.mp3"]);
+
+    assert_eq!(again.line, "1 of 1 copied.");
+    assert_eq!(
+        s.on_watch(),
+        [
+            "Music/Other Band/Second Wind/rain.mp3",
+            "Podcasts/Fixture Show/ep.mp3",
+        ]
+    );
+    assert_eq!(s.store.sending_now(), None);
+}
+
+#[test]
+fn a_flac_file_arrives_converted_to_mp3_with_its_tags_and_the_original_untouched() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Flac Album/1.flac", "tagged.flac");
+    });
+    let original = s.dir.path().join("share/Music/Flac Album/1.flac");
+
+    let report = s.copy(&["music:Flac Album"]);
+
+    assert_eq!(report.line, "1 of 1 copied.");
+    assert_eq!(s.on_watch(), ["Music/Fixture Band/First Light/1.mp3"]);
+    let arrived = s.watch_file("Music/Fixture Band/First Light/1.mp3");
+    assert_eq!(common::audio_format(&arrived), "mpeg");
+    assert_eq!(
+        common::tags(&arrived),
+        (
+            "Flac Song".into(),
+            "Fixture Band".into(),
+            "First Light".into()
+        )
+    );
+    assert_eq!(
+        std::fs::read(&original).unwrap(),
+        std::fs::read(common::fixture("tagged.flac")).unwrap()
+    );
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+#[test]
+fn ogg_opus_wma_and_alac_files_arrive_converted_to_mp3_with_their_tags() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Mixed/1.ogg", "tagged.ogg");
+        common::put(share, "Music/Mixed/2.opus", "tagged.opus");
+        common::put(share, "Music/Mixed/3.wma", "tagged.wma");
+        common::put(share, "Music/Mixed/4.m4a", "tagged-alac.m4a");
+    });
+
+    let report = s.copy(&["music:Mixed"]);
+
+    assert_eq!(report.line, "1 of 1 copied.");
+    let expected = [
+        ("1.mp3", "Ogg Song", "1.ogg", "tagged.ogg"),
+        ("2.mp3", "Opus Song", "2.opus", "tagged.opus"),
+        ("3.mp3", "Wma Song", "3.wma", "tagged.wma"),
+        ("4.mp3", "Alac Song", "4.m4a", "tagged-alac.m4a"),
+    ];
+    for (arrived, title, original, fixture) in expected {
+        let arrived = s.watch_file(&format!("Music/Fixture Band/Converted/{arrived}"));
+        assert_eq!(
+            common::audio_format(&arrived),
+            "mpeg",
+            "{}",
+            arrived.display()
+        );
+        assert_eq!(
+            common::tags(&arrived),
+            (title.into(), "Fixture Band".into(), "Converted".into())
+        );
+        let original = s.dir.path().join("share/Music/Mixed").join(original);
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            std::fs::read(common::fixture(fixture)).unwrap()
+        );
+    }
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+#[test]
+fn a_converted_file_keeps_its_cover_art() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Covered/1.flac", "covered.flac");
+    });
+
+    let report = s.copy(&["music:Covered"]);
+
+    assert_eq!(report.line, "1 of 1 copied.");
+    let arrived = s.watch_file("Music/Fixture Band/Converted/1.mp3");
+    assert_eq!(
+        common::tags(&arrived),
+        (
+            "Covered Song".into(),
+            "Fixture Band".into(),
+            "Converted".into()
+        )
+    );
+    assert_eq!(
+        common::pictures(&arrived),
+        [std::fs::read(common::fixture("cover.png")).unwrap()]
+    );
+}
+
+#[test]
+fn the_plan_counts_a_file_to_convert_with_an_estimated_size_and_says_it_is_an_estimate() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Band/First Light/3.flac", "tagged.flac");
+        common::put(share, "Music/Mixed/1.opus", "tagged.opus");
+    });
+    let free = s.free();
+
+    let plan = s.plan(&["music:Band/First Light", "music:Mixed"]);
+
+    // FLAC: 30 % of 12068 bytes, rounded up, is 3621. Opus: 250 % of 1042
+    // bytes is 2605. Plus 1472 + 1472 for the two MP3 tracks.
+    assert_eq!(plan.files, 4);
+    assert_eq!(plan.converting, 2);
+    assert_eq!(plan.needs_converting, 0);
+    assert_eq!(plan.bytes, 1472 + 1472 + 3621 + 2605);
+    assert_eq!(plan.free_after, free - 9170);
+    assert!(plan.estimated);
+    let flac = plan.items[0]
+        .files
+        .iter()
+        .find(|f| f.id.ends_with("3.flac"))
+        .unwrap();
+    assert_eq!(
+        (flac.action, flac.size, flac.estimated),
+        (copy::Action::Convert, 3621, true)
+    );
+    assert!(!plan.items[0].files[0].estimated);
+    assert!(
+        plan.message.starts_with("About ")
+            && plan
+                .message
+                .ends_with("free after the copy. Converted sizes are estimates."),
+        "{}",
+        plan.message
+    );
+}
+
+#[test]
+fn a_converted_file_goes_into_the_copy_record_so_a_second_copy_of_it_copies_nothing() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Flac Album/1.flac", "tagged.flac");
+    });
+
+    let first = s.copy(&["music:Flac Album"]);
+    let arrived = s.watch_file("Music/Fixture Band/First Light/1.mp3");
+    let real_size = std::fs::metadata(&arrived).unwrap().len();
+    let plan = s.plan(&["music:Flac Album"]);
+    let again = s.copy(&["music:Flac Album"]);
+
+    // The report gives the real size once it is known, not the estimate.
+    assert_eq!(first.items[0].files[0].size, real_size);
+    assert_eq!(first.totals.bytes, real_size);
+    assert_eq!(first.totals.bytes_done, real_size);
+    let kept = s.store.kept();
+    let record: Vec<(&str, &str, u64)> = kept
+        .copied()
+        .iter()
+        .map(|c| (c.library_id.as_str(), c.watch_path.as_str(), c.size))
+        .collect();
+    assert_eq!(
+        record,
+        [(
+            "music:Flac Album/1.flac",
+            "Music/Fixture Band/First Light/1.mp3",
+            real_size
+        )]
+    );
+    assert_eq!((plan.files, plan.already_on_watch), (0, 1));
+    assert_eq!(
+        again.line,
+        "Nothing copied: everything picked is already on the watch."
+    );
+    assert_eq!(s.on_watch(), ["Music/Fixture Band/First Light/1.mp3"]);
+}
+
+#[test]
+fn no_temp_file_is_left_after_a_failed_send_of_a_converted_file_or_when_the_run_breaks() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Flac Album/1.flac", "tagged.flac");
+        common::put(share, "Music/Ogg Album/1.ogg", "tagged.ogg");
+    });
+    s.watch.sim().drop_next_send();
+
+    let dropped = s.copy(&["music:Flac Album"]);
+
+    assert_eq!(
+        dropped.items[0].why.as_deref(),
+        Some("the file did not arrive on the watch")
+    );
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+
+    s.watch.sim().unplug_after_bytes(100);
+    let broken = s.copy(&["music:Ogg Album", "music:Flac Album"]);
+
+    assert_eq!(broken.state, copy::RunState::Stopped);
+    assert_eq!(broken.line, "0 of 2 copied.");
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+#[test]
+fn a_file_ffmpeg_cannot_convert_fails_with_the_reason_and_the_rest_still_copies() {
+    let s = setup_with(10_000_000, |share| {
+        common::put_text(share, "Music/Broken/1.flac", "not audio at all");
+        common::put(share, "Music/Broken/2.flac", "tagged.flac");
+    });
+
+    let report = s.copy(&["music:Broken"]);
+
+    let files: Vec<(copy::Step, bool)> = report.items[0]
+        .files
+        .iter()
+        .map(|f| {
+            let why = f.why.as_deref().unwrap_or_default();
+            (
+                f.step,
+                why.starts_with("could not convert it: ffmpeg failed: "),
+            )
+        })
+        .collect();
+    assert_eq!(
+        files,
+        [(copy::Step::Failed, true), (copy::Step::Done, false)],
+        "{report:?}"
+    );
+    assert_eq!(report.line, "0 of 1 copied.");
+    assert_eq!(s.on_watch(), ["Music/Fixture Band/First Light/2.mp3"]);
+    assert_eq!(s.temp_files(), Vec::<String>::new());
 }
 
 /// Waits until `progress` shows what `wanted` looks for (10 s at most).
@@ -546,6 +955,158 @@ fn cancel_stops_after_the_file_being_copied_and_leaves_the_rest_as_it_was() {
     assert!(report.unplug.is_some());
     assert_eq!(s.on_watch(), ["Music/Other Band/Second Wind/rain.mp3"]);
     assert_eq!(report, progress.report());
+}
+
+#[test]
+fn progress_shows_converting_and_a_cancel_while_converting_stops_after_that_file_leaving_no_temp_file()
+ {
+    let mut s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Flac Album/1.flac", "tagged.flac");
+        common::put(share, "Music/Ogg Album/1.ogg", "tagged.ogg");
+    });
+    let gate = s.dir.path().join("gate");
+    let config = ConvertConfig {
+        ffmpeg: Some(common::gated_ffmpeg(s.dir.path(), &gate)),
+    };
+    s.tools.converter = Converter::find(&config);
+    let progress = Progress::new();
+
+    let report = std::thread::scope(|scope| {
+        let copying =
+            scope.spawn(|| s.copy_with(&["music:Flac Album", "music:Ogg Album"], &progress));
+        let converting = wait_for(&progress, |r| {
+            r.items
+                .first()
+                .is_some_and(|i| i.step == copy::Step::Converting)
+        });
+        assert_eq!(converting.items[0].files[0].step, copy::Step::Converting);
+        assert_eq!(converting.line, "Copying: 0 of 2 copied.");
+        progress.cancel();
+        std::fs::write(&gate, b"").unwrap();
+        copying.join().unwrap()
+    });
+
+    assert_eq!(report.state, copy::RunState::Cancelled);
+    let steps: Vec<copy::Step> = report.items.iter().map(|i| i.step).collect();
+    assert_eq!(steps, [copy::Step::Done, copy::Step::NotCopied]);
+    assert_eq!(s.on_watch(), ["Music/Fixture Band/First Light/1.mp3"]);
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+#[test]
+fn a_converted_file_that_turns_out_too_big_for_the_free_space_fails_alone() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Mixed/1.opus", "tagged.opus");
+        common::put(share, "Music/Mixed/2.mp3", "untagged.mp3");
+    });
+    // Leaves 5000 bytes free: the plan's estimate for the Opus file (2605
+    // bytes) fits, the real MP3 (about 8 kB) does not.
+    let free = s.free();
+    s.watch
+        .put_foreign("GARMIN/filler.bin", &vec![0u8; (free - 5000) as usize]);
+
+    let plan = s.plan(&["music:Mixed"]);
+    let report = s.copy(&["music:Mixed"]);
+
+    assert!(plan.fits);
+    assert_eq!(report.state, copy::RunState::Done);
+    let files: Vec<(copy::Step, String)> = report.items[0]
+        .files
+        .iter()
+        .map(|f| (f.step, f.why.clone().unwrap_or_default()))
+        .collect();
+    assert_eq!(files[0].0, copy::Step::Failed);
+    assert!(
+        files[0]
+            .1
+            .starts_with("does not fit on the watch once converted: "),
+        "{}",
+        files[0].1
+    );
+    assert_eq!(files[1], (copy::Step::Done, String::new()));
+    assert_eq!(s.on_watch(), ["Music/Fixture Band/Converted/2.mp3"]);
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+#[test]
+fn a_temp_file_left_by_a_run_that_was_killed_is_removed_by_the_next_copy() {
+    let s = setup();
+    // As a run of another process (pid 1 is never this one) left it.
+    std::fs::write(s.temp.path().join("gmm-1-0.mp3"), b"left over").unwrap();
+    std::fs::write(s.temp.path().join("not-ours.txt"), b"someone else's").unwrap();
+
+    s.copy(&["music:rain.mp3"]);
+
+    assert_eq!(s.temp_files(), ["not-ours.txt"]);
+}
+
+#[test]
+fn the_sent_copy_of_an_episode_carries_genre_podcast_and_of_a_book_audiobook_while_music_is_sent_as_it_is()
+ {
+    let s = setup();
+
+    let report = s.copy(&["podcast:Show", "audiobook:Book", "music:rain.mp3"]);
+
+    assert_eq!(report.line, "3 of 3 copied.");
+    let episode = s.watch_file("Podcasts/Fixture Show/ep.mp3");
+    let untagged_episode = s.watch_file("Podcasts/Fixture Show/chat.mp3");
+    let book = s.watch_file("Audiobooks/Fixture Book/01.m4b");
+    let track = s.watch_file("Music/Other Band/Second Wind/rain.mp3");
+    assert_eq!(common::genre(&episode).as_deref(), Some("Podcast"));
+    assert_eq!(
+        common::tags(&episode),
+        (
+            "Episode One".into(),
+            "Fixture Host".into(),
+            "Fixture Show".into()
+        )
+    );
+    assert_eq!(common::genre(&untagged_episode).as_deref(), Some("Podcast"));
+    assert_eq!(common::genre(&book).as_deref(), Some("Audiobook"));
+    assert_eq!(
+        common::tags(&book),
+        (
+            "Chapter One".into(),
+            "Fixture Author".into(),
+            "Fixture Book".into()
+        )
+    );
+    assert_eq!(common::audio_format(&book), "mp4");
+    assert_eq!(
+        std::fs::read(&track).unwrap(),
+        std::fs::read(common::fixture("rain.mp3")).unwrap()
+    );
+    let share = s.dir.path().join("share");
+    for (library_file, fixture) in [
+        ("Podcasts/Show/ep.mp3", "episode.mp3"),
+        ("Podcasts/Show/chat.mp3", "untagged.mp3"),
+        ("Books/Book/01.m4b", "book.m4b"),
+    ] {
+        assert_eq!(
+            std::fs::read(share.join(library_file)).unwrap(),
+            std::fs::read(common::fixture(fixture)).unwrap(),
+            "{library_file} changed"
+        );
+    }
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+#[test]
+fn an_episode_that_is_converted_gets_genre_podcast_in_the_same_step() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Podcasts/Ogg Show/1.ogg", "tagged.ogg");
+    });
+
+    let report = s.copy(&["podcast:Ogg Show"]);
+
+    assert_eq!(report.line, "1 of 1 copied.");
+    let arrived = s.watch_file("Podcasts/Converted/1.mp3");
+    assert_eq!(common::audio_format(&arrived), "mpeg");
+    assert_eq!(common::genre(&arrived).as_deref(), Some("Podcast"));
+    assert_eq!(
+        common::tags(&arrived),
+        ("Ogg Song".into(), "Fixture Band".into(), "Converted".into())
+    );
 }
 
 #[test]
