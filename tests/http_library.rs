@@ -193,10 +193,7 @@ async fn a_search_that_matches_tracks_or_episodes_returns_their_unit_with_just_t
 }
 
 async fn post(app: &garmin_music_manager::App, uri: &str) -> (u16, serde_json::Value) {
-    let request = axum::http::Request::post(uri)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let (status, body) = common::request(app, request).await;
+    let (status, body) = common::post_json(app, uri).await;
     (status.as_u16(), body)
 }
 

@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use garmin_music_manager::App;
-use garmin_music_manager::watch::NoWatch;
+use garmin_music_manager::watch::simulated::SimulatedWatch;
+use garmin_music_manager::watch::{NoWatch, Watch};
 
 #[derive(Parser)]
 #[command(
@@ -25,6 +26,10 @@ enum Command {
         /// The config file [default: ~/.config/garmin-music-manager/config.toml]
         #[arg(long, env = "GMM_CONFIG")]
         config: Option<PathBuf>,
+        /// Use a simulated watch kept in this folder instead of a real one,
+        /// for development and tests. Makes the folder if needed.
+        #[arg(long, value_name = "FOLDER")]
+        simulated_watch: Option<PathBuf>,
     },
 }
 
@@ -32,16 +37,39 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { config } => serve(config).await,
+        Command::Serve {
+            config,
+            simulated_watch,
+        } => serve(config, simulated_watch).await,
     }
 }
 
-async fn serve(config: Option<PathBuf>) -> ExitCode {
+async fn serve(config: Option<PathBuf>, simulated_watch: Option<PathBuf>) -> ExitCode {
     let Some(config) = config.or_else(garmin_music_manager::config::default_path) else {
         eprintln!("gmm: no home folder is set. Name the config file with --config or GMM_CONFIG.");
         return ExitCode::FAILURE;
     };
-    let app = match App::from_config_file(&config, NoWatch) {
+    // No real watch yet (bead .11): without a simulated one there is no watch.
+    let watch: Box<dyn Watch> = match simulated_watch {
+        None => Box::new(NoWatch),
+        Some(folder) => match SimulatedWatch::new(&folder) {
+            Ok(watch) => {
+                eprintln!(
+                    "gmm: using a simulated watch in {}, not a real one",
+                    folder.display()
+                );
+                Box::new(watch)
+            }
+            Err(error) => {
+                eprintln!(
+                    "gmm: cannot keep a simulated watch in {}: {error}",
+                    folder.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let app = match App::from_config_file(&config, watch) {
         Ok(app) => app,
         Err(error) => {
             eprintln!("gmm: {error}");

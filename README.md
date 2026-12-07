@@ -31,6 +31,16 @@ audiobooks = ["<library folder>/Audiobooks"]
 [server]
 address = "127.0.0.1"   # one specific address; 0.0.0.0 and :: are refused
 port = 8377
+names = []              # host names the UI is reached by, besides the address,
+                        # localhost and this computer's name, e.g. ["<name on your private network>"]
+```
+
+The app has no login, so it answers only requests whose host name is one of those, and it changes something only for its own page (a JSON request, from no other origin). A request from anywhere else gets a one-line 403.
+
+No real watch is built in yet, so the app reports "no watch". To try the watch side, run it with a simulated watch kept in a folder of your choice (it makes `Music/`, `Podcasts/`, `Audiobooks/` and `GARMIN/` there; audio files you put in those folders show as on the watch):
+
+```sh
+cargo run -- serve --simulated-watch <folder>
 ```
 
 A library folder may start with `~` (your home folder) and may hold `*` in a folder name, such as `"<library folder>/*/Podcasts"`. Where library folders nest, the deepest one decides the kind. An unknown key (say `podcast` for `podcasts`) is an error that names the key.

@@ -55,6 +55,9 @@ impl LibraryConfig {
 pub struct ServerConfig {
     pub address: String,
     pub port: u16,
+    /// Host names the app answers to besides its address, `localhost` and
+    /// this computer's name, such as a name on a private network.
+    pub names: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -62,6 +65,7 @@ impl Default for ServerConfig {
         ServerConfig {
             address: "127.0.0.1".to_string(),
             port: 8377,
+            names: Vec::new(),
         }
     }
 }

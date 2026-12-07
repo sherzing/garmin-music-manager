@@ -1,0 +1,331 @@
+//! Tests at the HTTP API seam for the watch: the app is started with a
+//! simulated watch (or none) and checked through HTTP responses, the way the
+//! UI sees it.
+
+mod common;
+
+use std::path::Path;
+use std::time::Duration;
+
+use common::{put, start_with_watch, wait_for_watch};
+use garmin_music_manager::App;
+use garmin_music_manager::watch::simulated::SimulatedWatch;
+use garmin_music_manager::watch::{NoWatch, WatchTiming};
+use serde_json::json;
+
+#[tokio::test]
+async fn with_no_watch_the_status_says_so_and_names_the_two_things_to_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = start_with_watch(dir.path(), "", NoWatch);
+
+    let watch = wait_for_watch(&app, "none").await;
+
+    assert_eq!(watch["simulated"], false);
+    assert_eq!(watch["message"], "No watch found.");
+    let checks = watch["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+    assert!(
+        checks[0].as_str().unwrap().contains("data cable"),
+        "{checks:?}"
+    );
+    assert!(
+        checks[1].as_str().unwrap().contains("USB Mode"),
+        "{checks:?}"
+    );
+    assert!(checks[1].as_str().unwrap().contains("MTP"), "{checks:?}");
+}
+
+/// A simulated watch of 1,000,000 bytes in `dir/watch`.
+fn simulated_watch(dir: &Path) -> SimulatedWatch {
+    SimulatedWatch::with_capacity(&dir.join("watch"), 1_000_000).unwrap()
+}
+
+/// Three audio files and a picture, put on the watch by another tool.
+fn put_files_of_another_tool(watch: &SimulatedWatch) {
+    let folder = watch.folder();
+    put(folder, "Music/Band/First Light/morning.mp3", "morning.mp3");
+    put(folder, "Podcasts/Show/episode.mp3", "episode.mp3");
+    put(folder, "Audiobooks/Book/book.m4b", "book.m4b");
+    common::put_text(folder, "Music/Band/First Light/cover.jpg", "x");
+}
+
+#[tokio::test]
+async fn a_plugged_in_watch_shows_its_name_used_and_free_space_and_its_audio_file_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    put_files_of_another_tool(&watch);
+    let identity_file = std::fs::metadata(watch.folder().join("GARMIN/GarminDevice.xml"))
+        .unwrap()
+        .len();
+    let app = start_with_watch(dir.path(), "", watch);
+
+    let status = wait_for_watch(&app, "plugged_in").await;
+
+    let used = 1472 + 1459 + 3384 + 1 + identity_file;
+    assert_eq!(
+        status,
+        json!({
+            "state": "plugged_in", "simulated": true, "name": "Simulated watch",
+            "capacity": 1_000_000, "used": used, "free": 1_000_000 - used,
+            "audio_files": 3,
+        })
+    );
+}
+
+#[tokio::test]
+async fn the_files_on_the_watch_are_listed_by_kind_with_tags_including_those_another_tool_put_there()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    put_files_of_another_tool(&watch);
+    let episode = watch.folder().join("Podcasts/Show/episode.mp3");
+    common::set_modified(&episode, 1_760_000_000);
+    let untagged = put(watch.folder(), "Music/untagged.mp3", "untagged.mp3");
+    common::set_modified(&untagged, 1_750_000_000);
+    common::set_modified(
+        &watch.folder().join("Music/Band/First Light/morning.mp3"),
+        1_740_000_000,
+    );
+    let app = start_with_watch(dir.path(), "", watch);
+    wait_for_watch(&app, "plugged_in").await;
+
+    let (status, body) = common::get_json(&app, "/api/watch/files").await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body["state"], "plugged_in");
+    assert_eq!(
+        body["music"],
+        json!([
+            {
+                "kind": "music", "path": "Music/Band/First Light/morning.mp3", "size": 1472,
+                "modified": 1_740_000_000,
+                "title": "Morning Song", "artist": "Fixture Band", "album": "First Light",
+            },
+            {
+                "kind": "music", "path": "Music/untagged.mp3",
+                "size": 1388, "modified": 1_750_000_000,
+                "title": null, "artist": null, "album": null,
+            },
+        ])
+    );
+    assert_eq!(
+        body["podcast"],
+        json!([{
+            "kind": "podcast", "path": "Podcasts/Show/episode.mp3", "size": 1459,
+            "modified": 1_760_000_000,
+            "title": "Episode One", "artist": "Fixture Host", "album": "Fixture Show",
+        }])
+    );
+    assert_eq!(body["audiobook"][0]["path"], "Audiobooks/Book/book.m4b");
+    assert_eq!(body["audiobook"][0]["title"], "Chapter One");
+    assert_eq!(body["audiobook"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_watch_held_by_another_program_is_reported_with_retry_and_retry_takes_it_once_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.hold_elsewhere(true);
+    let switches = watch.clone();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    // Looks once at the start, then only when asked to.
+    let timing = WatchTiming {
+        poll: Duration::from_secs(3600),
+        ..common::fast_watch_timing()
+    };
+    let app = App::with_timing(&config, watch, common::places(dir.path()), timing).unwrap();
+
+    let held = wait_for_watch(&app, "held").await;
+
+    assert_eq!(held["retry"], "/api/watch/retry");
+    let message = held["message"].as_str().unwrap();
+    assert!(
+        message.contains("Another program holds the watch"),
+        "{message}"
+    );
+    switches.hold_elsewhere(false);
+    let (status, _) = common::post_json(&app, "/api/watch/retry").await;
+    assert_eq!(status, 202);
+    wait_for_watch(&app, "plugged_in").await;
+}
+
+#[tokio::test]
+async fn a_watch_unplugged_while_running_shows_as_unplugged_and_comes_back_when_plugged_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    let switches = watch.clone();
+    let app = start_with_watch(dir.path(), "", watch);
+    wait_for_watch(&app, "plugged_in").await;
+
+    switches.unplug();
+    let unplugged = wait_for_watch(&app, "unplugged").await;
+
+    assert_eq!(unplugged["message"], "The watch was unplugged.");
+    assert_eq!(unplugged["checks"].as_array().unwrap().len(), 2);
+    let (_, files) = common::get_json(&app, "/api/watch/files").await;
+    assert_eq!(files["music"], json!([]));
+    switches.plug_in();
+    wait_for_watch(&app, "plugged_in").await;
+}
+
+#[tokio::test]
+async fn a_watch_plugged_in_after_the_start_appears_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.unplug();
+    let switches = watch.clone();
+    let app = start_with_watch(dir.path(), "", watch);
+    wait_for_watch(&app, "none").await;
+
+    switches.plug_in();
+
+    wait_for_watch(&app, "plugged_in").await;
+}
+
+#[tokio::test]
+async fn a_watch_that_stops_answering_is_let_go_with_a_message_and_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    let switches = watch.clone();
+    let app = start_with_watch(dir.path(), "", watch);
+    wait_for_watch(&app, "plugged_in").await;
+
+    switches.stop_answering(true);
+    let started = std::time::Instant::now();
+    let stuck = wait_for_watch(&app, "not_answering").await;
+
+    // The limit is 200 ms in the tests.
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    let message = stuck["message"].as_str().unwrap();
+    assert!(message.contains("stopped answering"), "{message}");
+    assert_eq!(stuck["retry"], "/api/watch/retry");
+    switches.stop_answering(false);
+    wait_for_watch(&app, "plugged_in").await;
+}
+
+#[tokio::test]
+async fn the_identity_files_content_appears_in_no_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    put_files_of_another_tool(&watch);
+    let app = start_with_watch(dir.path(), "", watch);
+    wait_for_watch(&app, "plugged_in").await;
+
+    for uri in ["/", "/api/status", "/api/watch/files", "/api/library"] {
+        let response = common::get_text(&app, uri).await;
+
+        assert!(
+            !response.contains(SimulatedWatch::IDENTITY_SENTINEL),
+            "{uri}: {response}"
+        );
+    }
+}
+
+/// `gmm serve` as its own process, with its log lines collected.
+struct Served {
+    child: std::process::Child,
+    address: std::net::SocketAddr,
+    log: std::sync::mpsc::Receiver<String>,
+    lines: Vec<String>,
+}
+
+impl Served {
+    /// Starts `gmm serve` with `args`, a config in `dir` that listens on a
+    /// free port, and home and cache folders inside `dir`.
+    fn start(dir: &Path, args: &[&std::ffi::OsStr]) -> Served {
+        use std::io::BufRead;
+        let config = dir.join("config.toml");
+        std::fs::write(&config, "[server]\naddress = \"127.0.0.1\"\nport = 0\n").unwrap();
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gmm"))
+            .arg("serve")
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .env("HOME", dir.join("home"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env_remove("GMM_CONFIG")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (send, log) = std::sync::mpsc::channel();
+        for stream in [
+            Box::new(child.stderr.take().unwrap()) as Box<dyn std::io::Read + Send>,
+            Box::new(child.stdout.take().unwrap()),
+        ] {
+            let send = send.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(stream).lines() {
+                    let _ = send.send(line.unwrap());
+                }
+            });
+        }
+        let mut served = Served {
+            child,
+            address: "127.0.0.1:0".parse().unwrap(),
+            log,
+            lines: Vec::new(),
+        };
+        let line = served.wait_for_line("serving on http://");
+        let address = line.split("http://").nth(1).unwrap().trim_end_matches('/');
+        served.address = address.parse().unwrap();
+        served
+    }
+
+    fn wait_for_line(&mut self, text: &str) -> String {
+        loop {
+            let line = self
+                .log
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("no line with {text:?} in 10 s: {:?}", self.lines));
+            self.lines.push(line.clone());
+            if line.contains(text) {
+                return line;
+            }
+        }
+    }
+
+    /// Stops the program and gives every line it logged.
+    fn stop(mut self) -> Vec<String> {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.lines.extend(self.log.iter());
+        self.lines
+    }
+}
+
+#[tokio::test]
+async fn gmm_serve_with_a_simulated_watch_labels_it_and_never_shows_or_logs_the_identity_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = SimulatedWatch::new(&dir.path().join("watch")).unwrap();
+    put_files_of_another_tool(&watch);
+    let mut served = Served::start(
+        dir.path(),
+        &["--simulated-watch".as_ref(), watch.folder().as_os_str()],
+    );
+
+    let started = std::time::Instant::now();
+    let mut status = String::new();
+    while started.elapsed() < Duration::from_secs(5) && !status.contains("plugged_in") {
+        status = common::get_over_socket(served.address, "/api/status").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let files = common::get_over_socket(served.address, "/api/watch/files").await;
+    served.wait_for_line("Simulated watch");
+    let log = served.stop();
+
+    assert!(status.contains(r#""state":"plugged_in""#), "{status}");
+    assert!(status.contains(r#""simulated":true"#), "{status}");
+    assert!(
+        files.contains("Music/Band/First Light/morning.mp3"),
+        "{files}"
+    );
+    for text in [&status, &files, &log.join("\n")] {
+        assert!(!text.contains(SimulatedWatch::IDENTITY_SENTINEL), "{text}");
+    }
+}

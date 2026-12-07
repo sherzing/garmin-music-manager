@@ -3,6 +3,7 @@
 
 mod api;
 pub mod config;
+mod guard;
 pub mod library;
 mod scanner;
 pub mod watch;
@@ -15,8 +16,10 @@ use axum::Router;
 
 use crate::api::AppState;
 use crate::config::{Config, ConfigError};
+use crate::guard::Guard;
 use crate::scanner::Scanner;
-use crate::watch::Watch;
+use crate::watch::keeper::Keeper;
+use crate::watch::{Watch, WatchTiming};
 
 /// The folders of this computer the app uses outside the library.
 #[derive(Clone, Debug, Default)]
@@ -52,6 +55,7 @@ impl Places {
 /// The app, built from a config file plus a watch implementation.
 pub struct App {
     state: Arc<AppState>,
+    guard: Arc<Guard>,
     listen: SocketAddr,
 }
 
@@ -92,7 +96,19 @@ impl App {
     }
 
     /// Like [`App::from_config_file`], with the home and cache folders given.
-    pub fn with_places(path: &Path, _watch: impl Watch, places: Places) -> Result<App, StartError> {
+    pub fn with_places(path: &Path, watch: impl Watch, places: Places) -> Result<App, StartError> {
+        App::with_timing(path, watch, places, WatchTiming::default())
+    }
+
+    /// Like [`App::with_places`], with how often to look for the watch and
+    /// how long to wait for it given. The watch keeper starts in the
+    /// background.
+    pub fn with_timing(
+        path: &Path,
+        watch: impl Watch,
+        places: Places,
+        timing: WatchTiming,
+    ) -> Result<App, StartError> {
         let config = Config::load(path, places.home.as_deref()).map_err(StartError::Config)?;
         let server = &config.config.server;
         let address: IpAddr = server
@@ -103,9 +119,16 @@ impl App {
             return Err(StartError::WildcardAddress(server.address.clone()));
         }
         let listen = SocketAddr::new(address, server.port);
+        let guard = Arc::new(Guard::new(address, &server.names));
         let scanner = Scanner::start(config.config.library.clone(), places.cache_folder());
+        let keeper = Keeper::start(Box::new(watch), timing);
         Ok(App {
-            state: Arc::new(AppState { config, scanner }),
+            state: Arc::new(AppState {
+                config,
+                scanner,
+                keeper,
+            }),
+            guard,
             listen,
         })
     }
@@ -130,7 +153,7 @@ impl App {
     }
 
     pub fn router(&self) -> Router {
-        api::router(self.state.clone())
+        api::router(self.state.clone(), self.guard.clone())
     }
 }
 

@@ -15,7 +15,7 @@ mod cache;
 mod group;
 mod scan;
 mod search;
-mod tags;
+pub(crate) mod tags;
 mod walk;
 
 /// Whether an item is music, a podcast or an audiobook.

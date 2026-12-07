@@ -12,8 +12,11 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
+use crate::guard::{self, Guard};
 use crate::library::{AudioFile, Kind, Library, Unit};
 use crate::scanner::Scanner;
+use crate::watch::WatchFile;
+use crate::watch::keeper::{Keeper, Seen};
 
 /// The placeholder page, embedded in the program.
 const UI_PAGE: &str = include_str!("../ui/index.html");
@@ -21,16 +24,20 @@ const UI_PAGE: &str = include_str!("../ui/index.html");
 pub(crate) struct AppState {
     pub config: LoadedConfig,
     pub scanner: Scanner,
+    pub keeper: Keeper,
 }
 
-pub(crate) fn router(state: Arc<AppState>) -> Router {
+pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
     Router::new()
         .route("/", get(|| async { Html(UI_PAGE) }))
         .route("/api/status", get(status))
         .route("/api/library", get(library_units))
         .route("/api/library/album", get(album))
         .route("/api/library/rescan", post(rescan))
+        .route("/api/watch/files", get(watch_files))
+        .route("/api/watch/retry", post(watch_retry))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(guard, guard::check))
 }
 
 #[derive(Serialize)]
@@ -39,7 +46,7 @@ struct Status {
     config: ConfigStatus,
     library: LibraryStatus,
     scan: ScanStatus,
-    watch: &'static str,
+    watch: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -108,8 +115,60 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
             files_found: progress.scan.files_found,
             files_read: progress.scan.files_read,
         },
-        watch: "none",
+        watch: watch_status(&state.keeper.seen(), state.keeper.is_simulated()),
     })
+}
+
+/// The things to check when no watch is found (spec W3).
+const CHECKS: [&str; 2] = [
+    "A data cable: many charging cables carry no data. Plug straight into the computer.",
+    "USB Mode = MTP on the watch (Settings > System > USB Mode).",
+];
+
+/// Where the UI sends a Retry.
+const RETRY: &str = "/api/watch/retry";
+
+/// The watch part of the status, one shape per state.
+fn watch_status(seen: &Seen, simulated: bool) -> serde_json::Value {
+    match seen {
+        Seen::Looking => serde_json::json!({
+            "state": "looking", "simulated": simulated,
+            "message": "Looking for the watch.",
+        }),
+        Seen::None => serde_json::json!({
+            "state": "none", "simulated": simulated,
+            "message": "No watch found.", "checks": CHECKS,
+        }),
+        Seen::Unplugged => serde_json::json!({
+            "state": "unplugged", "simulated": simulated,
+            "message": "The watch was unplugged.", "checks": CHECKS,
+        }),
+        Seen::NotAnswering => serde_json::json!({
+            "state": "not_answering", "simulated": simulated,
+            "message": "The watch stopped answering, so the app let go of it. Unplug it, \
+                        plug it in again, then Retry.",
+            "retry": RETRY,
+        }),
+        Seen::Failed(why) => serde_json::json!({
+            "state": "failed", "simulated": simulated,
+            "message": why, "retry": RETRY,
+        }),
+        Seen::Held => serde_json::json!({
+            "state": "held", "simulated": simulated,
+            "message": "Another program holds the watch. Close it (on Linux usually the file \
+                        manager showing the watch; on macOS Garmin Express or Android File \
+                        Transfer), then Retry.",
+            "retry": RETRY,
+        }),
+        Seen::PluggedIn(on_watch) => serde_json::json!({
+            "state": "plugged_in", "simulated": simulated,
+            "name": on_watch.name,
+            "capacity": on_watch.space.capacity,
+            "used": on_watch.space.used(),
+            "free": on_watch.space.free,
+            "audio_files": on_watch.files.len(),
+        }),
+    }
 }
 
 /// A pick unit as the listing shows it: an album without its tracks (they
@@ -317,5 +376,30 @@ async fn album(State(state): State<Arc<AppState>>, Query(query): Query<IdQuery>)
 /// scan runs in the background; `/api/status` follows it.
 async fn rescan(State(state): State<Arc<AppState>>) -> StatusCode {
     state.scanner.rescan();
+    StatusCode::ACCEPTED
+}
+
+/// The audio files on the watch by kind, as the watch was last seen. Empty
+/// lists when no watch is plugged in; `state` says which.
+async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let seen = state.keeper.seen();
+    let watch_state = watch_status(&seen, state.keeper.is_simulated())["state"].clone();
+    let files: &[WatchFile] = match &seen {
+        Seen::PluggedIn(on_watch) => &on_watch.files,
+        _ => &[],
+    };
+    let of_kind = |kind: Kind| files.iter().filter(|f| f.kind == kind).collect::<Vec<_>>();
+    Json(serde_json::json!({
+        "state": watch_state,
+        "music": of_kind(Kind::Music),
+        "podcast": of_kind(Kind::Podcast),
+        "audiobook": of_kind(Kind::Audiobook),
+    }))
+}
+
+/// Looks for the watch again now (the Retry). With a watch plugged in, reads
+/// its files again. `/api/status` follows.
+async fn watch_retry(State(state): State<Arc<AppState>>) -> StatusCode {
+    state.keeper.retry();
     StatusCode::ACCEPTED
 }

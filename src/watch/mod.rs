@@ -1,0 +1,330 @@
+//! The watch port: the one boundary everything that touches the watch goes
+//! through (ADR 001).
+//!
+//! A [`Watch`] is a way to reach a watch. [`Watch::open`] takes hold of it
+//! and gives a [`Session`]; only one program can hold the watch at a time,
+//! and dropping the session lets go of it. Objects on the watch (files and
+//! folders) have [`Handle`]s that are valid for one session.
+//!
+//! The port is synchronous: USB calls block, so the app calls it from its own
+//! threads, never from the async runtime that serves HTTP. Every operation
+//! gives up with [`WatchError::NotAnswering`] when the watch makes no
+//! progress for [`Limits::no_progress`], and ends early with
+//! [`WatchError::Stopped`] when its [`Stop`] is pulled from another thread.
+//!
+//! Two things implement the port: [`simulated::SimulatedWatch`] for tests and
+//! development, and later an MTP implementation for the real watch.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::library::Kind;
+
+pub(crate) mod keeper;
+pub mod simulated;
+
+/// A way to reach a watch.
+pub trait Watch: Send + Sync + 'static {
+    /// Takes hold of the watch. Fails with [`WatchError::NoWatch`] when none
+    /// is plugged in and [`WatchError::HeldElsewhere`] when another program
+    /// holds it.
+    fn open(&self, limits: Limits) -> Result<Box<dyn Session>, WatchError>;
+
+    /// True for a simulated watch, so the app can label it as such.
+    fn is_simulated(&self) -> bool {
+        false
+    }
+}
+
+impl<W: Watch + ?Sized> Watch for Box<W> {
+    fn open(&self, limits: Limits) -> Result<Box<dyn Session>, WatchError> {
+        (**self).open(limits)
+    }
+
+    fn is_simulated(&self) -> bool {
+        (**self).is_simulated()
+    }
+}
+
+/// The watch, held by this program.
+pub trait Session: Send {
+    /// The watch's name as it gives it, such as its model.
+    fn name(&self) -> String;
+
+    /// The size of the watch's storage and how much of it is free.
+    fn space(&mut self, stop: &Stop) -> Result<Space, WatchError>;
+
+    /// The files and folders directly in `folder` ([`Handle::TOP`] for the
+    /// top of the storage).
+    fn list(&mut self, folder: Handle, stop: &Stop) -> Result<Vec<Object>, WatchError>;
+
+    /// Makes a folder named `name` in `parent` and gives its handle.
+    fn create_folder(
+        &mut self,
+        parent: Handle,
+        name: &str,
+        stop: &Stop,
+    ) -> Result<Handle, WatchError>;
+
+    /// Sends a new file named `name` into `parent`: `size` bytes, read from
+    /// `data`. Nothing is ever overwritten: a name that is already in
+    /// `parent` is refused with [`Refusal::AlreadyThere`] and the file there
+    /// stays as it was. The watch may answer only long after the last byte.
+    /// An `Ok` is the watch's word only: check the file by listing.
+    fn send(
+        &mut self,
+        parent: Handle,
+        name: &str,
+        size: u64,
+        data: &mut dyn Read,
+        stop: &Stop,
+    ) -> Result<Handle, WatchError>;
+
+    /// Deletes a file, or an empty folder.
+    fn delete(&mut self, object: Handle, stop: &Stop) -> Result<(), WatchError>;
+
+    /// Reads a file from the watch into `out`.
+    fn read(&mut self, object: Handle, out: &mut dyn Write, stop: &Stop) -> Result<(), WatchError>;
+}
+
+/// An object on the watch, valid for one session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Handle(pub u32);
+
+impl Handle {
+    /// The top of the watch's storage (MTP's "root", parent `0xFFFFFFFF`).
+    pub const TOP: Handle = Handle(0xFFFF_FFFF);
+}
+
+/// A file or folder on the watch, as a listing gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    pub handle: Handle,
+    pub name: String,
+    pub is_folder: bool,
+    /// Bytes; 0 for a folder.
+    pub size: u64,
+    /// Seconds since the Unix epoch, when the watch gives it.
+    pub modified: Option<i64>,
+    /// Title, artist and album, when the watch gives them.
+    pub tags: ObjectTags,
+}
+
+/// The tags the watch may report for an audio file. Each may be missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ObjectTags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+/// The watch's storage, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Space {
+    pub capacity: u64,
+    pub free: u64,
+}
+
+impl Space {
+    pub fn used(&self) -> u64 {
+        self.capacity.saturating_sub(self.free)
+    }
+}
+
+/// How long the app waits for the watch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// An operation that makes no progress for this long is ended (spec W4).
+    pub no_progress: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            no_progress: Duration::from_secs(30),
+        }
+    }
+}
+
+/// How the app keeps an eye on the watch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchTiming {
+    /// How often the app looks for a watch being plugged in or unplugged.
+    /// Spec W3 and W5 ask for 5 s at most.
+    pub poll: Duration,
+    pub limits: Limits,
+}
+
+impl Default for WatchTiming {
+    fn default() -> Self {
+        WatchTiming {
+            poll: Duration::from_secs(2),
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// Ends watch operations early. Clones share the same switch: pulling it on
+/// one thread stops the operations given any of the clones.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub fn new() -> Stop {
+        Stop::default()
+    }
+
+    /// Asks the operations that use this stop to end as soon as they can.
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// What can go wrong with the watch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchError {
+    /// No watch is plugged in (or it is not in MTP mode).
+    NoWatch,
+    /// Another program holds the watch.
+    HeldElsewhere,
+    /// The watch went away during the operation.
+    Unplugged,
+    /// The watch said no.
+    Refused(Refusal),
+    /// The watch made no progress within the limit.
+    NotAnswering,
+    /// The operation was stopped by this program.
+    Stopped,
+}
+
+/// Why the watch said no.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Something with that name is already there; nothing was overwritten.
+    AlreadyThere,
+    /// Not enough free space.
+    Full,
+    /// No such object (any more).
+    NotFound,
+    /// The name cannot be used on the watch.
+    BadName,
+    /// A folder that is not empty cannot be deleted.
+    NotEmpty,
+    /// Anything else, as the watch put it.
+    Other(String),
+}
+
+impl std::fmt::Display for WatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WatchError::NoWatch => write!(f, "No watch is plugged in."),
+            WatchError::HeldElsewhere => write!(f, "Another program holds the watch."),
+            WatchError::Unplugged => write!(f, "The watch was unplugged."),
+            WatchError::Refused(why) => write!(f, "The watch refused: {why}."),
+            WatchError::NotAnswering => write!(f, "The watch stopped answering."),
+            WatchError::Stopped => write!(f, "Stopped."),
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::AlreadyThere => write!(f, "a file with that name is already there"),
+            Refusal::Full => write!(f, "not enough free space"),
+            Refusal::NotFound => write!(f, "no such file"),
+            Refusal::BadName => write!(f, "the name cannot be used on the watch"),
+            Refusal::NotEmpty => write!(f, "the folder is not empty"),
+            Refusal::Other(what) => write!(f, "{what}"),
+        }
+    }
+}
+
+impl std::error::Error for WatchError {}
+
+/// An audio file on the watch, in one of the folders for a kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WatchFile {
+    pub kind: Kind,
+    /// From the top of the watch, with `/` between folders, such as
+    /// `Music/Band/Album/01.mp3`.
+    pub path: String,
+    pub size: u64,
+    pub modified: Option<i64>,
+    #[serde(flatten)]
+    pub tags: ObjectTags,
+}
+
+/// The watch's folder for each kind. The watch treats names without regard
+/// to case.
+fn kind_of_top_folder(name: &str) -> Option<Kind> {
+    match name.to_lowercase().as_str() {
+        "music" => Some(Kind::Music),
+        "podcasts" => Some(Kind::Podcast),
+        "audiobooks" => Some(Kind::Audiobook),
+        _ => None,
+    }
+}
+
+/// Every audio file in the watch's music, podcast and audiobook folders and
+/// the folders below them, by path. Nothing else on the watch is read.
+pub(crate) fn audio_files(
+    session: &mut dyn Session,
+    stop: &Stop,
+) -> Result<Vec<WatchFile>, WatchError> {
+    let mut files = Vec::new();
+    for top in session.list(Handle::TOP, stop)? {
+        let Some(kind) = kind_of_top_folder(&top.name).filter(|_| top.is_folder) else {
+            continue;
+        };
+        let mut folders = vec![(top.handle, top.name)];
+        while let Some((folder, path)) = folders.pop() {
+            for object in session.list(folder, stop)? {
+                let object_path = format!("{path}/{}", object.name);
+                if object.is_folder {
+                    folders.push((object.handle, object_path));
+                } else if crate::library::tags::audio_extension(Path::new(&object.name)).is_some() {
+                    files.push(WatchFile {
+                        kind,
+                        path: object_path,
+                        size: object.size,
+                        modified: object.modified,
+                        tags: object.tags,
+                    });
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// Refuses a name that is empty, `.` or `..`, or holds a path separator or
+/// a NUL, so a name can never reach outside its folder. Every implementation
+/// checks names with this before it touches the watch.
+pub(crate) fn check_name(name: &str) -> Result<(), WatchError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        Err(WatchError::Refused(Refusal::BadName))
+    } else {
+        Ok(())
+    }
+}
+
+/// No watch at all: every open says [`WatchError::NoWatch`]. The program uses
+/// this until the real watch is built in.
+pub struct NoWatch;
+
+impl Watch for NoWatch {
+    fn open(&self, _limits: Limits) -> Result<Box<dyn Session>, WatchError> {
+        Err(WatchError::NoWatch)
+    }
+}

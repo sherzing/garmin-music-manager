@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+gethostname = "1.1.0"
 lofty = { version = "0.26.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"

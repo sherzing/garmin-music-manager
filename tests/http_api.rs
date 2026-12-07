@@ -9,7 +9,6 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use garmin_music_manager::App;
 use garmin_music_manager::watch::NoWatch;
-use tower::ServiceExt;
 
 fn write_config(dir: &Path, text: &str) -> std::path::PathBuf {
     let path = dir.join("config.toml");
@@ -23,11 +22,7 @@ fn app_from(config: &Path) -> App {
 }
 
 async fn get(app: &App, uri: &str) -> (StatusCode, Option<String>, String) {
-    let response = app
-        .router()
-        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = common::send(app, Request::get(uri).body(Body::empty()).unwrap()).await;
     let status = response.status();
     let content_type = response
         .headers()
@@ -90,7 +85,7 @@ async fn status_reports_version_library_folders_per_kind_with_reachable_and_no_w
         serde_json::json!([{ "path": podcasts.to_str().unwrap(), "reachable": false }])
     );
     assert_eq!(body["library"]["audiobooks"], serde_json::json!([]));
-    assert_eq!(body["watch"], "none");
+    assert_eq!(common::wait_for_watch(&app, "none").await["state"], "none");
 }
 
 #[tokio::test]
@@ -171,7 +166,7 @@ async fn the_started_server_answers_the_page_and_the_status_on_its_address() {
     );
     let status = get_over_socket(address, "/api/status").await;
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-    assert!(status.contains(r#""watch":"none""#), "{status}");
+    assert!(status.contains(r#""watch":{"#), "{status}");
 }
 
 #[tokio::test]
