@@ -1,0 +1,15 @@
+# Overview
+
+_Living doc: what this product is now. Claude keeps it current at every slice fold-back._
+
+- **What:** A tool to see what audio is on a Garmin watch, browse the local library, and copy what you pick onto the watch over the USB cable. It is one program that serves a local web UI. Slice 01 is being built.
+- **For whom:** Me. One person, one watch, a few computers (Ubuntu, Omarchy and macOS).
+- **Measured against (reference products):**
+  - **Garmin's own tooling** is what this replaces. The bar: it keeps working after a watch software update.
+  - **omapods**, the AirPods panel for Omarchy, is the model for the UI: a dark panel, monospace type, small uppercase section labels, thin level bars, rows with a check mark for the current choice. <https://plugins.omarchy.org/plugin.html?id=io.github.thisisgm.omapods> (source: <https://github.com/thisisgm/omarchy-pods>)
+
+## Slices
+
+- [01-copy-to-watch](../sdlc/01-copy-to-watch/intent.md): spec accepted, in build (epic `garmin-music-manager-0n9`)
+- 02: playlists (not started)
+- 03: removing audio from the watch, and an Omarchy bar panel (not started)

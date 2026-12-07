@@ -1,0 +1,374 @@
+<!doctype html>
+<!--
+  PROTOTYPE, throwaway. Not production code.
+  Question: what should the app look like? Three structurally different layouts in the omapods look.
+  Switch with ?variant=A|B|C (or the bar at the bottom, or the arrow keys). ?scenario= picks a state:
+  ok | nowatch | busy | nolib | nospace | partial.
+  ?picks=m2,p1 presets the picks and ?copy=1 starts the simulated copy, so a state can be linked to.
+  All data is made up. Nothing is saved; a reload resets everything. Copying is simulated.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>garmin-music-manager · mockup</title>
+<style>
+:root{
+  --bg:#0e0e0e; --panel:#1a1a1a; --hover:#222; --line:#2c2c2c;
+  --text:#e6e3d8; --muted:#aaa79d; --faint:#8f8c83;
+  --accent:#e07a5f; --bar:#d9d6c9; --other:#77746c; --track:#383838;
+  --warn:#e3b55c; --bad:#ee7468;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--text);min-height:100vh;padding:28px 28px 120px;
+  font:13px/1.5 "JetBrainsMono Nerd Font","JetBrains Mono","Berkeley Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.01em}
+button,input,select{font:inherit;color:inherit;letter-spacing:inherit}
+button{cursor:pointer}
+:focus-visible{outline:1px solid var(--accent);outline-offset:2px;border-radius:4px}
+.panel{background:var(--panel);border:1px solid var(--accent);border-radius:10px;padding:18px 20px}
+.panel.quiet{border-color:var(--line)}
+.label{font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin:0 0 8px}
+.label span{font-weight:400;letter-spacing:.04em;text-transform:none}
+.sep{height:1px;background:var(--line);margin:14px 0;border:0}
+.head{display:flex;gap:14px;align-items:center}
+.head svg{flex:none;color:var(--text)}
+.head h1{font-size:16px;font-weight:500;margin:0;letter-spacing:.04em}
+.head p{margin:0;font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
+.bar{height:5px;border-radius:3px;background:var(--track);overflow:hidden;display:flex}
+.bar i{display:block;height:100%;background:var(--bar)}
+.bar i.other{background:var(--other)} .bar i.add{background:var(--accent)} .bar i.over{background:var(--bad)}
+.kv{display:grid;grid-template-columns:64px 1fr 62px;gap:12px;align-items:center;color:var(--muted);padding:3px 0}
+.kv b{font-weight:400;color:var(--text);text-align:right}
+.note{color:var(--faint);font-size:12px;margin:8px 0 0}
+.msg{color:var(--muted);padding:6px 0}
+.msg strong{color:var(--text);font-weight:500}
+.msg.warn strong{color:var(--warn)} .msg.bad strong{color:var(--bad)}
+.btn{background:none;border:1px solid var(--accent);color:var(--text);border-radius:6px;padding:6px 14px;min-height:34px}
+.btn:hover{background:#2a1f1b}
+.btn.plain{border-color:var(--line);color:var(--muted)} .btn.plain:hover{background:var(--hover)}
+.btn[disabled]{border-color:var(--line);color:var(--faint);cursor:not-allowed;background:none}
+.search{display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:2px 0 8px}
+.search label{color:var(--faint)}
+.search input{flex:1;background:none;border:0;outline:0;color:var(--text);min-width:0;padding:6px 0}
+.search input::placeholder{color:var(--faint)}
+.search kbd{font:inherit;font-size:11px;color:var(--faint);border:1px solid var(--line);border-radius:4px;padding:0 6px}
+.opt{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;background:none;border:0;
+  color:var(--muted);padding:5px 8px;border-radius:6px;text-align:left;min-height:30px}
+.opt:hover{background:var(--hover)}
+.opt[aria-pressed="true"]{color:var(--text)}
+.opt[aria-pressed="true"]::after{content:"\2713"}
+.opt[disabled]{color:#5e5c56;cursor:not-allowed;background:none}
+.opt small{color:var(--faint);font-size:11px;margin-left:auto;white-space:nowrap}
+.row{display:grid;grid-template-columns:minmax(0,1fr) 62px 80px 88px;gap:14px;align-items:center;padding:2px 8px;border-radius:6px}
+.row:hover{background:var(--hover)}
+.pick{display:grid;grid-template-columns:14px 1fr;gap:12px;align-items:center;background:none;border:0;text-align:left;
+  padding:6px 0;min-width:0;color:var(--muted)}
+.pick[disabled]{cursor:default}
+.pick>span:last-child{min-width:0}
+.box{width:12px;height:12px;border:1px solid var(--faint);border-radius:3px}
+.picked .box{background:var(--accent);border-color:var(--accent)}
+.onw .box{border-style:dotted;opacity:.5}
+.t{color:var(--text);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sub{color:var(--faint);font-size:12px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meta{color:var(--muted);font-size:12px;text-align:right;white-space:nowrap}
+.tag{color:var(--warn);font-size:11px}
+.chip{background:none;border:1px solid var(--line);border-radius:999px;padding:1px 6px;font-size:11px;color:var(--muted);width:80px;min-height:24px}
+.chip:hover{border-color:var(--faint)}
+.chip.new{color:var(--text);border-color:#66635b}
+.chip.finished{color:var(--faint)}
+.chip.none{visibility:hidden}
+.where{font-size:11px;color:var(--faint);white-space:nowrap;text-align:right}
+.where.yes{color:var(--bar)}
+.list{display:flex;flex-direction:column;gap:1px}
+.empty{color:var(--faint);padding:14px 8px}
+.tray{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}
+.trayline{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+.steps{display:flex;flex-direction:column;gap:2px;margin:10px 0}
+.step{display:grid;grid-template-columns:1fr auto;gap:12px;color:var(--muted);padding:2px 0}
+.step .s{font-size:12px;color:var(--faint)} .step .s.done{color:var(--bar)} .step .s.failed{color:var(--bad)} .step .s.live{color:var(--accent)}
+
+/* A: two panes */
+.A{display:grid;grid-template-columns:380px minmax(0,1fr);gap:20px;max-width:1280px;margin:0 auto;align-items:start}
+.A .filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:14px 0 4px}
+.A>.panel:first-child{position:sticky;top:20px}
+.A .tray{position:sticky;bottom:86px;background:var(--panel);padding-bottom:4px;margin-bottom:-4px}
+.A .wl .row{grid-template-columns:minmax(0,1fr) 58px 80px;gap:10px}
+@media (max-width:900px){.A>.panel:first-child{position:static}.A{grid-template-columns:1fr}.A .filters{grid-template-columns:1fr}}
+
+/* B: one panel */
+.B{max-width:560px;margin:0 auto}
+.B .row{grid-template-columns:minmax(0,1fr) 54px 80px 82px;gap:10px}
+.B .seg{display:flex;flex-wrap:wrap;gap:2px 4px;margin:0 0 6px}
+.B .seg .opt{width:auto;padding:4px 10px;gap:8px}
+.B .segrow{display:grid;grid-template-columns:86px 1fr;align-items:start;gap:8px}
+.B .segrow .label{margin:9px 0 0}
+.B .foot{position:sticky;bottom:86px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin-top:14px}
+
+/* C: shelves */
+.C{max-width:1320px;margin:0 auto;display:grid;grid-template-columns:236px minmax(0,1fr) 330px;gap:20px;align-items:start}
+.C .top{grid-column:1/-1;display:grid;grid-template-columns:auto 1fr auto;gap:24px;align-items:center}
+.C .shelf{margin-bottom:16px}
+.C .rail{position:sticky;top:20px}
+.C .q{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;padding:4px 0;color:var(--muted)}
+.C .q button{background:none;border:0;color:var(--faint);padding:2px 6px}
+@media (max-width:1000px){.C{grid-template-columns:1fr}.C .top{grid-template-columns:1fr}.C .rail{position:static}}
+
+/* prototype chrome: not part of the design */
+#proto{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:9;display:flex;flex-direction:column;gap:6px;align-items:center;
+  font:12px/1.4 system-ui,sans-serif;letter-spacing:0;max-width:calc(100vw - 24px)}
+#proto .pill{background:#f4f1e8;color:#111;border-radius:999px;box-shadow:0 6px 24px rgba(0,0,0,.6);display:flex;align-items:center;gap:6px;padding:5px 8px;flex-wrap:wrap;justify-content:center}
+#proto button,#proto select{background:#fff;border:1px solid #bbb;border-radius:999px;color:#111;padding:4px 10px;font:inherit}
+#proto b{min-width:128px;text-align:center}
+#proto code{background:#000c;color:#cfcbbd;border-radius:6px;padding:3px 8px;font:11px/1.4 ui-monospace,Menlo,monospace;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="proto"></div>
+<script>
+// ---------- made-up data ----------
+const LIB = [
+  {id:'m1',kind:'music',title:'Harbour Static',by:'Northern Lines',info:'2019 · 11 tracks',files:11,mb:96,fmt:'mp3',onWatch:true},
+  {id:'m2',kind:'music',title:'Glass Meridian',by:'Ada Voss',info:'2022 · 9 tracks',files:9,mb:310,fmt:'flac',onWatch:false},
+  {id:'m3',kind:'music',title:'Low Tide Radio',by:'The Quiet Engines',info:'2016 · 12 tracks',files:12,mb:104,fmt:'mp3',onWatch:true},
+  {id:'m4',kind:'music',title:'Night Bus to Anywhere',by:'Kito Maren',info:'2024 · 10 tracks',files:10,mb:88,fmt:'mp3',onWatch:false},
+  {id:'m5',kind:'music',title:'Paper Satellites',by:'Mono Garden',info:'2011 · 14 tracks',files:14,mb:402,fmt:'flac',onWatch:false},
+  {id:'m6',kind:'music',title:'Tempo Run 170',by:'Various artists',info:'2023 · 24 tracks',files:24,mb:210,fmt:'mp3',onWatch:true},
+  {id:'m7',kind:'music',title:'Two Hour Warehouse Mix',by:'DJ Ostrander',info:'single track · 1 h 58 min',files:1,mb:165,fmt:'mp3',onWatch:false},
+  {id:'m8',kind:'music',title:'Small Hours',by:'Lena Arkwright',info:'2020 · 8 tracks',files:8,mb:61,fmt:'m4a',onWatch:false},
+  {id:'m9',kind:'music',title:'old mixtape 04',by:'no tags, named after the folder',info:'17 tracks',files:17,mb:73,fmt:'wma',onWatch:false},
+  {id:'p1',kind:'podcast',title:'212 · The database that wasn\'t',by:'Signal Path',info:'4 Dec · 54 min',files:1,mb:49,fmt:'mp3',state:'new',onWatch:false},
+  {id:'p2',kind:'podcast',title:'211 · Queues all the way down',by:'Signal Path',info:'27 Nov · 61 min',files:1,mb:56,fmt:'mp3',state:'new',onWatch:true},
+  {id:'p3',kind:'podcast',title:'210 · What the logs said',by:'Signal Path',info:'20 Nov · 58 min',files:1,mb:53,fmt:'mp3',state:'started',onWatch:true},
+  {id:'p4',kind:'podcast',title:'209 · Small tools',by:'Signal Path',info:'13 Nov · 47 min',files:1,mb:43,fmt:'mp3',state:'finished',onWatch:true},
+  {id:'p5',kind:'podcast',title:'88 · Winter base building',by:'The Long Run',info:'2 Dec · 72 min',files:1,mb:66,fmt:'mp3',state:'new',onWatch:false},
+  {id:'p6',kind:'podcast',title:'87 · Fuel for the long day',by:'The Long Run',info:'25 Nov · 65 min',files:1,mb:60,fmt:'mp3',state:'finished',onWatch:false},
+  {id:'p7',kind:'podcast',title:'41 · Maps of small places',by:'Field Notes',info:'30 Nov · 38 min',files:1,mb:35,fmt:'opus',state:'started',onWatch:true},
+  {id:'p8',kind:'podcast',title:'40 · The ferry timetable',by:'Field Notes',info:'16 Nov · 41 min',files:1,mb:38,fmt:'opus',state:'finished',onWatch:true},
+  {id:'b1',kind:'audiobook',title:'The Cartographer\'s Winter',by:'Ilse Brandt',info:'11 h 20 min · 14 parts',files:14,mb:312,fmt:'m4b',state:'started',onWatch:true},
+  {id:'b2',kind:'audiobook',title:'A Short History of Tides',by:'Rowan Achebe',info:'7 h 05 min · 1 file',files:1,mb:198,fmt:'m4b',state:'new',onWatch:false},
+  {id:'b3',kind:'audiobook',title:'Signal and Shore',by:'M. K. Durrant',info:'9 h 40 min · 22 parts',files:22,mb:540,fmt:'mp3',state:'finished',onWatch:true},
+  {id:'b4',kind:'audiobook',title:'The Quiet Engine',by:'Petra Solheim',info:'13 h 10 min · 31 parts',files:31,mb:610,fmt:'mp3',state:'new',onWatch:false},
+  {id:'b5',kind:'audiobook',title:'Notes from a Lighthouse',by:'Tomas Reyes',info:'5 h 30 min · 9 parts',files:9,mb:151,fmt:'mp3',state:'finished',onWatch:false},
+  {id:'w1',kind:'music',title:'Race Day Mix',by:'not in the library',info:'14 tracks',files:14,mb:122,fmt:'mp3',onWatch:true,watchOnly:true},
+];
+const KINDS = {all:'All',music:'Music',podcast:'Podcasts',audiobook:'Audiobooks'};
+const PLACES = {any:'Everything',watch:'On the watch',notwatch:'Not on the watch'};
+const LISTEN = {any:'Any',new:'New',notfinished:'Not finished',finished:'Finished'};
+const VARIANTS = {A:'Two panes',B:'One panel',C:'Shelves and a queue'};
+const SCENARIOS = {ok:'Watch connected',nowatch:'No watch',busy:'Watch busy',nolib:'Library not reachable',nospace:'Not enough space',partial:'Copy fails part-way'};
+const TOTAL_GB = 32, LIB_PATH = '/mnt/share/audio';
+
+// ---------- state (in memory only) ----------
+const url = new URL(location.href);
+const S = {variant: VARIANTS[url.searchParams.get('variant')] ? url.searchParams.get('variant') : 'A',
+  scenario: SCENARIOS[url.searchParams.get('scenario')] ? url.searchParams.get('scenario') : 'ok',
+  kind:'all', place:'any', listen:'any', q:'',
+  picks:new Set((url.searchParams.get('picks') || '').split(',').filter(id => LIB.some(x => x.id === id && !x.onWatch))), copy:null};
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const byId = id => LIB.find(x => x.id === id);
+const hasWatch = () => S.scenario !== 'nowatch' && S.scenario !== 'busy';
+const hasLib = () => S.scenario !== 'nolib';
+const converts = it => ['flac','wma','opus','ogg'].includes(it.fmt);
+const sizeAfter = it => it.fmt === 'flac' ? Math.round(it.mb * .35) : it.mb;
+const size = mb => mb >= 1024 ? (mb/1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
+const gb = mb => (mb/1024).toFixed(1) + ' GB';
+const onWatch = () => LIB.filter(x => x.onWatch);
+const audioMb = () => onWatch().reduce((n,x) => n + sizeAfter(x), 0);
+const otherMb = () => (S.scenario === 'nospace' ? 30.05 : 19.4) * 1024;
+const freeMb = () => TOTAL_GB*1024 - otherMb() - audioMb();
+const pickMb = () => [...S.picks].reduce((n,id) => n + sizeAfter(byId(id)), 0);
+const fileCount = () => onWatch().reduce((n,x) => n + x.files, 0);
+function visible(it, o = {}) {
+  const kind = o.kind ?? S.kind, place = o.place ?? S.place, listen = o.listen ?? S.listen;
+  if (it.watchOnly && !hasWatch()) return false;
+  if (!it.watchOnly && !hasLib() && !it.onWatch) return false;
+  if (kind !== 'all' && it.kind !== kind) return false;
+  if (hasWatch() && place === 'watch' && !it.onWatch) return false;
+  if (hasWatch() && place === 'notwatch' && it.onWatch) return false;
+  if (listen !== 'any') {
+    if (it.kind === 'music') return false;
+    if (listen === 'new' && it.state !== 'new') return false;
+    if (listen === 'notfinished' && it.state === 'finished') return false;
+    if (listen === 'finished' && it.state !== 'finished') return false;
+  }
+  const hay = (it.title + ' ' + it.by + ' ' + it.info).toLowerCase();
+  return S.q.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
+}
+
+// ---------- shared small pieces ----------
+const WATCH_SVG = '<svg width="34" height="34" viewBox="0 0 34 34" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="18" height="18" rx="6"/><path d="M12 8l1.5-5h7L22 8M12 26l1.5 5h7l1.5-5M26 14h2M26 19h2"/><path d="M17 13v4l3 2"/></svg>';
+const chip = it => it.kind === 'music' ? '<span class="chip none">music</span>'
+  : `<button class="chip ${it.state}" data-act="state" data-id="${it.id}" title="Click to change">${it.state}</button>`;
+const where = it => !hasWatch() ? '<span class="where">&nbsp;</span>'
+  : `<span class="where ${it.onWatch ? 'yes' : ''}">${it.onWatch ? 'on the watch' : ''}</span>`;
+const sub = it => `${esc(it.by)} · ${esc(it.info)}` + (converts(it) && !it.onWatch ? ` · <span class="tag">${it.fmt}, converts</span>` : '');
+function row(it) {
+  const picked = S.picks.has(it.id), locked = it.onWatch || !hasLib();
+  return `<div class="row ${picked ? 'picked' : ''} ${it.onWatch ? 'onw' : ''}">
+    <button class="pick" data-act="pick" data-id="${it.id}" ${locked ? 'disabled' : ''} aria-pressed="${picked}">
+      <span class="box"></span><span><span class="t">${esc(it.title)}</span><span class="sub">${sub(it)}</span></span></button>
+    <span class="meta">${size(sizeAfter(it))}</span>${chip(it)}${where(it)}</div>`;
+}
+const opts = (map, key, off) => Object.entries(map).map(([k,v]) =>
+  `<button class="opt" data-act="set" data-key="${key}" data-val="${k}" aria-pressed="${S[key] === k}" ${off ? 'disabled' : ''}>${v}</button>`).join('');
+const searchBox = () => `<div class="search"><label for="q">search</label>
+  <input id="q" type="search" autocomplete="off" placeholder="title, artist, show, author" value="${esc(S.q)}"><kbd>/</kbd></div>`;
+function storage(compact) {
+  const total = TOTAL_GB*1024, o = otherMb(), a = audioMb(), add = pickMb(), f = freeMb(), over = add > f;
+  const pct = x => (100 * x / total).toFixed(2) + '%';
+  const bar = `<div class="bar" role="img" aria-label="Storage: ${gb(a)} audio, ${gb(o)} other, ${gb(f)} free">
+    <i class="other" style="width:${pct(o)}"></i><i style="width:${pct(a)}"></i><i class="${over ? 'over' : 'add'}" style="width:${pct(Math.min(add, f))}"></i></div>`;
+  if (compact) return bar + `<p class="note">${gb(f)} free of ${TOTAL_GB} GB · ${gb(a)} audio · ${fileCount()} of about 500 files${add ? ` · <span style="color:var(--accent)">+${size(add)} picked</span>` : ''}</p>`;
+  return `<div class="kv"><span>Audio</span><div class="bar"><i style="width:${pct(a)}"></i></div><b>${gb(a)}</b></div>
+    <div class="kv"><span>Other</span><div class="bar"><i class="other" style="width:${pct(o)}"></i></div><b>${gb(o)}</b></div>
+    <div class="kv"><span>Free</span><div class="bar"><i style="width:${pct(f)}"></i></div><b>${gb(f)}</b></div>
+    <p class="note">${fileCount()} of about 500 files · other is maps, apps and what streaming apps store</p>`;
+}
+function watchProblem() {
+  if (S.scenario === 'nowatch') return `<p class="msg"><strong>No watch connected.</strong> Plug it in with a data cable and set USB Mode to MTP on the watch.</p>`;
+  if (S.scenario === 'busy') return `<p class="msg warn"><strong>Another program is using the watch.</strong> Close the file manager, then retry.</p>
+    <button class="btn" data-act="scenario" data-val="ok">Retry</button>`;
+  return '';
+}
+const libProblem = () => hasLib() ? '' : `<p class="msg bad"><strong>Library not found</strong> at ${LIB_PATH}. Is the share mounted?</p>
+  <button class="btn" data-act="scenario" data-val="ok">Retry</button>`;
+const watchHead = (sub2) => `<div class="head">${WATCH_SVG}<div><h1>${hasWatch() ? 'tactix 8' : 'Watch'}</h1><p>${hasWatch() ? (sub2 || 'on the cable · charging') : SCENARIOS[S.scenario]}</p></div></div>`;
+// picks summary, copy button, progress and result: the same facts in every layout
+function tray(listPicks) {
+  const c = S.copy, n = S.picks.size, add = pickMb(), f = freeMb();
+  if (c) {
+    const done = c.items.filter(x => x.status === 'done').length, failed = c.items.filter(x => x.status === 'failed');
+    const steps = c.items.map(x => { const it = byId(x.id), live = !['waiting','done','failed','not copied'].includes(x.status);
+      return `<div class="step"><span>${esc(it.title)}</span><span class="s ${live ? 'live' : x.status}">${x.status}${x.why ? ': ' + x.why : ''}</span></div>`; }).join('');
+    const bar = `<div class="bar"><i class="add" style="width:${100*done/c.items.length}%"></i></div>`;
+    if (c.phase === 'running') return `<p class="label">Copying <span>${done} of ${c.items.length}</span></p>${bar}<div class="steps">${steps}</div>
+      <button class="btn plain" data-act="cancel">Cancel after this file</button>`;
+    return `<p class="label">${failed.length ? 'Copy stopped' : 'Copy finished'}</p>${bar}<div class="steps">${steps}</div>
+      <p class="msg ${failed.length ? 'bad' : ''}"><strong>${done} of ${c.items.length} copied.</strong> ${done ? 'Unplug the watch so it can index the new files.' : ''}</p>
+      <div class="trayline"><span>${failed.length ? `<button class="btn" data-act="retry">Retry ${failed.length} failed</button>` : ''}</span>
+      <button class="btn plain" data-act="closecopy">Close</button></div>`;
+  }
+  const list = listPicks && n ? [...S.picks].map(id => { const it = byId(id);
+    return `<div class="q"><span class="t">${esc(it.title)}</span><span class="meta">${size(sizeAfter(it))}</span><button data-act="pick" data-id="${id}" aria-label="Remove ${esc(it.title)} from the picks">×</button></div>`; }).join('') : '';
+  let line, off = false;
+  if (!hasWatch()) { line = 'Plug in the watch to copy.'; off = true; }
+  else if (!n) { line = 'Nothing picked yet.'; off = true; }
+  else if (add > f) { line = `<span style="color:var(--bad)">${size(add - f)} too much.</span> ${size(add)} picked, ${size(f)} free.`; off = true; }
+  else line = `${size(f - add)} free after the copy` + ([...S.picks].some(id => converts(byId(id))) ? ' · some files convert first' : '');
+  return `${list}<div class="trayline"><span class="msg"><strong>${n} picked${n ? ' · ' + size(add) : ''}</strong><br>${line}</span>
+    <button class="btn" data-act="copy" ${off ? 'disabled' : ''}>Copy to the watch</button></div>`;
+}
+const results = (items, emptyText) => items.length ? `<div class="list">${items.map(row).join('')}</div>` : `<p class="empty">${emptyText}</p>`;
+
+// ---------- variant A: two panes, the watch next to the library ----------
+function renderA() {
+  const groups = hasWatch() ? ['music','podcast','audiobook'].map(k => { const it = onWatch().filter(x => x.kind === k);
+    return `<hr class="sep"><p class="label">${KINDS[k]} <span>· ${it.length}</span></p><div class="list wl">${it.map(x =>
+      `<div class="row"><span style="padding:5px 0;min-width:0"><span class="t">${esc(x.title)}</span><span class="sub">${esc(x.by)}</span></span>
+       <span class="meta">${size(sizeAfter(x))}</span>${chip(x)}</div>`).join('')}</div>`; }).join('') : '';
+  const lib = LIB.filter(x => !x.watchOnly && visible(x));
+  return `<div class="A">
+    <section class="panel" aria-label="Watch">${watchHead()}<hr class="sep">
+      ${hasWatch() ? `<p class="label">Storage</p>${storage()}${groups}` : watchProblem()}</section>
+    <section class="panel quiet" aria-label="Library">
+      ${libProblem() || `${searchBox()}
+      <div class="filters"><div><p class="label">Kind</p>${opts(KINDS,'kind')}</div>
+        <div><p class="label">Place</p>${opts(PLACES,'place',!hasWatch())}</div>
+        <div><p class="label">Listening</p>${opts(LISTEN,'listen',S.kind === 'music')}</div></div>
+      <hr class="sep"><p class="label">Library <span>· ${lib.length} shown</span></p>
+      ${results(lib,'Nothing matches. Clear a filter or the search.')}`}
+      <div class="tray">${tray(false)}</div></section></div>`;
+}
+
+// ---------- variant B: one narrow panel, one list of everything ----------
+function renderB() {
+  const all = LIB.filter(x => visible(x));
+  return `<div class="B"><section class="panel" aria-label="Watch and library">${watchHead()}<hr class="sep">
+    ${hasWatch() ? `<p class="label">Storage</p>${storage(true)}` : watchProblem()}<hr class="sep">
+    <div class="segrow"><p class="label">Kind</p><div class="seg">${opts(KINDS,'kind')}</div></div>
+    <div class="segrow"><p class="label">Place</p><div class="seg">${opts(PLACES,'place',!hasWatch())}</div></div>
+    <div class="segrow"><p class="label">Listening</p><div class="seg">${opts(LISTEN,'listen',S.kind === 'music')}</div></div>
+    <hr class="sep">${libProblem()}${searchBox()}
+    <p class="label" style="margin-top:14px">Everything <span>· ${all.length} shown</span></p>
+    ${results(all,'Nothing matches. Clear a filter or the search.')}
+    <div class="foot">${tray(false)}</div></section></div>`;
+}
+
+// ---------- variant C: shelves that answer a question each, plus a copy queue ----------
+function renderC() {
+  const q = x => visible(x, {place:'any', listen:'any'});
+  const shelves = [
+    ['New in the library', x => !x.onWatch && x.state === 'new', 'No new episodes or books.'],
+    ['On the watch, not finished', x => x.onWatch && x.state && x.state !== 'finished', 'Nothing unfinished on the watch.'],
+    ['Finished, still on the watch', x => x.onWatch && x.state === 'finished', 'Nothing finished on the watch.'],
+    ['Music on the watch', x => x.onWatch && x.kind === 'music', 'No music on the watch.'],
+    ['Music in the library', x => !x.onWatch && x.kind === 'music', 'No other music.'],
+    ['Finished, not on the watch', x => !x.onWatch && x.state === 'finished', 'Nothing else finished.'],
+  ].filter(s => hasWatch() || !/watch/.test(s[0]) || /not on/.test(s[0]));
+  const count = k => LIB.filter(x => (k === 'all' || x.kind === k) && !x.watchOnly).length;
+  const fresh = k => LIB.filter(x => x.kind === k && x.state === 'new').length;
+  return `<div class="C">
+    <section class="panel top" aria-label="Watch">${watchHead()}<div>${hasWatch() ? storage(true) : watchProblem()}</div><div></div></section>
+    <nav class="panel quiet rail" aria-label="Kind"><p class="label">Kind</p>${Object.entries(KINDS).map(([k,v]) =>
+      `<button class="opt" data-act="set" data-key="kind" data-val="${k}" aria-pressed="${S.kind === k}">${v}<small>${count(k)}${fresh(k) ? ' · ' + fresh(k) + ' new' : ''}</small></button>`).join('')}</nav>
+    <main><section class="panel quiet shelf">${libProblem() || searchBox()}</section>
+      ${shelves.map(([name, test, none]) => { const it = LIB.filter(x => test(x) && q(x));
+        return (S.q && !it.length) ? '' : `<section class="panel quiet shelf"><p class="label">${name} <span>· ${it.length}</span></p>${results(it, none)}</section>`; }).join('')}</main>
+    <aside class="panel rail" aria-label="Next copy"><p class="label">Next copy</p>${tray(true)}</aside></div>`;
+}
+
+// ---------- prototype chrome and wiring ----------
+function render() {
+  const a = document.activeElement, keep = a && a.id === 'q' ? [a.selectionStart, a.selectionEnd] : null;
+  document.getElementById('app').innerHTML = {A:renderA, B:renderB, C:renderC}[S.variant]();
+  document.getElementById('proto').innerHTML = `<code>variant=${S.variant} scenario=${S.scenario} kind=${S.kind} place=${S.place} listen=${S.listen} q="${esc(S.q)}" picks=${S.picks.size} (${size(pickMb())}) free=${gb(freeMb())} copy=${S.copy ? S.copy.phase : 'idle'}</code>
+    <div class="pill"><button data-act="variant" data-val="-1" aria-label="Previous layout">←</button><b>${S.variant} (${VARIANTS[S.variant]})</b>
+    <button data-act="variant" data-val="1" aria-label="Next layout">→</button>
+    <select id="scn" aria-label="State to show">${Object.entries(SCENARIOS).map(([k,v]) => `<option value="${k}" ${k === S.scenario ? 'selected' : ''}>${v}</option>`).join('')}</select></div>`;
+  if (keep) { const i = document.getElementById('q'); if (i) { i.focus(); i.setSelectionRange(keep[0], keep[1]); } }
+  url.searchParams.set('variant', S.variant); url.searchParams.set('scenario', S.scenario); history.replaceState(null, '', url);
+}
+function cycle(d) { const k = Object.keys(VARIANTS); S.variant = k[(k.indexOf(S.variant) + d + k.length) % k.length]; render(); }
+function startCopy(ids, isRetry) { S.copy = {phase:'running', retry:isRetry, i:0, items:ids.map(id => ({id, status:'waiting'}))}; render(); setTimeout(tick, 500); }
+function tick() {
+  const c = S.copy; if (!c || c.phase !== 'running') return;
+  const cur = c.items[c.i]; if (!cur) { c.phase = 'done'; return render(); }
+  const failAt = c.items.length > 1 ? Math.floor(c.items.length * .6) : 0;
+  if (S.scenario === 'partial' && !c.retry && c.i >= failAt && cur.status !== 'waiting') {
+    c.items.slice(c.i).forEach(x => { x.status = 'failed'; x.why = 'the watch stopped answering'; }); c.phase = 'done'; return render(); }
+  const it = byId(cur.id), steps = (converts(it) ? ['waiting','converting'] : ['waiting']).concat(['copying','checking','done']);
+  cur.status = steps[steps.indexOf(cur.status) + 1];
+  if (cur.status === 'done') { it.onWatch = true; S.picks.delete(cur.id); c.i++;
+    if (c.stop) { c.items.slice(c.i).forEach(x => x.status = 'not copied'); c.phase = 'done'; return render(); } }
+  render(); setTimeout(tick, 500);
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]'); if (!b || b.disabled) return;
+  const {act, id, key, val} = b.dataset;
+  if (act === 'pick') S.picks.has(id) ? S.picks.delete(id) : S.picks.add(id);
+  if (act === 'state') { const it = byId(id), o = ['new','started','finished']; it.state = o[(o.indexOf(it.state) + 1) % 3]; }
+  if (act === 'set') { S[key] = val; if (S.kind === 'music') S.listen = 'any'; }
+  if (act === 'scenario') S.scenario = val;
+  if (act === 'variant') return cycle(+val);
+  if (act === 'copy') return startCopy([...S.picks]);
+  if (act === 'retry') return startCopy(S.copy.items.filter(x => x.status === 'failed').map(x => x.id), true);
+  if (act === 'cancel') S.copy.stop = true;
+  if (act === 'closecopy') S.copy = null;
+  render();
+});
+document.addEventListener('input', e => { if (e.target.id === 'q') { S.q = e.target.value; render(); } });
+document.addEventListener('change', e => { if (e.target.id === 'scn') { S.scenario = e.target.value; S.copy = null; render(); } });
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input, textarea, select, [contenteditable]')) { if (e.key === 'Escape') e.target.blur(); return; }
+  if (e.key === 'ArrowLeft') cycle(-1);
+  if (e.key === 'ArrowRight') cycle(1);
+  if (e.key === '/') { e.preventDefault(); const i = document.getElementById('q'); if (i) i.focus(); }
+});
+render();
+if (url.searchParams.get('copy') && S.picks.size && hasWatch() && pickMb() <= freeMb()) startCopy([...S.picks]);
+</script>
+</body>
+</html>

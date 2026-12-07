@@ -1,0 +1,38 @@
+# Decided
+
+_Every decision, newest first. Format: `D-<n> <date> [me|data:src|assumed|inferred] <decision> — <why> (bead <id>)`_
+
+- D-34 2026-12-07 [assumed] While the probe waits for the watch to be plugged in, the parts that do not depend on the real watch are built (library, filters, listening state, copy against a simulated watch, UI). The real-watch connection waits for the probe — I travel soon, and this work stays useful whatever the probe finds; bends the order in D-11 (bead garmin-music-manager-0n9)
+- D-33 2026-12-07 [assumed] The dotfile is `~/.config/garmin-music-manager/config.toml`. The UI is served on its own computer only, the tailnet is opt-in, there is no login. Slice 2 is playlists; slice 3 is removing from the watch and an Omarchy bar panel — stated in grill round 2, no objection (bead garmin-music-manager-0n9)
+- D-32 2026-12-07 [assumed] The UI is built on mockup layout A (two panes: watch left, library right), stacking into one column in a narrow window — I was shown three layouts and did not pick; A maps most directly onto "see the watch next to the library" (bead garmin-music-manager-0n9.3)
+- D-31 2026-12-07 [me] From here on nobody reads GPL sources. The few facts the research cites from them count as unconfirmed until the probe shows them — keeps the MIT project clean; refines D-22 (bead garmin-music-manager-0n9)
+- D-30 2026-12-07 [me] The public repo gets safe defaults: commits use GitHub's no-reply address, the beads data is rebuilt without my email before the first push, and machine names stay out of tracked files (bead garmin-music-manager-0n9)
+- D-29 2026-12-07 [me] Tests are written at five seams only: the watch port (against a simulated watch), the library, the copy, the HTTP API end to end, and a few browser flows (bead garmin-music-manager-0n9)
+- D-28 2026-12-07 [me] One Rust program holds the core, a small web server and the UI. It talks to the watch through a pure-Rust library, with a second library as fallback behind the same boundary — one install on Linux and macOS, no system packages; see ADR 001 (bead garmin-music-manager-0n9)
+- D-27 2026-12-07 [me] macOS is built and tested on my MacBook Air over SSH, next to GitHub's macOS machines; the real-watch check on the Mac stays mine (bead garmin-music-manager-0n9)
+- D-26 2026-12-07 [me] Deleting on the watch is exercised by the probe and the tests and used only to clean up a failed copy; slice 1 has no way for me to remove audio — confirms D-14 (bead garmin-music-manager-0n9)
+- D-25 2026-12-07 [me] The dotfile names the library folders for each kind; where folders nest, the deepest one decides. Replaces the fixed `Music/`, `Podcasts/`, `Audiobooks/` rule in D-12 — my podcasts sit in their own folders at the top of the music share, next to the albums [data: listing of the share] (bead garmin-music-manager-0n9)
+- D-24 2026-12-07 [me] In slice 1 I set the listening state by hand, one click per step. If the probe shows the watch reports the position, the tool sets it and uses the 2-minute rule (bead garmin-music-manager-0n9)
+- D-23 2026-12-07 [me] Every episode and book is new, started or finished. An item I never started stays new however old it is, and I can mark an item as listened later. "Not finished" shows new and started together (bead garmin-music-manager-0n9)
+- D-22 2026-12-07 [me] Build our own tool instead of reusing openExpress, and do not use its GPL-3 code as a source — what I want is what it lacks, and GPL-3 does not fit an MIT project (bead garmin-music-manager-0n9)
+- D-21 2026-12-07 [me] Linear: a new project `garmin-music-manager` in team SVE — epics and my to-dos go there, plan steps stay in beads (bead garmin-music-manager-0n9)
+- D-20 2026-12-07 [me] `push: auto`, a public GitHub repo, MIT licence — my choice for this project (bead garmin-music-manager-0n9)
+- D-19 2026-12-07 [me] A clickable mockup comes before any build; then Opus 5.5 sub-agents build each bead test-first and Fable reviews; no manual model switching — refines D-5 (bead garmin-music-manager-0n9)
+- D-18 2026-12-07 [me] macOS is part of slice 1 — I am travelling soon and will only have the Mac with me; replaces the "macOS after" part of D-3 (bead garmin-music-manager-0n9)
+- D-17 2026-12-07 [me] The listening state and the record of what has been on the watch follow the watch if the probe shows that is safe; otherwise they are kept next to the library — I use more than one computer (bead garmin-music-manager-0n9)
+- D-16 2026-12-07 [me] Files the watch cannot play are converted during the copy; the originals stay untouched — the library has formats the watch does not play (bead garmin-music-manager-0n9)
+- D-15 2026-12-07 [me] I pick music by album or single track, podcasts by episode, audiobooks by whole book; playlists are slice 2 (bead garmin-music-manager-0n9)
+- D-14 2026-12-07 [me] Removing audio from the watch is not a feature of slice 1; deleting is tested at the watch interface and offered in a later slice — I like to keep some audiobooks and podcasts after finishing them (bead garmin-music-manager-0n9)
+- D-13 2026-12-07 [me] Finished means listened to the end or to within the last 2 minutes, and applies only to podcasts and audiobooks. New means not listened to yet, whether the item is in the library or on the watch. There is also a "not finished" filter — my definitions (bead garmin-music-manager-0n9)
+- D-12 2026-12-07 [me] Kind is decided by the top-level folder in the library: `Music/`, `Podcasts/`, `Audiobooks/`; anything elsewhere is music — simple rule (bead garmin-music-manager-0n9). Replaced by D-25.
+- D-11 2026-12-07 [me] The real watch is probed first; if listing, writing and deleting are not reliable from Linux, we stop and rethink before building the UI — the watch connection is the biggest risk (bead garmin-music-manager-0n9)
+- D-10 2026-12-07 [me] The watch is a tactix 8; the target is everything from the fēnix 8 generation on — the software was unified around that hardware (bead garmin-music-manager-0n9)
+- D-9 2026-12-07 [me] The tool can run on any of my boxes; a dotfile on each box says where the library is — the library sits on a network share that several boxes mount (bead garmin-music-manager-0n9)
+- D-8 2026-12-07 [me] The app is a local web app in the omapods look, with the logic in a separate core so that a real Omarchy bar panel stays possible later — one UI for Omarchy, Ubuntu and macOS (bead garmin-music-manager-0n9)
+- D-7 2026-12-07 [me] Local files only, including mounted network shares; what the streaming providers download onto the watch is out of scope — it cannot be reached over the cable (bead garmin-music-manager-0n9)
+- D-6 2026-12-06 [me] Build test-first with the kit's TDD skill — my stated way of working for this project (bead garmin-music-manager-0n9)
+- D-5 2026-12-06 [me] Design with Fable, build with Opus 5.5, review with Fable — I want to try this split of models (bead garmin-music-manager-0n9)
+- D-4 2026-12-06 [me] The UI is modelled on omapods, the AirPods panel for Omarchy — I like that UI (bead garmin-music-manager-0n9)
+- D-3 2026-12-06 [me] Linux first (Ubuntu and Omarchy), macOS after — those are the machines I use, in that order (bead garmin-music-manager-0n9). The macOS part is replaced by D-18.
+- D-2 2026-12-06 [me] Audio is copied to the watch over the USB cable, while it charges — the watch is on the cable anyway (bead garmin-music-manager-0n9)
+- D-1 2026-12-06 [me] The tool shows what is on the watch next to my local library, with filters for kind (music / podcasts / audiobooks) and state (new / on the watch / finished) and a basic library search — Garmin's tooling breaks after updates and the provider apps make me choose on the watch (bead garmin-music-manager-0n9)

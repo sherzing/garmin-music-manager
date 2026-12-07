@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "garmin_music_manager",
+  "project_id": "f69b5a3e-1cdb-45b3-9710-feb02a118c33"
+}
