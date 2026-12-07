@@ -1,3 +1,74 @@
 # Architecture
 
-_Living doc: the structure as built, updated at every slice fold-back._
+_Living doc: the structure as built, updated at every slice fold-back. Last update: 2026-12-07, during slice 01._
+
+## One program
+
+`gmm` is one Rust package: the library `garmin_music_manager` and the binary `gmm`. `gmm serve` reads the dotfile, scans the library in the background, holds the watch, and serves one page plus a JSON API on this computer (default `127.0.0.1:8377`). The page is plain HTML, CSS and JavaScript in `ui/`, embedded into the binary when it is built; there is no build step for it. The only outside program is `ffmpeg`, called to convert files the watch cannot play. Why this shape: [ADR 001](adr/001-one-rust-program-with-a-watch-port.md).
+
+```
+page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
+                 │
+                 ├─ listing ── library index + what is on the watch + listening state
+                 ├─ scanner ── library (walk → tags → group → cache)
+                 └─ copy ───── convert (ffmpeg, kind tag) ── watch keeper ── watch port
+                                                                              ├─ simulated watch (a folder)
+                                                                              └─ real watch over USB (not built yet)
+```
+
+## Parts
+
+| Part | Files | Job |
+|---|---|---|
+| Dotfile | `src/config.rs` | Reads `~/.config/garmin-music-manager/config.toml`: library folders per kind, listen address and port, the ffmpeg program. A missing file means an empty library and a note saying where to create it. |
+| Library | `src/library/`, `src/scanner.rs` | Walks the folders, reads tags, groups files into pick units (album, track, show with episodes, book), and searches them. The index is cached, so a later start shows the last scan at once. The scan publishes its growth every few seconds. |
+| Watch port | `src/watch/mod.rs` | The one boundary to the watch: open, name, space, list, create folder, send, delete, read. Everything else in the program talks to the watch only through it. |
+| Simulated watch | `src/watch/simulated.rs` | A watch port backed by a folder, with switches for the failures a real watch shows: unplugged, held by another program, stops answering, drops a file, refuses a reused name. Tests run against it, and `gmm serve --simulated-watch <folder>` uses it. |
+| Watch keeper | `src/watch/keeper.rs` | One thread owns the watch: it keeps looking for it, holds the one session, polls free space, and runs each copy. Nothing else touches the watch. |
+| On the watch | `src/on_watch.rs` | Decides whether a library file is on the watch: by the copy record, else by tags, else by file name and size. |
+| Listing | `src/listing.rs` | Joins library, watch and listening state into what the page shows, with the kind, place and listening filters. |
+| State | `src/store.rs` | The state file: listening state per episode and book, the record of what this tool copied, names that must not be used again, and the send under way. Written only on a change, through a temp file and a rename. |
+| Copy | `src/copy.rs`, `src/copy_api.rs` | Plans a copy (what fits, what is already there, what needs converting), then runs it file by file: convert if needed, send, check by listing, record. Supports cancel and retry, and cleans up its own half-sent file the next time it sees the watch. |
+| Convert | `src/convert.rs` | Finds and runs ffmpeg, writes the Podcast or Audiobook genre on the copy that is sent, and removes every temp file. |
+| API | `src/api.rs`, `src/copy_api.rs` | The JSON endpoints and the embedded page. The list of endpoints is in `AGENTS.md`. |
+| Guard | `src/guard.rs` | Refuses requests that do not come from the page itself: the `Host` must be this computer, and a change must be a same-origin JSON request. |
+| Page | `ui/` | Two panes: the watch on the left, the library with search, filters and the copy tray on the right. It polls the API and follows the watch without a reload. |
+
+`probe/` is a separate small program for finding out how the real watch behaves. It is not part of `gmm` and not part of `make check`.
+
+## Where data lives
+
+| What | Where | Notes |
+|---|---|---|
+| Dotfile | `~/.config/garmin-music-manager/config.toml` | Written by the user, one per computer. |
+| State file | `<first music folder>/.garmin-music-manager/state.json` | Travels with the library, so every computer that mounts the library sees the same state. Falls back to the config folder when the library cannot be written. |
+| Library index | `~/.cache/garmin-music-manager/` | A cache; safe to delete. |
+| Temp files | `<system temp>/garmin-music-manager/` | Converted and tagged copies, removed after each send. |
+
+## Rules the structure keeps
+
+- The library is only read. The one thing written into it is the hidden state folder.
+- Only one part talks to the watch (the keeper, through the port), and only one session is open at a time.
+- A file on the watch is never overwritten, and a name the tool removed is never used again. Every copy is checked by listing the watch afterwards.
+- The tool deletes on the watch only its own half-sent file, and only when that file is smaller than the full size it noted before sending.
+- The watch's identity file is never read into anything that is stored, logged or shown.
+- The API listens on this computer only, unless the dotfile names another address. It never listens on every address.
+
+## Tests
+
+Tests exist only at five seams, each driven from outside:
+
+| Seam | Test files | Runs against |
+|---|---|---|
+| Watch port | `tests/watch_port.rs` | The simulated watch; the same suite is meant for the real watch. |
+| Library | `tests/library.rs`, `tests/library_first_scan.rs` | Fixture folders with one-second audio files. |
+| Copy | `tests/copy.rs` | Fixture library, simulated watch, real ffmpeg. |
+| HTTP API | `tests/http_*.rs` | The program started in the test, over real HTTP. |
+| Browser | `tests/browser/` | A headless Chromium driving the real page. |
+
+`make check` runs the format check, the linter with warnings as errors, and all tests. It runs on Linux and macOS, locally and on GitHub.
+
+## Not built yet
+
+- The real watch: an MTP implementation of the watch port. It waits for the probe on the real watch.
+- Playlists and removing from the watch are later slices.
