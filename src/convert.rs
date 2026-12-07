@@ -159,6 +159,11 @@ impl Converter {
             return Ok(());
         }
         let said = String::from_utf8_lossy(&output.stderr);
+        // Every conversion maps the first audio stream; ffmpeg says this
+        // when there is none, as in a video file named like audio.
+        if said.contains("matches no streams") {
+            return Err("the file has no audio in it".to_string());
+        }
         let last = said
             .lines()
             .map(str::trim)

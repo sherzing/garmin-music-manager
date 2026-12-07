@@ -197,9 +197,10 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const day = secs => new Date(secs * 1000).toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: 'numeric'});
 /** Whether files the watch cannot play can be converted: without ffmpeg they are not copied. */
 const canConvert = () => !S.status || S.status.convert.available;
-const converts = (u, what) => !u.needs_converting || u.on_watch === 'yes' ? ''
-  : canConvert() ? ` · <span class="tag">${esc(what)}, converts</span>`
-  : ` · <span class="tag bad" title="${esc(S.status.convert.note || '')}">${esc(what)}, needs converting: not copied</span>`;
+/** The converting label of a row: `format` for one file ("flac, converts"), none for an album or a book. */
+const converts = (u, format) => !u.needs_converting || u.on_watch === 'yes' ? ''
+  : canConvert() ? ` · <span class="tag">${format ? `${esc(format)}, converts` : 'converts first'}</span>`
+  : ` · <span class="tag bad" title="${esc(S.status.convert.note || '')}">${format ? `${esc(format)}, ` : ''}needs converting: not copied</span>`;
 /** Shows are open unless closed; albums are closed unless opened. */
 const isOpen = u => u.unit === 'show' ? !S.expanded.has(u.id) : S.expanded.has(u.id);
 
@@ -239,7 +240,7 @@ function rowHtml(r) {
   switch (r.type) {
     case 'album':
       title = u.name;
-      sub = [u.artists_mixed ? 'various artists' : u.artist, plural(u.tracks, 'track', 'tracks')].filter(Boolean).map(esc).join(' · ') + converts(u, 'some');
+      sub = [u.artists_mixed ? 'various artists' : u.artist, plural(u.tracks, 'track', 'tracks')].filter(Boolean).map(esc).join(' · ') + converts(u);
       third = toggle(r, 'tracks');
       why = `${u.tracks_on_watch} of ${plural(u.tracks, 'track', 'tracks')} on the watch`;
       break;
@@ -268,7 +269,7 @@ function rowHtml(r) {
       break;
     case 'book':
       title = u.title;
-      sub = [u.authors_mixed ? 'various authors' : u.author, plural(u.files, 'file', 'files')].filter(Boolean).map(esc).join(' · ') + converts(u, 'some');
+      sub = [u.authors_mixed ? 'various authors' : u.author, plural(u.files, 'file', 'files')].filter(Boolean).map(esc).join(' · ') + converts(u);
       third = stepChip(u);
       why = `${u.files_on_watch} of ${plural(u.files, 'file', 'files')} on the watch`;
       break;

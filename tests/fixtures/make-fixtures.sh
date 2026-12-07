@@ -55,3 +55,7 @@ ffmpeg -nostdin -loglevel error -y -f lavfi -i "sine=frequency=440:duration=1:sa
     -i cover.png -map 0 -map 1 -map_metadata -1 -fflags +bitexact -flags:a +bitexact \
     -ac 1 -c:a flac -c:v copy -disposition:v attached_pic -metadata title="Covered Song" \
     -metadata artist="Fixture Band" -metadata album="Converted" covered.flac
+
+# A file with an audio file's name but no audio in it: one second of video.
+ffmpeg -nostdin -loglevel error -y -f lavfi -i "color=c=black:s=64x64:d=1:r=5" \
+    -map_metadata -1 -fflags +bitexact -flags +bitexact -c:v libtheora -q:v 1 video-only.ogg

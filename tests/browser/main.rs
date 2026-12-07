@@ -641,7 +641,20 @@ async fn a_file_the_watch_cannot_play_shows_as_converting_and_arrives_as_mp3() {
     .await;
     ui.wait_for_text("#watch", "Simulated watch").await;
 
-    // Named from its tags: "First Light", like the MP3 album.
+    // Named from its tags: "First Light", like the MP3 album. Its row says
+    // in plain words that it is converted first.
+    ui.wait_until(
+        "the FLAC album is listed",
+        "document.querySelector('#list [data-act=\"pick\"][data-id=\"music:Flac Album\"]')",
+        Duration::from_secs(10),
+    )
+    .await;
+    let label: String = ui
+        .eval(
+            "document.querySelector('#list [data-act=\"pick\"][data-id=\"music:Flac Album\"]').closest('.row').querySelector('.tag').innerText",
+        )
+        .await;
+    assert_eq!(label, "converts first");
     pick(&ui, &["music:Flac Album"]).await;
 
     // 30 % of the FLAC file's 12068 bytes, rounded up: 3621 bytes.

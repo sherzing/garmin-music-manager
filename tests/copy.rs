@@ -881,6 +881,35 @@ fn no_temp_file_is_left_after_a_failed_send_of_a_converted_file_or_when_the_run_
     assert_eq!(s.temp_files(), Vec::<String>::new());
 }
 
+/// Found with a real library: a file named like audio that holds only video.
+/// It fails alone, with a reason a person can read.
+#[test]
+fn a_file_with_no_audio_in_it_fails_saying_so_and_the_rest_still_copies() {
+    let s = setup_with(10_000_000, |share| {
+        common::put(share, "Music/Mixed/1.ogg", "video-only.ogg");
+        common::put(share, "Music/Mixed/2.flac", "tagged.flac");
+    });
+
+    let report = s.copy(&["music:Mixed"]);
+
+    let files: Vec<(copy::Step, Option<&str>)> = report
+        .items
+        .iter()
+        .flat_map(|item| &item.files)
+        .map(|f| (f.step, f.why.as_deref()))
+        .collect();
+    assert!(
+        files.contains(&(
+            copy::Step::Failed,
+            Some("could not convert it: the file has no audio in it")
+        )),
+        "{files:?}"
+    );
+    assert!(files.contains(&(copy::Step::Done, None)), "{files:?}");
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
 #[test]
 fn a_file_ffmpeg_cannot_convert_fails_with_the_reason_and_the_rest_still_copies() {
     let s = setup_with(10_000_000, |share| {
