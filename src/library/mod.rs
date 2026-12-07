@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use scan::{Progress, ScanEvent, scan, scan_observed};
+pub use scan::{PUBLISH_EVERY, Progress, ScanEvent, scan, scan_observed, scan_publishing};
 pub use search::Hit;
 
 use crate::config::LibraryConfig;

@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::LoadedConfig;
 use crate::guard::{self, Guard};
 use crate::library::{AudioFile, Kind, Library, Unit};
+use crate::listing::{self, Item, KindFilter, ListeningFilter, PlaceFilter};
+use crate::on_watch::{Matches, Placed};
 use crate::scanner::Scanner;
+use crate::store::{Kept, Listening, Store};
 use crate::watch::WatchFile;
 use crate::watch::keeper::{Keeper, Seen};
 
@@ -25,6 +28,7 @@ pub(crate) struct AppState {
     pub config: LoadedConfig,
     pub scanner: Scanner,
     pub keeper: Keeper,
+    pub store: Arc<Store>,
 }
 
 pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
@@ -36,6 +40,8 @@ pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
         .route("/api/library/rescan", post(rescan))
         .route("/api/watch/files", get(watch_files))
         .route("/api/watch/retry", post(watch_retry))
+        .route("/api/listening/step", post(listening_step))
+        .route("/api/listening/set", post(listening_set))
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(guard, guard::check))
 }
@@ -47,6 +53,7 @@ struct Status {
     library: LibraryStatus,
     scan: ScanStatus,
     watch: serde_json::Value,
+    state_file: crate::store::WhereKept,
 }
 
 #[derive(Serialize)]
@@ -116,6 +123,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
             files_read: progress.scan.files_read,
         },
         watch: watch_status(&state.keeper.seen(), state.keeper.is_simulated()),
+        state_file: state.store.where_kept(),
     })
 }
 
@@ -185,6 +193,8 @@ enum UnitView<'a> {
         tracks: usize,
         size: u64,
         needs_converting: bool,
+        on_watch: Placed,
+        tracks_on_watch: usize,
     },
     Track {
         id: &'a str,
@@ -195,11 +205,13 @@ enum UnitView<'a> {
         size: u64,
         format: &'a str,
         needs_converting: bool,
+        on_watch: Placed,
     },
     Show {
         id: &'a str,
         kind: Kind,
         name: &'a str,
+        on_watch: Placed,
         episodes: Vec<EpisodeView<'a>>,
     },
     Book {
@@ -211,6 +223,9 @@ enum UnitView<'a> {
         files: usize,
         size: u64,
         needs_converting: bool,
+        on_watch: Placed,
+        files_on_watch: usize,
+        listening: Listening,
     },
 }
 
@@ -222,9 +237,18 @@ struct EpisodeView<'a> {
     size: u64,
     format: &'a str,
     needs_converting: bool,
+    on_watch: Placed,
+    listening: Listening,
 }
 
-fn episode_view(file: &AudioFile) -> EpisodeView<'_> {
+/// What a view adds to the library: the listening state and what is on the
+/// watch.
+struct Known<'a> {
+    kept: &'a Kept,
+    matches: &'a Matches,
+}
+
+fn episode_view<'a>(file: &'a AudioFile, known: &Known) -> EpisodeView<'a> {
     EpisodeView {
         id: &file.id,
         title: &file.title,
@@ -232,23 +256,30 @@ fn episode_view(file: &AudioFile) -> EpisodeView<'_> {
         size: file.size,
         format: &file.format,
         needs_converting: file.needs_converting,
+        on_watch: known.matches.placed_one(file),
+        listening: known.kept.listening(&file.id),
     }
 }
 
-fn unit_view(unit: &Unit) -> UnitView<'_> {
+fn unit_view<'a>(unit: &'a Unit, known: &Known) -> UnitView<'a> {
     let size = |files: &[AudioFile]| files.iter().map(|f| f.size).sum();
     let converting = |files: &[AudioFile]| files.iter().any(|f| f.needs_converting);
     match unit {
-        Unit::Album(album) => UnitView::Album {
-            id: &album.id,
-            kind: unit.kind(),
-            name: &album.name,
-            artist: album.artist.as_deref(),
-            artists_mixed: album.artists_mixed,
-            tracks: album.tracks.len(),
-            size: size(&album.tracks),
-            needs_converting: converting(&album.tracks),
-        },
+        Unit::Album(album) => {
+            let (tracks_on_watch, on_watch) = known.matches.placed(&album.tracks);
+            UnitView::Album {
+                id: &album.id,
+                kind: unit.kind(),
+                name: &album.name,
+                artist: album.artist.as_deref(),
+                artists_mixed: album.artists_mixed,
+                tracks: album.tracks.len(),
+                size: size(&album.tracks),
+                needs_converting: converting(&album.tracks),
+                on_watch,
+                tracks_on_watch,
+            }
+        }
         Unit::Track(track) => UnitView::Track {
             id: &track.id,
             kind: unit.kind(),
@@ -258,23 +289,35 @@ fn unit_view(unit: &Unit) -> UnitView<'_> {
             size: track.size,
             format: &track.format,
             needs_converting: track.needs_converting,
+            on_watch: known.matches.placed_one(track),
         },
         Unit::Show(show) => UnitView::Show {
             id: &show.id,
             kind: unit.kind(),
             name: &show.name,
-            episodes: show.episodes.iter().map(episode_view).collect(),
+            on_watch: known.matches.placed(&show.episodes).1,
+            episodes: show
+                .episodes
+                .iter()
+                .map(|e| episode_view(e, known))
+                .collect(),
         },
-        Unit::Book(book) => UnitView::Book {
-            id: &book.id,
-            kind: unit.kind(),
-            title: &book.title,
-            author: book.author.as_deref(),
-            authors_mixed: book.authors_mixed,
-            files: book.files.len(),
-            size: size(&book.files),
-            needs_converting: converting(&book.files),
-        },
+        Unit::Book(book) => {
+            let (files_on_watch, on_watch) = known.matches.placed(&book.files);
+            UnitView::Book {
+                id: &book.id,
+                kind: unit.kind(),
+                title: &book.title,
+                author: book.author.as_deref(),
+                authors_mixed: book.authors_mixed,
+                files: book.files.len(),
+                size: size(&book.files),
+                needs_converting: converting(&book.files),
+                on_watch,
+                files_on_watch,
+                listening: known.kept.listening(&book.id),
+            }
+        }
     }
 }
 
@@ -283,39 +326,105 @@ struct ListQuery {
     /// Search words; empty lists everything.
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    kind: KindFilter,
+    #[serde(default)]
+    place: PlaceFilter,
+    listening: Option<ListeningFilter>,
 }
 
-/// The pick units, or those that match the search. An album that matches
-/// through some of its tracks lists them under `matching_tracks`; a show that
-/// matches through some episodes lists only those.
+/// The pick units, or those that match the search, through the kind,
+/// place and listening filters. An album that matches the search through
+/// some of its tracks lists them under `matching_tracks`; a show lists only
+/// the episodes that match the search and the filters, and is left out when
+/// none do.
 async fn library_units(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListQuery>,
 ) -> Json<serde_json::Value> {
     let library = state.scanner.library();
+    let kept = state.store.kept();
+    let on_watch = files_seen(&state.keeper.seen());
+    let matches = Matches::new(&library, &on_watch, kept.copied());
+    let known = Known {
+        kept: &kept,
+        matches: &matches,
+    };
+    let listened = |id: &str| {
+        query
+            .listening
+            .is_none_or(|filter| filter.lets_through(kept.listening(id)))
+    };
     let mut units = Vec::new();
     for hit in library.search(&query.q) {
-        let mut view = serde_json::to_value(unit_view(hit.unit)).expect("serialisable");
-        if let Some(matching) = hit.matching {
-            match hit.unit {
-                Unit::Album(_) => {
-                    view["matching_tracks"] = serde_json::to_value(
-                        matching.into_iter().map(track_view).collect::<Vec<_>>(),
-                    )
-                    .expect("serialisable");
+        let unit = hit.unit;
+        if !query.kind.lets_through(unit.kind()) {
+            continue;
+        }
+        let view = unit_view(unit, &known);
+        let placed = match &view {
+            UnitView::Album { on_watch, .. }
+            | UnitView::Track { on_watch, .. }
+            | UnitView::Book { on_watch, .. } => *on_watch,
+            // A show's episodes are filtered one by one.
+            UnitView::Show { .. } => Placed::Partly,
+        };
+        if !query.place.lets_through(placed) {
+            continue;
+        }
+        let mut view = serde_json::to_value(view).expect("serialisable");
+        match unit {
+            Unit::Album(_) | Unit::Track(_) => {
+                if query.listening.is_some() {
+                    continue;
                 }
-                Unit::Show(_) => {
-                    view["episodes"] = serde_json::to_value(
-                        matching.into_iter().map(episode_view).collect::<Vec<_>>(),
-                    )
-                    .expect("serialisable");
+                if let (Unit::Album(_), Some(matching)) = (unit, &hit.matching) {
+                    let tracks: Vec<TrackView> = matching
+                        .iter()
+                        .filter(|t| query.place.lets_through(matches.placed_one(t)))
+                        .map(|t| track_view(t, &matches))
+                        .collect();
+                    if tracks.is_empty() {
+                        continue;
+                    }
+                    view["matching_tracks"] = serde_json::to_value(tracks).expect("serialisable");
                 }
-                Unit::Track(_) | Unit::Book(_) => {}
+            }
+            Unit::Show(show) => {
+                let episodes: Vec<&AudioFile> = match &hit.matching {
+                    Some(matching) => matching.clone(),
+                    None => show.episodes.iter().collect(),
+                };
+                let episodes: Vec<EpisodeView> = episodes
+                    .into_iter()
+                    .filter(|e| listened(&e.id))
+                    .filter(|e| query.place.lets_through(matches.placed_one(e)))
+                    .map(|e| episode_view(e, &known))
+                    .collect();
+                if episodes.is_empty() {
+                    continue;
+                }
+                view["episodes"] = serde_json::to_value(episodes).expect("serialisable");
+            }
+            Unit::Book(book) => {
+                if !listened(&book.id) {
+                    continue;
+                }
             }
         }
         units.push(view);
     }
-    Json(serde_json::json!({ "units": units }))
+    // Files on the watch that match nothing in the library have no listening
+    // state, and are on the watch.
+    let shows_watch_only = query.listening.is_none() && query.place != PlaceFilter::NotOnWatch;
+    let not_in_library: Vec<&WatchFile> = on_watch
+        .iter()
+        .filter(|_| shows_watch_only)
+        .filter(|f| query.kind.lets_through(f.kind))
+        .filter(|f| !matches.in_library(&f.path))
+        .filter(|f| listing::watch_file_matches(f, &query.q))
+        .collect();
+    Json(serde_json::json!({ "units": units, "not_in_library": not_in_library }))
 }
 
 #[derive(Deserialize)]
@@ -333,9 +442,10 @@ struct TrackView<'a> {
     size: u64,
     format: &'a str,
     needs_converting: bool,
+    on_watch: Placed,
 }
 
-fn track_view(file: &AudioFile) -> TrackView<'_> {
+fn track_view<'a>(file: &'a AudioFile, matches: &Matches) -> TrackView<'a> {
     TrackView {
         id: &file.id,
         title: &file.title,
@@ -345,6 +455,7 @@ fn track_view(file: &AudioFile) -> TrackView<'_> {
         size: file.size,
         format: &file.format,
         needs_converting: file.needs_converting,
+        on_watch: matches.placed_one(file),
     }
 }
 
@@ -356,18 +467,28 @@ fn not_found(what: &str, id: &str) -> Response {
         .into_response()
 }
 
-/// An album with its tracks, each with its own id so one track can be picked.
+/// An album with its tracks, each with its own id so one track can be picked
+/// and whether it is on the watch.
 async fn album(State(state): State<Arc<AppState>>, Query(query): Query<IdQuery>) -> Response {
     let library = state.scanner.library();
     let Some(Unit::Album(album)) = library.unit(&query.id) else {
         return not_found("album", &query.id);
     };
+    let matches = Matches::new(
+        &library,
+        &files_seen(&state.keeper.seen()),
+        state.store.kept().copied(),
+    );
     Json(serde_json::json!({
         "id": album.id,
         "name": album.name,
         "artist": album.artist,
         "artists_mixed": album.artists_mixed,
-        "tracks": album.tracks.iter().map(track_view).collect::<Vec<_>>(),
+        "tracks": album
+            .tracks
+            .iter()
+            .map(|t| track_view(t, &matches))
+            .collect::<Vec<_>>(),
     }))
     .into_response()
 }
@@ -379,16 +500,38 @@ async fn rescan(State(state): State<Arc<AppState>>) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
-/// The audio files on the watch by kind, as the watch was last seen. Empty
-/// lists when no watch is plugged in; `state` says which.
+/// The audio files on the watch as last seen; none when no watch is plugged
+/// in.
+fn files_seen(seen: &Seen) -> Arc<Vec<WatchFile>> {
+    match seen {
+        Seen::PluggedIn(on_watch) => on_watch.files.clone(),
+        _ => Arc::new(Vec::new()),
+    }
+}
+
+/// The audio files on the watch by kind, as the watch was last seen, each
+/// with whether it matches a file in the library. Empty lists when no watch
+/// is plugged in; `state` says which.
 async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let seen = state.keeper.seen();
     let watch_state = watch_status(&seen, state.keeper.is_simulated())["state"].clone();
-    let files: &[WatchFile] = match &seen {
-        Seen::PluggedIn(on_watch) => &on_watch.files,
-        _ => &[],
+    let files = files_seen(&seen);
+    let matches = Matches::new(
+        &state.scanner.library(),
+        &files,
+        state.store.kept().copied(),
+    );
+    let of_kind = |kind: Kind| {
+        files
+            .iter()
+            .filter(|f| f.kind == kind)
+            .map(|f| {
+                let mut file = serde_json::to_value(f).expect("serialisable");
+                file["in_library"] = matches.in_library(&f.path).into();
+                file
+            })
+            .collect::<Vec<_>>()
     };
-    let of_kind = |kind: Kind| files.iter().filter(|f| f.kind == kind).collect::<Vec<_>>();
     Json(serde_json::json!({
         "state": watch_state,
         "music": of_kind(Kind::Music),
@@ -402,4 +545,108 @@ async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
 async fn watch_retry(State(state): State<Arc<AppState>>) -> StatusCode {
     state.keeper.retry();
     StatusCode::ACCEPTED
+}
+
+fn refused(status: StatusCode, message: String) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// Whether `id` can have a listening state; the refusal when not.
+fn check_listened(library: &Library, id: &str) -> Result<(), Response> {
+    match listing::item(library, id) {
+        Item::Listened => Ok(()),
+        Item::Music => Err(refused(
+            StatusCode::BAD_REQUEST,
+            format!("{id} is music, and music has no listening state."),
+        )),
+        Item::Show => Err(refused(
+            StatusCode::BAD_REQUEST,
+            format!("{id} is a show: its episodes have the listening state, not the show."),
+        )),
+        Item::BookFile => Err(refused(
+            StatusCode::BAD_REQUEST,
+            format!("{id} is a file of a book: the book has the listening state."),
+        )),
+        Item::Unknown => Err(refused(
+            StatusCode::NOT_FOUND,
+            format!("No episode or book with id {id} in the library."),
+        )),
+    }
+}
+
+/// The store could not keep the change.
+fn not_kept(error: std::io::Error) -> Response {
+    refused(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("Cannot keep the listening state: {error}"),
+    )
+}
+
+#[derive(Deserialize)]
+struct StepRequest {
+    id: String,
+}
+
+/// Steps one episode or book to its next listening state: new, started,
+/// finished, new.
+async fn listening_step(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<StepRequest>,
+) -> Response {
+    if let Err(refusal) = check_listened(&state.scanner.library(), &request.id) {
+        return refusal;
+    }
+    let store = state.store.clone();
+    let id = request.id.clone();
+    // Keeping the state may write to a network share: off the async runtime.
+    let stepped = tokio::task::spawn_blocking(move || store.step(&id))
+        .await
+        .expect("the store does not panic");
+    match stepped {
+        Ok(listening) => {
+            Json(serde_json::json!({ "id": request.id, "listening": listening })).into_response()
+        }
+        Err(error) => not_kept(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetRequest {
+    ids: Vec<String>,
+    listening: Listening,
+}
+
+/// Sets one listening state for every episode and book picked. Nothing
+/// changes when one of the ids cannot have a listening state.
+async fn listening_set(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SetRequest>,
+) -> Response {
+    let library = state.scanner.library();
+    for id in &request.ids {
+        if let Err(refusal) = check_listened(&library, id) {
+            return refusal;
+        }
+    }
+    let store = state.store.clone();
+    let ids = request.ids.clone();
+    let set = tokio::task::spawn_blocking(move || store.set(&ids, request.listening))
+        .await
+        .expect("the store does not panic");
+    match set {
+        Ok(()) => {
+            let states: serde_json::Map<String, serde_json::Value> = request
+                .ids
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        serde_json::to_value(request.listening).expect("serialisable"),
+                    )
+                })
+                .collect();
+            Json(serde_json::json!({ "listening": states })).into_response()
+        }
+        Err(error) => not_kept(error),
+    }
 }

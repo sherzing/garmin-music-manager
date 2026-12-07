@@ -35,24 +35,29 @@ async fn the_library_lists_albums_loose_tracks_shows_with_episodes_and_books() {
             {
                 "unit": "album", "id": "music:Band/First Light", "kind": "music",
                 "name": "First Light", "artist": "Fixture Band", "artists_mixed": false,
-                "tracks": 2, "size": 1472 + 12068, "needs_converting": true
+                "tracks": 2, "size": 1472 + 12068, "needs_converting": true,
+                "on_watch": "no", "tracks_on_watch": 0
             },
             {
                 "unit": "track", "id": "music:rain.mp3", "kind": "music",
                 "title": "Rain Song", "artist": "Other Band", "album": "Second Wind",
-                "size": 1467, "format": "mp3", "needs_converting": false
+                "size": 1467, "format": "mp3", "needs_converting": false,
+                "on_watch": "no"
             },
             {
                 "unit": "show", "id": "podcast:Show", "kind": "podcast", "name": "Fixture Show",
+                "on_watch": "no",
                 "episodes": [{
                     "id": "podcast:Show/ep.mp3", "title": "Episode One", "modified": 1_760_000_000,
-                    "size": 1459, "format": "mp3", "needs_converting": false
+                    "size": 1459, "format": "mp3", "needs_converting": false,
+                    "on_watch": "no", "listening": "new"
                 }]
             },
             {
                 "unit": "book", "id": "audiobook:Book", "kind": "audiobook",
                 "title": "Fixture Book", "author": "Fixture Author", "authors_mixed": false,
-                "files": 1, "size": 3384, "needs_converting": false
+                "files": 1, "size": 3384, "needs_converting": false,
+                "on_watch": "no", "files_on_watch": 0, "listening": "new"
             }
         ])
     );
@@ -79,12 +84,14 @@ async fn an_albums_tracks_come_from_a_second_call_each_with_its_own_id() {
                 {
                     "id": "music:Band/First Light/b.mp3", "title": "Morning Song",
                     "artist": "Fixture Band", "number": 1, "disc": null,
-                    "size": 1472, "format": "mp3", "needs_converting": false
+                    "size": 1472, "format": "mp3", "needs_converting": false,
+                    "on_watch": "no"
                 },
                 {
                     "id": "music:Band/First Light/a.flac", "title": "Flac Song",
                     "artist": "Fixture Band", "number": null, "disc": null,
-                    "size": 12068, "format": "flac", "needs_converting": true
+                    "size": 12068, "format": "flac", "needs_converting": true,
+                    "on_watch": "no"
                 }
             ]
         })
@@ -324,6 +331,9 @@ async fn a_later_start_shows_the_last_scan_at_once_and_answers_while_a_folder_ha
     drop(first);
     let hanging = HangingFile::new(music.join("hang.mp3"));
     put(&podcasts, "Other/ep.mp3", "untagged.mp3");
+    // Holds the podcasts folder too until the cached listing is checked, so
+    // its rescan cannot finish first.
+    let podcasts_held = HangingFile::new(podcasts.join("Other/held.mp3"));
 
     let app = start(dir.path(), &config);
 
@@ -332,6 +342,7 @@ async fn a_later_start_shows_the_last_scan_at_once_and_answers_while_a_folder_ha
         ["music:rain.mp3", "podcast:Show"],
         "the last scan is not shown at once"
     );
+    podcasts_held.release();
     let mut podcasts_done = false;
     for _ in 0..250 {
         let started = std::time::Instant::now();

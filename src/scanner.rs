@@ -87,7 +87,7 @@ fn run(
         shared.progress.lock().unwrap().scan = Progress::default();
         let library = library::scan_observed(&config, Some(&previous), &|event| match event {
             ScanEvent::Progress(progress) => shared.progress.lock().unwrap().scan = progress,
-            ScanEvent::FolderDone(partial) => {
+            ScanEvent::FolderDone(partial) | ScanEvent::Growing(partial) => {
                 *shared.library.write().unwrap() = Arc::new(partial.clone());
             }
         });

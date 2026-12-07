@@ -5,7 +5,10 @@ mod api;
 pub mod config;
 mod guard;
 pub mod library;
+mod listing;
+mod on_watch;
 mod scanner;
+pub mod store;
 pub mod watch;
 
 use std::net::{IpAddr, SocketAddr};
@@ -18,6 +21,7 @@ use crate::api::AppState;
 use crate::config::{Config, ConfigError};
 use crate::guard::Guard;
 use crate::scanner::Scanner;
+use crate::store::Store;
 use crate::watch::keeper::Keeper;
 use crate::watch::{Watch, WatchTiming};
 
@@ -43,6 +47,14 @@ impl Places {
         let cache_home =
             absolute("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache")));
         Places { home, cache_home }
+    }
+
+    /// `~/.config/garmin-music-manager`, where the dotfile lives: the
+    /// fallback place for the state file.
+    fn config_folder(&self) -> Option<PathBuf> {
+        self.home
+            .as_ref()
+            .map(|h| h.join(".config").join("garmin-music-manager"))
     }
 
     fn cache_folder(&self) -> Option<PathBuf> {
@@ -120,6 +132,7 @@ impl App {
         }
         let listen = SocketAddr::new(address, server.port);
         let guard = Arc::new(Guard::new(address, &server.names));
+        let store = Store::open(&config.config.library, places.config_folder().as_deref());
         let scanner = Scanner::start(config.config.library.clone(), places.cache_folder());
         let keeper = Keeper::start(Box::new(watch), timing);
         Ok(App {
@@ -127,10 +140,16 @@ impl App {
                 config,
                 scanner,
                 keeper,
+                store,
             }),
             guard,
             listen,
         })
+    }
+
+    /// The listening state and the copy record.
+    pub fn store(&self) -> Arc<Store> {
+        self.state.store.clone()
     }
 
     /// The one address and port the server listens on.

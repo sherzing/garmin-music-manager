@@ -118,6 +118,19 @@ pub async fn post_json(app: &App, uri: &str) -> (StatusCode, serde_json::Value) 
     self::request(app, request).await
 }
 
+/// A POST with the JSON body `body`.
+pub async fn post_body(
+    app: &App,
+    uri: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let request = Request::post(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    self::request(app, request).await
+}
+
 /// Waits until the app has finished `scans` scans of the library.
 pub async fn wait_for_scans(app: &App, scans: u64) -> serde_json::Value {
     for _ in 0..500 {
@@ -181,4 +194,38 @@ pub async fn get_over_socket(address: std::net::SocketAddr, path: &str) -> Strin
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
     response
+}
+
+/// The library the filter tests use, in `dir/share`: album "First Light"
+/// (1.mp3, 2.mp3), loose track rain.mp3, show "Show" (ep.mp3 tagged,
+/// chat.mp3 untagged), book "Book" (01.m4b) and single-file book Single.m4b.
+/// Gives the dotfile text.
+pub fn filter_library(dir: &Path) -> String {
+    let share = dir.join("share");
+    put(&share, "Music/Band/First Light/1.mp3", "morning.mp3");
+    put(&share, "Music/Band/First Light/2.mp3", "evening.mp3");
+    put(&share, "Music/rain.mp3", "rain.mp3");
+    let ep = put(&share, "Podcasts/Show/ep.mp3", "episode.mp3");
+    set_modified(&ep, 1_760_000_000);
+    let chat = put(&share, "Podcasts/Show/chat.mp3", "untagged.mp3");
+    set_modified(&chat, 1_750_000_000);
+    put(&share, "Books/Book/01.m4b", "book.m4b");
+    put(&share, "Books/Single.m4b", "untagged.m4b");
+    library_config(
+        Some(&share.join("Music")),
+        Some(&share.join("Podcasts")),
+        Some(&share.join("Books")),
+    )
+}
+
+/// The ids of the units a listing gives, in order.
+pub async fn listed_ids(app: &App, uri: &str) -> Vec<String> {
+    let (status, body) = get_json(app, uri).await;
+    assert_eq!(status, 200, "{uri}: {body}");
+    body["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["id"].as_str().unwrap().to_string())
+        .collect()
 }

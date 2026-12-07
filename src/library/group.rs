@@ -19,6 +19,17 @@ pub(crate) fn id(kind: Kind, prefix: &str, rel: &str) -> String {
     format!("{}:{path}", kind.word())
 }
 
+/// The unit a file at `rel` belongs to, by the same rules as [`units`]: the
+/// album folder (or the loose track itself), the show folder, the book
+/// folder (or the single-file book itself).
+pub(crate) fn unit_key(kind: Kind, rel: &str) -> &str {
+    match kind {
+        Kind::Music => rel.rsplit_once('/').map_or(rel, |(folder, _)| folder),
+        Kind::Podcast => rel.split_once('/').map_or("", |(first, _)| first),
+        Kind::Audiobook => rel.split_once('/').map_or(rel, |(first, _)| first),
+    }
+}
+
 /// Groups the files of one root by kind. `root_name` names a show made of
 /// files directly in a podcast folder.
 pub(crate) fn units(kind: Kind, prefix: &str, root_name: &str, found: Vec<Found>) -> Vec<Unit> {

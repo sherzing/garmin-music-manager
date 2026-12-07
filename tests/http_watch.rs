@@ -100,11 +100,13 @@ async fn the_files_on_the_watch_are_listed_by_kind_with_tags_including_those_ano
                 "kind": "music", "path": "Music/Band/First Light/morning.mp3", "size": 1472,
                 "modified": 1_740_000_000,
                 "title": "Morning Song", "artist": "Fixture Band", "album": "First Light",
+                "in_library": false,
             },
             {
                 "kind": "music", "path": "Music/untagged.mp3",
                 "size": 1388, "modified": 1_750_000_000,
                 "title": null, "artist": null, "album": null,
+                "in_library": false,
             },
         ])
     );
@@ -114,6 +116,7 @@ async fn the_files_on_the_watch_are_listed_by_kind_with_tags_including_those_ano
             "kind": "podcast", "path": "Podcasts/Show/episode.mp3", "size": 1459,
             "modified": 1_760_000_000,
             "title": "Episode One", "artist": "Fixture Host", "album": "Fixture Show",
+            "in_library": false,
         }])
     );
     assert_eq!(body["audiobook"][0]["path"], "Audiobooks/Book/book.m4b");

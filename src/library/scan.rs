@@ -6,12 +6,21 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use super::{AudioFile, Folder, Kind, Library, cache, group, tags, walk};
 use crate::config::LibraryConfig;
 
 /// Tag reads in flight at once, over all library folders.
 const READERS: usize = 4;
+
+/// How often a first scan of a library folder publishes what it has read so
+/// far: often enough that the list fills while a large share is read, not so
+/// often that regrouping the folder costs much.
+pub const PUBLISH_EVERY: Duration = Duration::from_secs(3);
+
+/// How long a folder's tag reads wait for the other folders to be listed.
+const LIST_FIRST_AT_MOST: Duration = Duration::from_secs(30);
 
 /// How far a scan is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +39,10 @@ pub enum ScanEvent<'a> {
     /// A library folder is done. The library holds the folders done so far
     /// and, for the others, what `previous` had.
     FolderDone(&'a Library),
+    /// A library folder that had nothing before is being read for the first
+    /// time: the library holds its units whose files have all been read so
+    /// far, plus what [`ScanEvent::FolderDone`] would hold.
+    Growing(&'a Library),
 }
 
 /// Scans the library folders. `previous` is the last scan, whose tags are
@@ -38,10 +51,22 @@ pub fn scan(config: &LibraryConfig, previous: Option<&Library>) -> Library {
     scan_observed(config, previous, &|_| {})
 }
 
-/// [`scan`], telling `observer` how far it is.
+/// [`scan`], telling `observer` how far it is, and publishing a folder that
+/// is read for the first time every [`PUBLISH_EVERY`].
 pub fn scan_observed(
     config: &LibraryConfig,
     previous: Option<&Library>,
+    observer: &(dyn Fn(ScanEvent<'_>) + Sync),
+) -> Library {
+    scan_publishing(config, previous, PUBLISH_EVERY, observer)
+}
+
+/// [`scan_observed`], publishing a folder that is read for the first time
+/// every `every` while it is read.
+pub fn scan_publishing(
+    config: &LibraryConfig,
+    previous: Option<&Library>,
+    every: Duration,
     observer: &(dyn Fn(ScanEvent<'_>) + Sync),
 ) -> Library {
     let folders = cache::folder_list(config);
@@ -73,33 +98,31 @@ pub fn scan_observed(
         folders: folders.len(),
         folders_done: AtomicUsize::new(0),
         observer,
+        before: folders
+            .iter()
+            .map(|(kind, path)| before(*kind, path))
+            .collect(),
+        current: Mutex::new(vec![None; folders.len()]),
+        every,
+        listing: Countdown::new(folders.len()),
+        list_first_at_most: LIST_FIRST_AT_MOST,
     };
-    let done: Mutex<Vec<Option<Folder>>> = Mutex::new(vec![None; folders.len()]);
     std::thread::scope(|scope| {
         for (i, (kind, path)) in folders.iter().enumerate() {
             let shared = &shared;
-            let done = &done;
-            let before = &before;
-            let folders = &folders;
             scope.spawn(move || {
-                let folder = shared.scan_folder(*kind, path);
-                let mut done = done.lock().unwrap();
-                done[i] = Some(folder);
+                let folder = shared.scan_folder(i, *kind, path);
                 shared.folders_done.fetch_add(1, Ordering::Relaxed);
-                let partial = Library::new(
-                    folders
-                        .iter()
-                        .zip(done.iter())
-                        .map(|((kind, path), d)| d.clone().unwrap_or_else(|| before(*kind, path)))
-                        .collect(),
-                );
+                let partial = shared.publish(i, folder);
                 shared.report();
                 (shared.observer)(ScanEvent::FolderDone(&partial));
             });
         }
     });
     Library::new(
-        done.into_inner()
+        shared
+            .current
+            .into_inner()
             .unwrap()
             .into_iter()
             .map(|f| f.expect("every folder thread finished"))
@@ -116,9 +139,34 @@ struct Shared<'a> {
     folders: usize,
     folders_done: AtomicUsize,
     observer: &'a (dyn Fn(ScanEvent<'_>) + Sync),
+    /// Each folder as the last scan had it.
+    before: Vec<Folder>,
+    /// Each folder as far as this scan has got: done, growing, or not yet.
+    current: Mutex<Vec<Option<Folder>>>,
+    /// How often a folder read for the first time is published.
+    every: Duration,
+    /// The folders still being listed.
+    listing: Countdown,
+    /// How long tag reads wait for the other folders to be listed, so a
+    /// share that hangs holds up the others only this long.
+    list_first_at_most: Duration,
 }
 
 impl Shared<'_> {
+    /// Puts `folder` in place `i` and gives the library as it now stands:
+    /// for folders not got to yet, what the last scan had.
+    fn publish(&self, i: usize, folder: Folder) -> Library {
+        let mut current = self.current.lock().unwrap();
+        current[i] = Some(folder);
+        Library::new(
+            current
+                .iter()
+                .zip(&self.before)
+                .map(|(now, before)| now.clone().unwrap_or_else(|| before.clone()))
+                .collect(),
+        )
+    }
+
     fn report(&self) {
         (self.observer)(ScanEvent::Progress(Progress {
             folders: self.folders,
@@ -128,10 +176,13 @@ impl Shared<'_> {
         }));
     }
 
-    fn scan_folder(&self, kind: Kind, path: &Path) -> Folder {
+    fn scan_folder(&self, i: usize, kind: Kind, path: &Path) -> Folder {
         let roots = walk::resolve(path);
         let reachable = roots.is_some();
-        let mut units = Vec::new();
+        // List every root of the folder first, then read tags once all
+        // folders are listed: tag reads of one folder slow down the listing
+        // of the others on the same share.
+        let mut walked = Vec::new();
         for root in roots.into_iter().flatten() {
             let mut listed = Vec::new();
             walk::walk(&root.path, &self.all_paths, &mut |l| {
@@ -139,12 +190,66 @@ impl Shared<'_> {
                 self.files_found.fetch_add(1, Ordering::Relaxed);
                 self.report();
             });
-            let found = self.read_all(kind, &root.prefix, listed);
+            walked.push((root, listed));
+        }
+        self.listing.done_and_wait(self.list_first_at_most);
+        // Only a folder that showed nothing before grows while it is read: a
+        // rescan keeps showing the last scan's units until it is done.
+        let grows = self.before[i].units.is_empty();
+        // The first whole unit is published at once, later ones at most
+        // every `self.every`.
+        let mut last_published: Option<Instant> = None;
+        let mut units = Vec::new();
+        for (root, listed) in walked {
             let root_name = root
                 .path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            // Files not read yet per unit, and how many units are whole.
+            let mut unread: HashMap<&str, usize> = HashMap::new();
+            for l in &listed {
+                *unread.entry(group::unit_key(kind, &l.rel)).or_default() += 1;
+            }
+            let mut whole = 0;
+            let mut whole_published = 0;
+            let read_so_far = |found: &[group::Found]| {
+                if !grows {
+                    return;
+                }
+                let newest = found.last().expect("called after each file read");
+                if let Some(n) = unread.get_mut(group::unit_key(kind, &newest.rel)) {
+                    *n -= 1;
+                    if *n == 0 {
+                        whole += 1;
+                    }
+                }
+                let due = last_published.is_none_or(|at| at.elapsed() >= self.every);
+                if whole == whole_published || !due {
+                    return;
+                }
+                let read: Vec<group::Found> = found
+                    .iter()
+                    .filter(|f| unread.get(group::unit_key(kind, &f.rel)) == Some(&0))
+                    .map(|f| group::Found {
+                        rel: f.rel.clone(),
+                        file: f.file.clone(),
+                    })
+                    .collect();
+                let mut growing = units.clone();
+                growing.extend(group::units(kind, &root.prefix, &root_name, read));
+                let folder = Folder {
+                    path: path.to_path_buf(),
+                    kind,
+                    reachable: Some(true),
+                    units: growing,
+                };
+                let library = self.publish(i, folder);
+                (self.observer)(ScanEvent::Growing(&library));
+                whole_published = whole;
+                last_published = Some(Instant::now());
+            };
+            let found = self.read_all(kind, &root.prefix, &listed, read_so_far);
             units.extend(group::units(kind, &root.prefix, &root_name, found));
         }
         Folder {
@@ -155,23 +260,30 @@ impl Shared<'_> {
         }
     }
 
-    /// Reads the tags of the listed files on a few threads.
-    fn read_all(&self, kind: Kind, prefix: &str, listed: Vec<walk::Listed>) -> Vec<group::Found> {
+    /// Reads the tags of the listed files on a few threads, handing the files
+    /// read so far to `read_so_far` after each one.
+    fn read_all(
+        &self,
+        kind: Kind,
+        prefix: &str,
+        listed: &[walk::Listed],
+        mut read_so_far: impl FnMut(&[group::Found]) + Send,
+    ) -> Vec<group::Found> {
         let next = AtomicUsize::new(0);
-        let listed: Vec<Mutex<Option<walk::Listed>>> =
-            listed.into_iter().map(|l| Mutex::new(Some(l))).collect();
         let found: Mutex<Vec<group::Found>> = Mutex::new(Vec::with_capacity(listed.len()));
+        let read_so_far = Mutex::new(&mut read_so_far);
         std::thread::scope(|scope| {
             for _ in 0..READERS.min(listed.len()) {
                 scope.spawn(|| {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(slot) = listed.get(i) else {
+                        let Some(l) = listed.get(i) else {
                             return;
                         };
-                        let l = slot.lock().unwrap().take().expect("each file once");
                         let f = self.read_file(kind, prefix, l);
-                        found.lock().unwrap().push(f);
+                        let mut found = found.lock().unwrap();
+                        found.push(f);
+                        (read_so_far.lock().unwrap())(&found);
                     }
                 });
             }
@@ -181,7 +293,7 @@ impl Shared<'_> {
 
     /// Reads the tags of a listed file, or takes them from the last scan when
     /// the file has the same size and time as then.
-    fn read_file(&self, kind: Kind, prefix: &str, listed: walk::Listed) -> group::Found {
+    fn read_file(&self, kind: Kind, prefix: &str, listed: &walk::Listed) -> group::Found {
         let read = match self.known.get(listed.path.as_path()) {
             Some(old) if old.size == listed.size && old.modified == listed.modified => tags::Read {
                 tags: old.tags.clone(),
@@ -204,7 +316,7 @@ impl Shared<'_> {
         group::Found {
             file: AudioFile {
                 id: group::id(kind, prefix, &listed.rel),
-                path: listed.path,
+                path: listed.path.clone(),
                 title: read.tags.title.clone().unwrap_or(stem),
                 tags: read.tags,
                 size: listed.size,
@@ -212,8 +324,38 @@ impl Shared<'_> {
                 format: read.format,
                 needs_converting: read.needs_converting,
             },
-            rel: listed.rel,
+            rel: listed.rel.clone(),
         }
+    }
+}
+
+/// Counts down to zero; waiters wake when it gets there.
+struct Countdown {
+    left: Mutex<usize>,
+    zero: Condvar,
+}
+
+impl Countdown {
+    fn new(n: usize) -> Countdown {
+        Countdown {
+            left: Mutex::new(n),
+            zero: Condvar::new(),
+        }
+    }
+
+    /// Counts one down, then waits until the count is zero or `at_most` has
+    /// passed.
+    fn done_and_wait(&self, at_most: Duration) {
+        let mut left = self.left.lock().unwrap();
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            self.zero.notify_all();
+            return;
+        }
+        let _ = self
+            .zero
+            .wait_timeout_while(left, at_most, |left| *left > 0)
+            .unwrap();
     }
 }
 
