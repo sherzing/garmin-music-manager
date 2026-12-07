@@ -267,33 +267,58 @@ impl Ui {
         .await;
     }
 
-    /// Clicks the first element `selector` names, as a mouse would.
+    /// Clicks the first element `selector` names, as a mouse would. The page
+    /// may redraw between finding the element and clicking it (seen on
+    /// macOS); then the element is found again, for up to 5 s.
     pub async fn click(&self, selector: &str) {
-        self.page
-            .find_element(selector)
-            .await
-            .unwrap_or_else(|e| panic!("no {selector} to click: {e}"))
-            .click()
-            .await
-            .unwrap();
+        let mut last = String::new();
+        for _ in 0..50 {
+            match self.try_click(selector).await {
+                Ok(()) => return,
+                Err(e) => last = e,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no {selector} to click: {last}");
     }
 
-    /// Clicks the button whose text is `text` inside `scope`.
+    async fn try_click(&self, selector: &str) -> Result<(), String> {
+        let element = self
+            .page
+            .find_element(selector)
+            .await
+            .map_err(|e| e.to_string())?;
+        element.click().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Clicks the button whose text is `text` inside `scope`. A redraw
+    /// replaces the button, so the button is looked up again before each try.
     pub async fn click_button(&self, scope: &str, text: &str) {
-        let found: bool = self
-            .eval(&format!(
-                "(() => {{ const b = [...document.querySelectorAll({} + ' button')]
-                     .find(b => b.innerText.trim() === {});
-                   if (!b) return false; b.setAttribute('data-test-click', '1'); return true; }})()",
-                js_string(scope),
-                js_string(text)
-            ))
-            .await;
-        assert!(found, "no button {text:?} in {scope}");
-        self.click("[data-test-click]").await;
-        let _: bool = self
-            .eval("(() => { document.querySelectorAll('[data-test-click]').forEach(b => b.removeAttribute('data-test-click')); return true; })()")
-            .await;
+        let mark = format!(
+            "(() => {{ const b = [...document.querySelectorAll({} + ' button')]
+                 .find(b => b.innerText.trim() === {});
+               if (!b) return false; b.setAttribute('data-test-click', '1'); return true; }})()",
+            js_string(scope),
+            js_string(text)
+        );
+        let mut last = String::from("there is no such button");
+        for _ in 0..50 {
+            let found: bool = self.eval(&mark).await;
+            if found {
+                match self.try_click("[data-test-click]").await {
+                    Ok(()) => {
+                        let _: bool = self
+                            .eval("(() => { document.querySelectorAll('[data-test-click]').forEach(b => b.removeAttribute('data-test-click')); return true; })()")
+                            .await;
+                        return;
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no button {text:?} in {scope} to click: {last}");
     }
 
     /// Types `text` into the page as a keyboard would, into what has focus.
