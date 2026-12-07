@@ -84,6 +84,9 @@ pub fn find_browser() -> PathBuf {
 /// Writes the dotfile's text, given the test's temp folder.
 pub type MakeConfig = Box<dyn FnOnce(&Path) -> String>;
 
+/// Sets the simulated watch's switches before the app starts.
+pub type Prepare = Box<dyn FnOnce(&SimulatedWatch)>;
+
 /// What a test starts with.
 pub struct Setup {
     /// The dotfile's text, given the test's temp folder; `None` writes no
@@ -93,7 +96,11 @@ pub struct Setup {
     pub plugged_in: bool,
     /// Audio files on the watch at the start, put there by "another tool":
     /// (path on the watch, fixture name).
-    pub on_watch: Vec<(&'static str, &'static str)>,
+    pub on_watch: Vec<(String, &'static str)>,
+    /// The watch's size in bytes.
+    pub capacity: u64,
+    /// Sets the watch's switches before the app starts.
+    pub prepare: Option<Prepare>,
     pub width: u32,
     pub height: u32,
 }
@@ -107,10 +114,12 @@ impl Default for Setup {
             config: Some(Box::new(common::filter_library)),
             plugged_in: true,
             on_watch: vec![
-                ("Music/Band/First Light/morning.mp3", "morning.mp3"),
-                ("Music/Other/mixtape.ogg", "untagged.ogg"),
-                ("Podcasts/Show/episode.mp3", "episode.mp3"),
+                ("Music/Band/First Light/morning.mp3".into(), "morning.mp3"),
+                ("Music/Other/mixtape.ogg".into(), "untagged.ogg"),
+                ("Podcasts/Show/episode.mp3".into(), "episode.mp3"),
             ],
+            capacity: 32_000_000_000,
+            prepare: None,
             width: 1440,
             height: 900,
         }
@@ -127,6 +136,42 @@ pub struct Ui {
     browser: Browser,
     browser_events: tokio::task::JoinHandle<()>,
     server: tokio::task::JoinHandle<()>,
+    /// Given back last, once the browser is gone.
+    _slot: Slot,
+}
+
+/// A place among the browsers that may run at the same time. The tests run
+/// side by side, each with its own browser; without a limit a small machine
+/// starts dozens of browsers at once and the waits run out.
+struct Slot;
+
+static FREE_SLOTS: std::sync::LazyLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(|| {
+        // Half the processors, but at least 2 and at most 8.
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let slots = (processors / 2).clamp(2, 8);
+        (std::sync::Mutex::new(slots), std::sync::Condvar::new())
+    });
+
+impl Slot {
+    /// Waits for a free place and takes it.
+    fn take() -> Slot {
+        let (free, freed) = &*FREE_SLOTS;
+        let mut free = free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = freed.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        Slot
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let (free, freed) = &*FREE_SLOTS;
+        *free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        freed.notify_one();
+    }
 }
 
 /// Collects errors the page throws or logs, so a test can say there were
@@ -142,6 +187,7 @@ console.error = (...a) => { window.__errors.push(a.map(String).join(' ')); __con
 impl Ui {
     /// Starts the app and a browser, and opens the page.
     pub async fn open(setup: Setup) -> Ui {
+        let slot = tokio::task::block_in_place(Slot::take);
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         // The app listens on a free port of this computer only.
@@ -150,12 +196,16 @@ impl Ui {
             let config = format!("{config}\n[server]\naddress = \"127.0.0.1\"\nport = 0\n");
             std::fs::write(&config_path, config).unwrap();
         }
-        let watch = SimulatedWatch::new(&dir.path().join("watch")).unwrap();
+        let watch =
+            SimulatedWatch::with_capacity(&dir.path().join("watch"), setup.capacity).unwrap();
         for (path, fixture) in &setup.on_watch {
             common::put(watch.folder(), path, fixture);
         }
         if !setup.plugged_in {
             watch.unplug();
+        }
+        if let Some(prepare) = setup.prepare {
+            prepare(&watch);
         }
         let app = App::with_timing(
             &config_path,
@@ -206,6 +256,7 @@ impl Ui {
             browser,
             browser_events,
             server,
+            _slot: slot,
         }
     }
 
@@ -369,6 +420,17 @@ impl Ui {
         }
         self.page.execute(down.build().unwrap()).await.unwrap();
         self.page.execute(up.build().unwrap()).await.unwrap();
+    }
+
+    /// Stops the app's HTTP server, as if the program had ended; the page
+    /// stays open.
+    pub fn stop_app(&self) {
+        self.server.abort();
+    }
+
+    /// Loads the page again, as the reload button would.
+    pub async fn reload(&self) {
+        self.page.reload().await.unwrap();
     }
 
     /// Saves a PNG of the page as it is now.

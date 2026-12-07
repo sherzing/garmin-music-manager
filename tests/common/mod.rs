@@ -75,6 +75,22 @@ pub fn tags(path: &Path) -> (String, String, String) {
     (text(tag.title()), text(tag.artist()), text(tag.album()))
 }
 
+/// Writes title, artist and album into the tags of the audio file at `path`.
+pub fn set_tags(path: &Path, title: &str, artist: &str, album: &str) {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::tag::{Accessor, Tag, TagExt};
+    let file = lofty::read_from_path(path).unwrap();
+    let mut tag = file
+        .primary_tag()
+        .cloned()
+        .unwrap_or_else(|| Tag::new(file.primary_tag_type()));
+    tag.set_title(title.to_string());
+    tag.set_artist(artist.to_string());
+    tag.set_album(album.to_string());
+    tag.save_to_path(path, WriteOptions::default()).unwrap();
+}
+
 /// The bytes of the pictures (cover art) in an audio file's tags.
 pub fn pictures(path: &Path) -> Vec<Vec<u8>> {
     use lofty::file::TaggedFileExt;

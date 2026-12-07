@@ -8,14 +8,20 @@
 const api = {
   async get(path) {
     const r = await fetch(path, {cache: 'no-store'});
-    if (!r.ok) throw new Error(`${path}: ${r.status}`);
+    if (!r.ok) {
+      const text = await r.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch (_) { /* not JSON: the text is the error */ }
+      throw new Error((json && json.error) || text.trim() || `${path}: ${r.status}`);
+    }
     return r.json();
   },
   async post(path, body = {}) {
     const r = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     const text = await r.text();
-    const json = text ? JSON.parse(text) : null;
-    if (!r.ok) throw new Error((json && json.error) || `${path}: ${r.status}`);
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch (_) { /* not JSON: the text is the error */ }
+    if (!r.ok) throw new Error((json && json.error) || text.trim() || `${path}: ${r.status}`);
     return json;
   },
   status: () => api.get('/api/status'),
@@ -28,6 +34,13 @@ const api = {
   },
   rescan: () => api.post('/api/library/rescan'),
   album: id => api.get(`/api/library/album?id=${encodeURIComponent(id)}`),
+  plan: ids => api.post('/api/copy/plan', {ids}),
+  startCopy: ids => api.post('/api/copy', {ids}),
+  copyNow: () => api.get('/api/copy'),
+  cancelCopy: () => api.post('/api/copy/cancel'),
+  retryCopy: () => api.post('/api/copy/retry'),
+  step: id => api.post('/api/listening/step', {id}),
+  setListening: (ids, listening) => api.post('/api/listening/set', {ids, listening}),
 };
 
 // ---------- state ----------
@@ -41,20 +54,49 @@ const S = {
   expanded: new Set(), // albums opened to their tracks; shows closed (see isOpen)
   albums: new Map(),   // album id -> its tracks, once fetched
   picks: new Set(),    // ids of picked albums, tracks, episodes and books
+  plan: null,          // the last /api/copy/plan, for the picks in planFor
+  planFor: '',
+  planError: '',
+  copy: null,          // the copy the tray shows (the last /api/copy), until Close
+  cancelling: false,
+  problems: new Map(), // what failed -> the error's text: one line each
+  folds: new Map(),    // kind -> whether its watch section is open, once the user chose
 };
 const plugged = () => !!(S.status && S.status.watch.state === 'plugged_in');
 
 // ---------- small pieces ----------
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
-/** Bytes as people read them: decimal units, like the watch. */
+/** Bytes as people read them: decimal units, like the watch and the plan. */
 function size(bytes) {
   if (bytes < 1000) return `${bytes} B`;
-  if (bytes < 1e6) return `${(bytes / 1e3).toFixed(1)} KB`;
+  if (bytes < 1e6) return `${(bytes / 1e3).toFixed(1)} kB`;
   if (bytes < 1e9) return bytes < 1e7 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.round(bytes / 1e6)} MB`;
   return `${(bytes / 1e9).toFixed(1)} GB`;
 }
 const fileName = path => path.split('/').pop();
+
+/**
+ * Puts `html` into `el`, but only when it differs from what was put there
+ * last: a control whose content did not change is never replaced, so a
+ * click on it always lands. The focus stays on the control with the same
+ * data-act (and data-id).
+ */
+function draw(el, html) {
+  if (el._drawn === html) return false;
+  const a = document.activeElement;
+  const had = a && el.contains(a) && a.dataset.act ? {act: a.dataset.act, id: a.dataset.id, value: a.dataset.value} : null;
+  el.innerHTML = html;
+  el._drawn = html;
+  if (had) {
+    let selector = `[data-act="${had.act}"]`;
+    if (had.id !== undefined) selector += `[data-id="${CSS.escape(had.id)}"]`;
+    if (had.value !== undefined) selector += `[data-value="${CSS.escape(had.value)}"]`;
+    const again = el.querySelector(selector);
+    if (again) again.focus({preventScroll: true});
+  }
+  return true;
+}
 const KIND_LABEL = {music: 'Music', podcast: 'Podcasts', audiobook: 'Audiobooks'};
 const WATCH_SVG = '<svg width="34" height="34" viewBox="0 0 34 34" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="18" height="18" rx="6"/><path d="M12 8l1.5-5h7L22 8M12 26l1.5 5h7l1.5-5M26 14h2M26 19h2"/><path d="M17 13v4l3 2"/></svg>';
 
@@ -63,6 +105,11 @@ const WATCH_STATE_LABEL = {
   looking: 'Looking for the watch', none: 'No watch', unplugged: 'No watch', held: 'Held by another program',
   not_answering: 'Not answering', failed: 'Failed',
 };
+
+// A full watch holds hundreds of files: a kind with more than this many is
+// folded to its count until opened. A section the user opened or folded
+// stays so.
+const FOLD_OVER = 30;
 
 function watchHead(w) {
   const plugged = w.state === 'plugged_in';
@@ -88,8 +135,9 @@ function watchRow(f) {
 
 function watchProblem(w) {
   const tone = w.state === 'held' ? 'warn' : (w.state === 'failed' || w.state === 'not_answering') ? 'bad' : '';
-  const checks = (w.checks || []).map(esc).join(' ');
-  return `<div class="problem"><p class="msg ${tone}"><strong>${esc(w.message)}</strong>${checks ? ` ${checks}` : ''}</p>
+  // The things to check, each on a line of its own.
+  const checks = (w.checks || []).map(c => `<li>${esc(c)}</li>`).join('');
+  return `<div class="problem"><p class="msg ${tone}"><strong>${esc(w.message)}</strong></p>${checks ? `<ul class="checks">${checks}</ul>` : ''}
     ${w.retry ? `<button class="btn" data-act="retry-watch" data-path="${esc(w.retry)}">Retry</button>` : ''}</div>`;
 }
 
@@ -102,14 +150,15 @@ function renderWatch() {
     html += storage(w, files);
     for (const kind of ['music', 'podcast', 'audiobook']) {
       const list = files ? files[kind] : [];
-      html += `<hr class="sep"><p class="label">${KIND_LABEL[kind]} <span>· ${list.length}</span></p><div class="list wl">${list.map(watchRow).join('')}</div>`;
+      const open = S.folds.has(kind) ? S.folds.get(kind) : list.length <= FOLD_OVER;
+      html += `<hr class="sep"><details data-kind="${kind}"${open ? ' open' : ''}>
+        <summary class="label" data-act="fold" data-value="${kind}">${KIND_LABEL[kind]} <span>· ${list.length}</span></summary>
+        <div class="list wl">${list.map(watchRow).join('')}</div></details>`;
     }
   } else {
     html += watchProblem(w);
   }
-  const pane = $('watch'), focused = document.activeElement && pane.contains(document.activeElement) ? document.activeElement.dataset.act : null;
-  pane.innerHTML = html;
-  if (focused) { const again = pane.querySelector(`[data-act="${focused}"]`); if (again) again.focus(); }
+  draw($('watch'), html);
 }
 
 // ---------- the filters ----------
@@ -125,13 +174,16 @@ const FILTERS = [
     off: () => S.filters.kind === 'music'},
 ];
 
-/** Draws the filter groups; the focus stays on the option that had it. */
+/** Draws the filter groups, each only when its options changed; the focus
+ * stays on the option that had it. */
 function renderFilters() {
-  const had = document.activeElement && document.activeElement.dataset.act === 'filter' ? document.activeElement.dataset : null;
-  $('filters').innerHTML = FILTERS.map(f => `<div data-group="${f.group}"><p class="label">${f.label}</p>${
-    Object.entries(f.options).map(([value, name]) =>
-      `<button class="opt" data-act="filter" data-group="${f.group}" data-value="${value}" aria-pressed="${S.filters[f.group] === value}"${f.off && f.off() ? ' disabled' : ''}>${name}</button>`).join('')}</div>`).join('');
-  if (had) { const again = $('filters').querySelector(`[data-group="${had.group}"] [data-value="${had.value}"]`); if (again) again.focus(); }
+  const box = $('filters');
+  if (!box.children.length) box.innerHTML = FILTERS.map(f => `<div data-group="${f.group}"></div>`).join('');
+  for (const f of FILTERS) {
+    draw(box.querySelector(`[data-group="${f.group}"]`), `<p class="label">${f.label}</p>${
+      Object.entries(f.options).map(([value, name]) =>
+        `<button class="opt" data-act="filter" data-group="${f.group}" data-value="${value}" aria-pressed="${S.filters[f.group] === value}"${f.off && f.off() ? ' disabled' : ''}>${name}</button>`).join('')}`);
+  }
 }
 
 // ---------- the library list ----------
@@ -143,7 +195,11 @@ let rows = [], drawn = 0;
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const day = secs => new Date(secs * 1000).toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: 'numeric'});
-const converts = (u, what) => u.needs_converting && u.on_watch !== 'yes' ? ` · <span class="tag">${esc(what)}, converts</span>` : '';
+/** Whether files the watch cannot play can be converted: without ffmpeg they are not copied. */
+const canConvert = () => !S.status || S.status.convert.available;
+const converts = (u, what) => !u.needs_converting || u.on_watch === 'yes' ? ''
+  : canConvert() ? ` · <span class="tag">${esc(what)}, converts</span>`
+  : ` · <span class="tag bad" title="${esc(S.status.convert.note || '')}">${esc(what)}, needs converting: not copied</span>`;
 /** Shows are open unless closed; albums are closed unless opened. */
 const isOpen = u => u.unit === 'show' ? !S.expanded.has(u.id) : S.expanded.has(u.id);
 
@@ -173,6 +229,8 @@ function where(placed, title) {
   return '<span class="where"></span>';
 }
 const chip = listening => listening ? `<span class="chip ${listening}">${listening.replace('_', ' ')}</span>` : '<span class="chip none">music</span>';
+/** The listening state of an episode or book: one click steps it to the next. */
+const stepChip = u => `<button class="chip ${u.listening}" data-act="step" data-id="${esc(u.id)}" title="Click for the next state: new, started, finished">${u.listening}</button>`;
 const toggle = (r, what) => `<button class="chip" data-act="expand" data-id="${esc(r.u.id)}" aria-expanded="${isOpen(r.u)}" aria-label="${isOpen(r.u) ? 'Hide' : 'Show'} the ${what} of ${esc(r.u.name)}">${what} ${isOpen(r.u) ? '\u25BE' : '\u25B8'}</button>`;
 
 function rowHtml(r) {
@@ -206,12 +264,12 @@ function rowHtml(r) {
     case 'episode':
       title = u.title;
       sub = `${esc(r.show.name)} · ${day(u.modified)}${converts(u, u.format)}`;
-      third = chip(u.listening);
+      third = stepChip(u);
       break;
     case 'book':
       title = u.title;
       sub = [u.authors_mixed ? 'various authors' : u.author, plural(u.files, 'file', 'files')].filter(Boolean).map(esc).join(' · ') + converts(u, 'some');
-      third = chip(u.listening);
+      third = stepChip(u);
       why = `${u.files_on_watch} of ${plural(u.files, 'file', 'files')} on the watch`;
       break;
     case 'foreign':
@@ -222,7 +280,7 @@ function rowHtml(r) {
       break;
   }
   const inPickedAlbum = !!(r.album && S.picks.has(r.album.id));
-  const locked = placed === 'yes' || inPickedAlbum;
+  const locked = placed === 'yes' || inPickedAlbum || copying();
   const picked = S.picks.has(u.id) || inPickedAlbum;
   return `<div class="row${r.child ? ' child' : ''}${picked ? ' picked' : ''}${locked ? ' onw' : ''}" role="listitem">
     <button class="pick" data-act="pick" data-id="${esc(u.id || '')}" aria-pressed="${picked}"${locked || r.type === 'foreign' ? ' disabled' : ''}>
@@ -233,22 +291,37 @@ function rowHtml(r) {
 const filtering = () => S.filters.q.trim() || S.filters.kind !== 'all' || S.filters.place !== 'everything' || S.filters.listening !== 'any';
 const unitCount = () => S.units.reduce((n, u) => n + (u.unit === 'show' ? u.episodes.length : 1), 0) + S.notInLibrary.length;
 
+let listDrawn = ''; // the HTML of the rows drawn so far
+
 function drawMore(n) {
   const list = $('list');
   const next = rows.slice(drawn, drawn + n);
   if (!next.length) return;
-  list.insertAdjacentHTML('beforeend', next.map(rowHtml).join(''));
+  const html = next.map(rowHtml).join('');
+  list.insertAdjacentHTML('beforeend', html);
+  listDrawn += html;
   drawn += next.length;
 }
 
-/** Draws the list again from the rows; keeps at least as many rows drawn as before. */
+/**
+ * Draws the list again from the rows; keeps at least as many rows drawn as
+ * before. When the rows drawn would come out the same, they are left as
+ * they are: a listing again after a status change replaces no row.
+ */
 function renderList() {
   const keep = Math.max(CHUNK, drawn);
-  rows = buildRows();
+  const next = buildRows();
+  draw($('shown'), `Library <span>· ${unitCount()} shown</span>`);
+  if (next.length && drawn && next.slice(0, drawn).map(rowHtml).join('') === listDrawn) {
+    rows = next;
+    fillViewport();
+    return;
+  }
+  rows = next;
   drawn = 0;
+  listDrawn = '';
   const list = $('list');
   list.innerHTML = '';
-  $('shown').innerHTML = `Library <span>· ${unitCount()} shown</span>`;
   if (!rows.length) {
     if (S.loaded) list.innerHTML = `<p class="empty">${filtering() ? 'Nothing matches. Clear a filter or the search.' : 'Nothing in the library.'}</p>`;
     return;
@@ -289,20 +362,208 @@ async function loadLibrary(fresh = false) {
 }
 
 // ---------- the copy tray ----------
-// Sticky at the foot of the library. This part shows what is picked; the
-// plan (size, free space after), Copy, progress and Retry come with part two
-// and are drawn here too.
-function renderTray() {
-  const n = S.picks.size;
-  let line = '';
+// Sticky at the foot of the library. Before a copy it shows what is picked
+// and the plan for it (size, free space after, what is skipped), with Copy.
+// The tray has four regions, each drawn only when what it shows changed:
+// the copy (progress or result), notes, the main line with its buttons,
+// and the listening marks.
+
+/** The picks as a key: a plan answers for exactly these picks. */
+const picksKey = () => JSON.stringify([...S.picks]);
+/** The plan for the picks as they are now, or null while it is asked for. */
+const currentPlan = () => (S.plan && S.planFor === picksKey() ? S.plan : null);
+
+const PLAN_DEBOUNCE_MS = 120;
+let planTimer = 0, planAsked = 0;
+/** Asks for the plan of the picks, lightly debounced: a quick run of clicks sends one. */
+function askPlan() {
+  clearTimeout(planTimer);
+  S.planError = '';
+  if (S.picks.size && plugged()) {
+    planTimer = setTimeout(async () => {
+      const key = picksKey(), mine = ++planAsked;
+      try {
+        const plan = await api.plan(JSON.parse(key));
+        if (mine === planAsked) { S.plan = plan; S.planFor = key; }
+      } catch (e) {
+        if (mine === planAsked) S.planError = e.message;
+      }
+      renderTray();
+    }, PLAN_DEBOUNCE_MS);
+  }
+  renderTray();
+}
+
+const s = (n, one, many) => (n === 1 ? one : many);
+
+/** The notes under the plan: skipped files, files left out, the file-count warning. */
+function planNotes(plan) {
+  if (!plan) return '';
+  let html = '';
+  if (plan.needs_converting) {
+    const n = plan.needs_converting;
+    html += `<p class="msg warn"><strong>${n} ${s(n, 'file needs', 'files need')} converting and will not be copied.</strong> ${esc(plan.convert_note || '')}</p>`;
+  }
+  if (plan.already_on_watch) {
+    const n = plan.already_on_watch;
+    html += `<p class="note">${n} ${s(n, 'file is', 'files are')} already on the watch and will be skipped.</p>`;
+  }
+  if (plan.warning) html += `<p class="msg warn"><strong>${esc(plan.warning)}</strong></p>`;
+  return html;
+}
+
+/** The main line before a copy: what is picked, and what Copy would do or why it is off. */
+function planLine() {
+  const n = S.picks.size, plan = currentPlan();
+  let head = `${n} picked`, line, off = true;
   if (!plugged()) line = 'Plug in the watch to copy.';
   else if (!n) line = 'Nothing picked yet.';
-  $('tray').innerHTML = `<div class="trayline"><span class="msg" aria-live="polite"><strong>${n} picked</strong>${line ? `<br>${line}` : ''}</span>
-    <button class="btn" data-act="copy" disabled>Copy to the watch</button></div>`;
+  else if (S.planError) line = `<span class="bad">${esc(S.planError)}</span>`;
+  else if (!plan) line = 'Working out the size\u2026';
+  else {
+    if (plan.bytes) head += ` · ${plan.estimated ? 'about ' : ''}${size(plan.bytes)}`;
+    if (plan.fits) line = esc(plan.message);
+    else {
+      // "Does not fit: 1.2 kB too much." in red, then the sizes.
+      const [first, ...rest] = plan.message.split('. ');
+      line = `<span class="bad">${esc(first)}.</span> ${esc(rest.join('. '))}`;
+    }
+    off = !plan.fits || !plan.files;
+  }
+  return {html: `<p class="msg"><strong>${head}</strong><br>${line}</p>`, off};
+}
+
+// A copy shows in the tray from its start until Close: each picked item
+// with its step, the total as a level bar, then the result.
+const copying = () => !!(S.copy && S.copy.state === 'running');
+const STEP_WORDS = {
+  waiting: 'waiting', converting: 'converting', copying: 'copying', checking: 'checking', done: 'done',
+  failed: 'failed', not_copied: 'not copied', already_on_watch: 'already on the watch', needs_converting: 'needs converting',
+};
+const STEP_TONE = {converting: 'live', copying: 'live', checking: 'live', done: 'done', failed: 'failed', needs_converting: 'failed'};
+const COPY_LABEL = {running: 'Copying', done: 'Copy finished', cancelled: 'Copy cancelled', stopped: 'Copy stopped', refused: 'Copy did not start'};
+
+function copyView(c) {
+  const t = c.totals;
+  const share = t.bytes ? t.bytes_done / t.bytes : c.of ? c.copied / c.of : 0;
+  const stepText = i => {
+    const word = STEP_WORDS[i.step] || i.step;
+    // A reason that starts with the step says it whole.
+    if (!i.why) return esc(word);
+    return i.why.startsWith(word) ? esc(i.why) : `${esc(word)}: ${esc(i.why)}`;
+  };
+  const steps = c.items.map(i => `<div class="step"><span class="name">${esc(i.name)}</span>
+    <span class="s ${STEP_TONE[i.step] || ''}">${stepText(i)}</span></div>`).join('');
+  return `<p class="label">${COPY_LABEL[c.state] || 'Copy'} <span>${c.copied} of ${c.of}</span></p>
+    <div class="bar" role="progressbar" aria-label="Copied" aria-valuemin="0" aria-valuemax="${c.of}" aria-valuenow="${c.copied}"><i class="add" style="width:${(100 * share).toFixed(1)}%"></i></div>
+    <div class="steps">${steps}</div>`;
+}
+
+/** The result line of a copy that is over. */
+function copyLine(c) {
+  const unplug = c.unplug ? ` ${esc(c.unplug)}` : '';
+  switch (c.state) {
+    case 'running': return '';
+    // No unplug hint here: Retry comes first, and the hint follows the copy
+    // that finishes.
+    case 'stopped': return `<p class="msg bad"><strong>${esc(c.line)}</strong> ${esc(c.reason || '')}</p>`;
+    case 'cancelled': return `<p class="msg"><strong>${esc(c.line)}</strong> Cancelled: what was copied stays on the watch, the rest was not copied.${unplug}</p>`;
+    case 'refused': return `<p class="msg bad"><strong>The copy did not start.</strong> ${esc(c.reason || c.line)}</p>`;
+    default: return `<p class="msg"><strong>${esc(c.line)}</strong>${unplug}</p>`;
+  }
+}
+
+function copyActs(c) {
+  if (c.state === 'running') {
+    return S.cancelling
+      ? '<button class="btn plain" data-act="cancel" disabled>Stopping after this file\u2026</button>'
+      : '<button class="btn plain" data-act="cancel">Cancel after this file</button>';
+  }
+  const failed = c.items.filter(i => i.step === 'failed').length;
+  const retry = failed ? `<button class="btn" data-act="retry-copy"${plugged() ? '' : ' disabled'}>Retry ${failed} failed</button>` : '';
+  return `<span>${retry}</span><button class="btn plain" data-act="close-copy">Close</button>`;
+}
+
+function renderTray() {
+  const c = S.copy;
+  if (c) {
+    // The result above its buttons: Retry on the left, Close on the right.
+    $('tray').classList.toggle('over', c.state !== 'running');
+    draw($('tray-copy'), copyView(c));
+    const failed = c.items.some(i => i.step === 'failed');
+    draw($('tray-notes'), copyLine(c) + (failed && !plugged() ? '<p class="note">Plug in the watch, then retry.</p>' : ''));
+    draw($('tray-line'), '');
+    draw($('tray-acts'), copyActs(c));
+    draw($('tray-marks'), '');
+    return;
+  }
+  $('tray').classList.remove('over');
+  const {html, off} = planLine();
+  draw($('tray-copy'), '');
+  draw($('tray-notes'), currentPlan() ? planNotes(currentPlan()) : '');
+  draw($('tray-line'), html);
+  draw($('tray-acts'), `${S.picks.size ? '<button class="btn plain" data-act="clear">Clear</button>' : ''}
+    <button class="btn" data-act="copy"${off ? ' disabled' : ''}>Copy to the watch</button>`);
+  draw($('tray-marks'), listenedPicks().length
+    ? `<span class="label">Mark picked</span>${['new', 'started', 'finished'].map(state =>
+      `<button class="chip ${state}" data-act="mark" data-value="${state}">${state}</button>`).join('')}`
+    : '');
+}
+
+// ---------- following a copy ----------
+// While a copy runs the page asks for it every 250 ms, and stops asking
+// when it is over. Then the watch's files and the list are read again, so
+// what was copied shows as on the watch, and the picks that were copied
+// are let go. The status poll goes on every second throughout.
+const COPY_POLL_MS = 250;
+let followingCopy = false;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** Shows `report` in the tray; picking is off while a copy runs. */
+function showCopy(report) {
+  const wasRunning = copying();
+  S.copy = report;
+  if (!copying()) S.cancelling = false;
+  if (wasRunning !== copying()) renderList();
+  renderTray();
+}
+
+async function followCopy(report) {
+  showCopy(report);
+  if (followingCopy) return;
+  followingCopy = true;
+  try {
+    while (copying()) {
+      await sleep(COPY_POLL_MS);
+      try {
+        showCopy(await api.copyNow());
+        clearProblem('copy');
+      } catch (e) {
+        showProblem(e, 'copy');
+        await sleep(POLL_MS);
+      }
+    }
+  } finally {
+    followingCopy = false;
+  }
+  await copyOver();
+}
+
+async function copyOver() {
+  for (const item of S.copy.items) {
+    if (item.step === 'done' || item.step === 'already_on_watch') S.picks.delete(item.id);
+  }
+  // The watch as it is now (it may have been unplugged): with the key
+  // forgotten, the status reads its files again, lists the library again
+  // and asks for the plan of what is still picked.
+  watchKey = '';
+  await onStatus(await api.status());
 }
 
 /** Picks or unpicks one unit, and shows it on its row and in the tray. */
 function togglePick(id) {
+  if (copying()) return;
+  if (S.copy) S.copy = null; // a new pick closes the result of the last copy
   S.picks.has(id) ? S.picks.delete(id) : S.picks.add(id);
   if (S.units.some(u => u.id === id && u.unit === 'album')) {
     // Its tracks follow the album: draw the list again.
@@ -315,12 +576,37 @@ function togglePick(id) {
       b.closest('.row').classList.toggle('picked', on);
     }
   }
-  renderTray();
+  askPlan();
+}
+
+// ---------- the listening state ----------
+// Episodes and books are new, started or finished. A click on the state
+// steps it; the marks in the tray set one state for everything picked.
+
+/** The picks that have a listening state: episodes and books. An id
+ * starts with its kind; shows and the files of a book cannot be picked. */
+const listenedPicks = () => [...S.picks].filter(id => id.startsWith('podcast:') || id.startsWith('audiobook:'));
+
+/** Shows new listening states (id -> state) without listing again, unless
+ * a listening filter is on: then an item may have to leave the list. */
+function showListening(states) {
+  for (const u of S.units) {
+    if (u.unit === 'book' && states[u.id]) u.listening = states[u.id];
+    if (u.unit === 'show') for (const e of u.episodes) if (states[e.id]) e.listening = states[e.id];
+  }
+  if (S.filters.listening !== 'any') return loadLibrary();
+  for (const [id, state] of Object.entries(states)) {
+    // The button stays the same element, so it keeps the focus.
+    for (const b of $('list').querySelectorAll(`[data-act="step"][data-id="${CSS.escape(id)}"]`)) {
+      b.className = `chip ${state}`;
+      b.textContent = state;
+    }
+  }
 }
 
 // ---------- the lines above the library ----------
-// The dotfile missing, a folder not reachable, a scan under way: each is
-// one plain line.
+// The dotfile missing, a folder not reachable, a scan under way, the state
+// kept outside the library: each is one plain line.
 const allFolders = st => ['music', 'podcasts', 'audiobooks'].flatMap(k => st.library[k]);
 
 function renderLibNotes() {
@@ -342,11 +628,9 @@ function renderLibNotes() {
     html += `<div class="scanning"><p class="note">Reading the library: ${scan.files_read.toLocaleString('en')} of ${scan.files_found.toLocaleString('en')} files</p>
       <div class="bar"><i class="add" style="width:${pct.toFixed(1)}%"></i></div></div>`;
   }
-  const notes = $('libnotes');
-  if (notes.innerHTML === html) return;
-  const hadFocus = notes.contains(document.activeElement) && document.activeElement.dataset.act;
-  notes.innerHTML = html;
-  if (hadFocus) { const again = notes.querySelector(`[data-act="${hadFocus}"]`); if (again) again.focus(); }
+  // The state kept on this computer only: a quiet line.
+  if (st.state_file && st.state_file.note) html += `<p class="note kept">${esc(st.state_file.note)}</p>`;
+  draw($('libnotes'), html);
 }
 
 // ---------- following the app ----------
@@ -358,17 +642,31 @@ const POLL_MS = 1000;
 const SCAN_RELIST_MS = 3000;
 let watchKey = '', libraryKey = '', lastScanRelist = 0;
 
+let watchAsked = 0;
+/**
+ * Reads the watch's files again and draws the pane. The newest read wins:
+ * gives false when a newer one overtook it, or when the watch was not
+ * there by the time the files were read.
+ */
+async function refreshWatchFiles() {
+  const mine = ++watchAsked;
+  const files = plugged() ? await api.watchFiles() : null;
+  if (mine !== watchAsked) return false;
+  S.watchFiles = files;
+  renderWatch();
+  return !files || files.state === 'plugged_in';
+}
+
 async function onStatus(status) {
   S.status = status;
   renderLibNotes();
   let relist = false;
   const wkey = JSON.stringify(status.watch);
   if (wkey !== watchKey) {
-    S.watchFiles = status.watch.state === 'plugged_in' ? await api.watchFiles() : null;
-    watchKey = wkey; // only once its files are here, so a failed fetch is tried again
-    renderWatch();
+    // Only once its files are here, so a failed or overtaken fetch is tried again.
+    if (await refreshWatchFiles()) watchKey = wkey;
     renderFilters();
-    renderTray();
+    askPlan(); // the free space, and what is on the watch, may have changed
     relist = true;
   }
   const scan = status.scan;
@@ -382,8 +680,34 @@ async function onStatus(status) {
 }
 
 async function poll() {
-  try { await onStatus(await api.status()); } catch (_) { /* the app may be restarting: try again */ }
+  try {
+    await onStatus(await api.status());
+    clearProblem('status');
+  } catch (e) {
+    showProblem(e, 'status'); // the app may be restarting: try again
+  }
   setTimeout(poll, POLL_MS);
+}
+
+// ---------- when a call fails ----------
+// A call to the app that fails (the app is gone, a refusal) shows as one
+// line with the error's text at the top of the tray, which is always in
+// view. It goes when the same kind of call works again.
+const PROBLEM_WORDS = {status: 'The app does not answer', copy: 'Cannot follow the copy', action: 'That did not work'};
+
+function showProblem(error, from) {
+  const text = error instanceof TypeError ? 'the app cannot be reached' : String(error.message || error);
+  S.problems.set(from, `${PROBLEM_WORDS[from]}: ${text}`);
+  renderProblem();
+}
+
+function clearProblem(from) {
+  if (S.problems.delete(from)) renderProblem();
+}
+
+function renderProblem() {
+  const lines = [...S.problems.values()];
+  draw($('problem'), lines.length ? `<p class="msg bad"><strong>${esc(lines[lines.length - 1])}</strong></p>` : '');
 }
 
 // ---------- what the user does ----------
@@ -394,6 +718,44 @@ const actions = {
     if (S.filters.kind === 'music') S.filters.listening = 'any';
     renderFilters();
     return loadLibrary();
+  },
+  clear() {
+    S.picks.clear();
+    renderList();
+    askPlan();
+  },
+  async copy() {
+    followCopy(await api.startCopy([...S.picks]));
+  },
+  async cancel(b) {
+    // Off at once; "Stopping" only once the app has taken the cancel.
+    b.disabled = true;
+    try {
+      const report = await api.cancelCopy();
+      S.cancelling = true;
+      showCopy(report);
+    } finally {
+      b.disabled = false;
+    }
+  },
+  async 'retry-copy'() {
+    followCopy(await api.retryCopy());
+  },
+  'close-copy'() {
+    S.copy = null;
+    renderTray();
+  },
+  async step(b) {
+    const {id, listening} = await api.step(b.dataset.id);
+    await showListening({[id]: listening});
+  },
+  fold(b) {
+    // The click opens or folds the section after this.
+    S.folds.set(b.dataset.value, !b.parentElement.open);
+  },
+  async mark(b) {
+    const body = await api.setListening(listenedPicks(), b.dataset.value);
+    await showListening(body.listening);
   },
   'retry-watch': b => api.retryWatch(b.dataset.path),
   rescan: () => api.rescan(),
@@ -417,7 +779,9 @@ document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (!b || b.disabled) return;
   const act = actions[b.dataset.act];
-  if (act) Promise.resolve(act(b, e)).catch(() => {});
+  if (act) {
+    Promise.resolve(act(b, e)).then(() => clearProblem('action'), err => showProblem(err, 'action'));
+  }
 });
 
 // The search follows typing, lightly debounced so a fast typist sends one
@@ -438,6 +802,9 @@ $('q').addEventListener('keydown', e => {
 
 renderFilters();
 renderTray();
+// A copy that runs already (started before a reload, or from another
+// window) shows at once.
+api.copyNow().then(c => { if (c.state === 'running') followCopy(c); }, e => showProblem(e, 'copy'));
 // "/" jumps to the search from anywhere but a text field.
 document.addEventListener('keydown', e => {
   if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;

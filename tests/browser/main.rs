@@ -399,6 +399,676 @@ async fn picking_two_rows_shows_2_in_the_copy_tray() {
     ui.close().await;
 }
 
+/// Picks `ids` by clicking their rows, waiting until each is listed.
+async fn pick(ui: &Ui, ids: &[&str]) {
+    for id in ids {
+        let selector = format!(
+            "#list [data-act=\"pick\"][data-id={}]",
+            harness::js_string(id)
+        );
+        ui.wait_until(
+            &format!("{id} can be picked"),
+            &format!(
+                "(b => b && !b.disabled)(document.querySelector({}))",
+                harness::js_string(&selector)
+            ),
+            Duration::from_secs(10),
+        )
+        .await;
+        ui.click(&selector).await;
+    }
+}
+
+/// Spec C1: the tray shows the count, the size to copy and the free space
+/// left afterwards, from the plan.
+#[tokio::test(flavor = "multi_thread")]
+async fn picking_shows_the_count_the_size_and_the_free_space_after_the_copy_in_the_tray() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+
+    pick(&ui, &["music:rain.mp3", "audiobook:Book"]).await;
+
+    // rain.mp3 is 1467 bytes, the book's file 3384: 4851 bytes. The watch
+    // has 32 GB with a few kB used.
+    ui.wait_for_text("#tray", "2 picked · 4.9 kB").await;
+    ui.wait_for_text("#tray", "32.0 GB free after the copy.")
+        .await;
+    let copy_off: bool = ui
+        .eval("document.querySelector('#tray [data-act=\"copy\"]').disabled")
+        .await;
+    assert!(!copy_off, "Copy is off: {}", ui.text("#tray").await);
+    ui.close().await;
+}
+
+/// Whether the tray's Copy button is off.
+async fn copy_is_off(ui: &Ui) -> bool {
+    ui.eval("document.querySelector('#tray [data-act=\"copy\"]').disabled")
+        .await
+}
+
+/// Spec C2: picks that do not fit leave Copy off, and the tray says by how
+/// much.
+#[tokio::test(flavor = "multi_thread")]
+async fn picks_that_do_not_fit_leave_copy_off_and_the_tray_says_by_how_much() {
+    // A watch of 3000 bytes, part of it taken by its identity file.
+    let ui = Ui::open(Setup {
+        on_watch: vec![],
+        capacity: 3000,
+        ..Setup::default()
+    })
+    .await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+
+    // 1472 + 1472 + 1467 bytes.
+    pick(&ui, &["music:Band/First Light", "music:rain.mp3"]).await;
+
+    ui.wait_for_text("#tray", "Does not fit: ").await;
+    let tray = ui.text("#tray").await;
+    assert!(tray.contains("2 picked · 4.4 kB"), "{tray}");
+    assert!(tray.contains("too much. 4.4 kB to copy, "), "{tray}");
+    assert!(copy_is_off(&ui).await, "{tray}");
+    ui.close().await;
+}
+
+/// The step the tray shows for the copied item `name`, in lower case; ""
+/// when the tray lists no such item.
+async fn step_of(ui: &Ui, name: &str) -> String {
+    ui.eval::<String>(&format!(
+        "(() => {{ const r = [...document.querySelectorAll('#tray .step')]
+             .find(r => r.querySelector('.name').innerText.includes({}));
+           return r ? r.querySelector('.s').innerText.toLowerCase() : ''; }})()",
+        harness::js_string(name)
+    ))
+    .await
+}
+
+/// Waits until the tray shows `step` for the item `name`.
+async fn wait_for_step(ui: &Ui, name: &str, step: &str) {
+    ui.wait_until(
+        &format!("the tray shows {name} as {step}"),
+        &format!(
+            "[...document.querySelectorAll('#tray .step')].some(r =>
+               r.querySelector('.name').innerText.includes({}) &&
+               r.querySelector('.s').innerText.toLowerCase().startsWith({}))",
+            harness::js_string(name),
+            harness::js_string(step)
+        ),
+        Duration::from_secs(10),
+    )
+    .await;
+}
+
+/// Spec C7 and C9: the copy shows each item's step and the total, then the
+/// result and the line to unplug the watch; the copied items show as on the
+/// watch without a reload, and the picks are cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_shows_its_steps_then_the_result_and_the_items_show_as_on_the_watch() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(&ui, &["music:rain.mp3", "audiobook:Book"]).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    // The first send waits until it is let go, so the page is caught mid-copy.
+    ui.watch.hold_sends(true);
+
+    ui.click_button("#tray", "Copy to the watch").await;
+
+    wait_for_step(&ui, "Rain Song", "copying").await;
+    assert_eq!(step_of(&ui, "Fixture Book").await, "waiting");
+    let tray = ui.text("#tray").await;
+    assert!(tray.contains("0 of 2"), "{tray}");
+    assert!(tray.contains("Cancel"), "{tray}");
+    // While a copy runs, picking is off.
+    let picking_off: bool = ui
+        .eval("document.querySelector('#list [data-act=\"pick\"][data-id=\"podcast:Show/chat.mp3\"]').disabled")
+        .await;
+    assert!(picking_off, "a row can be picked while the copy runs");
+    ui.watch.hold_sends(false);
+    ui.wait_for_text("#tray", "2 of 2 copied.").await;
+    ui.wait_for_text("#tray", "Unplug the watch so it can index the new files.")
+        .await;
+    assert_eq!(step_of(&ui, "Rain Song").await, "done");
+    assert_eq!(step_of(&ui, "Fixture Book").await, "done");
+    ui.wait_until(
+        "Rain Song shows as on the watch in the list",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('Rain Song') && r.innerText.includes('on the watch'))",
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.wait_for_text("#watch", "Rain Song").await;
+    ui.wait_for_text("#watch", "Fixture Book").await;
+    let pressed: Vec<String> = ui
+        .eval("[...document.querySelectorAll('#list [aria-pressed=\"true\"]')].map(b => b.dataset.id)")
+        .await;
+    assert!(pressed.is_empty(), "still picked: {pressed:?}");
+    ui.click_button("#tray", "Close").await;
+    ui.wait_for_text("#tray", "Nothing picked yet.").await;
+    ui.close().await;
+}
+
+/// Names and tags come from files, which anyone may have made. The page shows
+/// them as text and never runs them: in the list, in an opened album, in the
+/// watch pane, in the copy tray and in the copy's steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_and_tags_that_look_like_html_are_shown_as_text_and_never_run() {
+    // No "/" in it, so it can be a file and folder name too.
+    const HOSTILE: &str = r#"<img src=x onerror="window.__ran=1">"#;
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(|dir: &std::path::Path| {
+            let music = dir.join("share/Music");
+            // An album whose tags look like HTML...
+            for file in ["one.mp3", "two.mp3"] {
+                let track = common::put(&music, &format!("Album/{file}"), "morning.mp3");
+                common::set_tags(&track, HOSTILE, HOSTILE, HOSTILE);
+            }
+            // ...and untagged files, shown by their folder and file names.
+            common::put(&music, &format!("{HOSTILE}/{HOSTILE}.mp3"), "untagged.mp3");
+            let podcasts = dir.join("share/Podcasts");
+            common::put(
+                &podcasts,
+                &format!("{HOSTILE}/{HOSTILE}.mp3"),
+                "untagged.mp3",
+            );
+            common::library_config(Some(&music), Some(&podcasts), None)
+        })),
+        // A file another tool put on the watch, with such a name.
+        on_watch: vec![(format!("Music/{HOSTILE}.ogg"), "untagged.ogg")],
+        ..Setup::default()
+    })
+    .await;
+    let shown_as_text = "<img src=x";
+
+    wait_listed(&ui, shown_as_text).await;
+    ui.wait_for_text("#watch", shown_as_text).await;
+    // Open every album, so its tracks are drawn too.
+    let albums: i64 = ui
+        .eval(
+            "(() => { const b = [...document.querySelectorAll('#list [data-act=\"expand\"][aria-expanded=\"false\"]')];
+               b.forEach(x => x.click()); return b.length; })()",
+        )
+        .await;
+    assert!(albums >= 1, "no album to open");
+    ui.wait_until(
+        "the opened album shows its tracks",
+        "document.querySelectorAll('#list .row.child').length >= 2",
+        FIVE_SECONDS,
+    )
+    .await;
+    // Pick an episode and a track, mark them, and copy them.
+    let ids: Vec<String> = ui
+        .eval(
+            "[...document.querySelectorAll('#list .row.child [data-act=\"pick\"]:not([disabled])')].map(b => b.dataset.id)",
+        )
+        .await;
+    assert!(ids.len() >= 2, "{ids:?}");
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    pick(&ui, &ids).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.click_button("#tray", "started").await;
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "copied.").await;
+    ui.wait_for_text("#tray", shown_as_text).await;
+
+    let ran: bool = ui.eval("window.__ran !== undefined").await;
+    assert!(!ran, "a name or tag ran as script");
+    let planted: i64 = ui
+        .eval("document.querySelectorAll('img[src=\"x\"]').length")
+        .await;
+    assert_eq!(planted, 0, "a name or tag became an element");
+    ui.close().await;
+}
+
+/// Spec C3 and C7: a FLAC album is planned with an estimated size, shows as
+/// converting, and arrives on the watch as MP3.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_watch_cannot_play_shows_as_converting_and_arrives_as_mp3() {
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(|dir: &std::path::Path| {
+            // An ffmpeg that waits for the file `gate` before it converts.
+            let ffmpeg = common::gated_ffmpeg(dir, &dir.join("gate"));
+            common::put(&dir.join("share"), "Music/Flac Album/1.flac", "tagged.flac");
+            format!(
+                "{}\n[convert]\nffmpeg = {:?}\n",
+                common::filter_library(dir),
+                ffmpeg.to_str().unwrap()
+            )
+        })),
+        on_watch: vec![],
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+
+    // Named from its tags: "First Light", like the MP3 album.
+    pick(&ui, &["music:Flac Album"]).await;
+
+    // 30 % of the FLAC file's 12068 bytes, rounded up: 3621 bytes.
+    ui.wait_for_text("#tray", "1 picked · about 3.6 kB").await;
+    ui.wait_for_text("#tray", "Converted sizes are estimates.")
+        .await;
+    ui.click_button("#tray", "Copy to the watch").await;
+    wait_for_step(&ui, "First Light", "converting").await;
+    std::fs::write(ui.dir.path().join("gate"), b"").unwrap();
+    ui.wait_for_text("#tray", "1 of 1 copied.").await;
+    assert_eq!(step_of(&ui, "First Light").await, "done");
+    let arrived = ui
+        .watch
+        .folder()
+        .join("Music/Fixture Band/First Light/1.mp3");
+    assert_eq!(common::audio_format(&arrived), "mpeg");
+    ui.close().await;
+}
+
+/// Waits until the tray's button `text` is there and on.
+async fn wait_button_on(ui: &Ui, text: &str) {
+    ui.wait_until(
+        &format!("the tray's button {text:?} is on"),
+        &format!(
+            "[...document.querySelectorAll('#tray button')].some(b => b.innerText.trim() === {} && !b.disabled)",
+            harness::js_string(text)
+        ),
+        Duration::from_secs(10),
+    )
+    .await;
+}
+
+/// Spec C8: a copy broken by an unplug says "N of M copied", lists the
+/// failed items with the reason, and Retry copies only those.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_broken_part_way_says_n_of_m_copied_and_retry_copies_the_rest() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(
+        &ui,
+        &["music:rain.mp3", "audiobook:Book", "podcast:Show/chat.mp3"],
+    )
+    .await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    // rain.mp3 (1467 bytes) arrives; the book's file is cut off.
+    ui.watch.unplug_after_bytes(1467 + 1000);
+
+    ui.click_button("#tray", "Copy to the watch").await;
+
+    ui.wait_for_text("#tray", "1 of 3 copied.").await;
+    let tray = ui.text("#tray").await;
+    assert!(tray.contains("The watch was unplugged."), "{tray}");
+    assert_eq!(step_of(&ui, "Rain Song").await, "done");
+    assert_eq!(
+        step_of(&ui, "Fixture Book").await,
+        "failed: the watch was unplugged"
+    );
+    assert!(tray.contains("Retry 2 failed"), "{tray}");
+    // The copy is not over for the user: the unplug hint waits for the retry.
+    assert!(!tray.contains("so it can index"), "{tray}");
+    ui.watch.plug_in();
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    // Back again, the watch pane lists what the broken copy left there.
+    ui.wait_for_text("#watch", "Rain Song").await;
+    wait_button_on(&ui, "Retry 2 failed").await;
+    ui.click_button("#tray", "Retry 2 failed").await;
+    ui.wait_for_text("#tray", "2 of 2 copied.").await;
+    ui.wait_for_text("#tray", "Unplug the watch so it can index the new files.")
+        .await;
+    assert_eq!(step_of(&ui, "Rain Song").await, "");
+    assert_eq!(step_of(&ui, "Fixture Book").await, "done");
+    ui.wait_until(
+        "the book shows as on the watch",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('Fixture Book') && r.innerText.includes('on the watch'))",
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.close().await;
+}
+
+/// Spec C7: Cancel stops after the file being copied; what was copied stays
+/// and the tray says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_after_the_current_file_and_the_tray_says_what_was_copied() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(
+        &ui,
+        &["music:rain.mp3", "audiobook:Book", "podcast:Show/chat.mp3"],
+    )
+    .await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.watch.hold_sends(true);
+    ui.click_button("#tray", "Copy to the watch").await;
+    wait_for_step(&ui, "Rain Song", "copying").await;
+
+    ui.click_button("#tray", "Cancel after this file").await;
+
+    ui.wait_for_text("#tray", "Stopping after this file").await;
+    ui.watch.hold_sends(false);
+    ui.wait_for_text("#tray", "1 of 3 copied.").await;
+    let tray = ui.text("#tray").await;
+    assert!(
+        tray.contains("Cancelled: what was copied stays on the watch"),
+        "{tray}"
+    );
+    assert_eq!(step_of(&ui, "Rain Song").await, "done");
+    assert_eq!(step_of(&ui, "Fixture Book").await, "not copied");
+    ui.wait_for_text("#watch", "Rain Song").await;
+    assert!(!ui.text("#watch").await.contains("Fixture Book"));
+    ui.close().await;
+}
+
+/// A page opened while a copy runs shows the running copy, and follows it
+/// to the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_opened_while_a_copy_runs_shows_that_copy() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(&ui, &["music:rain.mp3", "audiobook:Book"]).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.watch.hold_sends(true);
+    ui.click_button("#tray", "Copy to the watch").await;
+    wait_for_step(&ui, "Rain Song", "copying").await;
+
+    ui.reload().await;
+
+    wait_for_step(&ui, "Rain Song", "copying").await;
+    assert_eq!(step_of(&ui, "Fixture Book").await, "waiting");
+    ui.wait_for_text("#tray", "Cancel after this file").await;
+    ui.watch.hold_sends(false);
+    ui.wait_for_text("#tray", "2 of 2 copied.").await;
+    ui.close().await;
+}
+
+/// The listening state the list shows for the row `id`, "" when none.
+async fn listening_shown(ui: &Ui, id: &str) -> String {
+    ui.eval::<String>(&format!(
+        "(b => b ? b.innerText.trim() : '')(document.querySelector({}))",
+        harness::js_string(&step_button(id))
+    ))
+    .await
+}
+
+/// The selector of the listening button of the row `id`.
+fn step_button(id: &str) -> String {
+    format!(
+        "#list [data-act=\"step\"][data-id={}]",
+        harness::js_string(id)
+    )
+}
+
+/// Waits until the list shows `state` for `id`.
+async fn wait_listening(ui: &Ui, id: &str, state: &str) {
+    ui.wait_until(
+        &format!("the list shows {id} as {state}"),
+        &format!(
+            "(b => b && b.innerText.trim() === {})(document.querySelector({}))",
+            harness::js_string(state),
+            harness::js_string(&step_button(id))
+        ),
+        Duration::from_secs(10),
+    )
+    .await;
+}
+
+/// Spec S1: one click steps an episode or book new -> started -> finished
+/// -> new; the state survives a reload; a step out of the listening filter
+/// takes the item off the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_click_steps_a_listening_state_and_it_survives_a_reload() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Episode One").await;
+    let episode = r#"#list [data-act="step"][data-id="podcast:Show/ep.mp3"]"#;
+    assert_eq!(listening_shown(&ui, "podcast:Show/ep.mp3").await, "new");
+
+    ui.click(episode).await;
+
+    wait_listening(&ui, "podcast:Show/ep.mp3", "started").await;
+    ui.reload().await;
+    wait_listening(&ui, "podcast:Show/ep.mp3", "started").await;
+    ui.click(episode).await;
+    wait_listening(&ui, "podcast:Show/ep.mp3", "finished").await;
+    ui.click(episode).await;
+    wait_listening(&ui, "podcast:Show/ep.mp3", "new").await;
+    // Music has no listening state: no button on its rows.
+    assert_eq!(listening_shown(&ui, "music:rain.mp3").await, "");
+
+    ui.click_button("#filters", "New").await;
+    wait_not_listed(&ui, "Rain Song").await;
+    wait_listening(&ui, "audiobook:Book", "new").await;
+    ui.click(r#"#list [data-act="step"][data-id="audiobook:Book"]"#)
+        .await;
+    wait_not_listed(&ui, "Fixture Book").await;
+    assert!(position(&ui, "Episode One").await.is_some());
+    ui.close().await;
+}
+
+/// Spec S1: one action sets a listening state for everything picked that
+/// can have one; music in the picks is left out without an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_finished_sets_the_state_for_everything_picked() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.wait_for_text("#tray", "1 picked").await;
+    let marks = "document.querySelector('#tray [data-act=\"mark\"]')";
+    assert!(
+        !ui.eval::<bool>(&format!("!!{marks}")).await,
+        "the marks show for music alone"
+    );
+
+    // Episode One is on the watch, so it cannot be picked.
+    pick(&ui, &["podcast:Show/chat.mp3", "audiobook:Book"]).await;
+    ui.wait_until("the marks show", marks, FIVE_SECONDS).await;
+    ui.click_button("#tray", "finished").await;
+
+    for id in ["podcast:Show/chat.mp3", "audiobook:Book"] {
+        wait_listening(&ui, id, "finished").await;
+    }
+    assert_eq!(listening_shown(&ui, "audiobook:Single.m4b").await, "new");
+    assert_eq!(listening_shown(&ui, "podcast:Show/ep.mp3").await, "new");
+    assert_eq!(ui.text("#problem").await.trim(), "");
+    ui.close().await;
+}
+
+/// Spec W3: no watch is one line, then the two things to check, each on a
+/// line of its own; the library stays usable and Copy is off.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_watch_shows_one_line_and_the_two_checks_and_copy_is_off() {
+    let ui = Ui::open(Setup {
+        plugged_in: false,
+        ..Setup::default()
+    })
+    .await;
+
+    ui.wait_for_text("#watch", "No watch found.").await;
+
+    let pane = ui.text("#watch").await;
+    let lines: Vec<&str> = pane.lines().map(str::trim).collect();
+    assert!(
+        lines.iter().any(|l| l.starts_with("A data cable")),
+        "{pane}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("USB Mode = MTP")),
+        "{pane}"
+    );
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.wait_for_text("#tray", "1 picked").await;
+    ui.wait_for_text("#tray", "Plug in the watch to copy.")
+        .await;
+    assert!(copy_is_off(&ui).await);
+    ui.close().await;
+}
+
+/// Spec W4: another program holds the watch: the pane says so and offers
+/// Retry, which brings the watch in once it is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_held_by_another_program_shows_its_line_and_retry_brings_it_in() {
+    let ui = Ui::open(Setup {
+        prepare: Some(Box::new(|watch| watch.hold_elsewhere(true))),
+        ..Setup::default()
+    })
+    .await;
+
+    ui.wait_for_text("#watch", "Another program holds the watch.")
+        .await;
+    assert!(ui.text("#watch").await.contains("Retry"));
+    ui.wait_for_text("#tray", "Plug in the watch to copy.")
+        .await;
+
+    // Retry while it is still held: the line and Retry stay, and nothing
+    // fails. (Retry is clicked while held because the app also looks for
+    // the watch again by itself, so once it is free the button may go
+    // before a click lands.)
+    ui.click_button("#watch", "Retry").await;
+    ui.wait_for_text("#watch", "Another program holds the watch.")
+        .await;
+    assert!(ui.text("#watch").await.contains("Retry"));
+    assert_eq!(ui.text("#problem").await.trim(), "");
+    ui.watch.hold_elsewhere(false);
+
+    ui.wait_until(
+        "the watch is in once it is free",
+        "document.querySelector('#watch').innerText.includes('Simulated watch')",
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.close().await;
+}
+
+/// Spec P2: without ffmpeg a pick that needs converting is marked, the tray
+/// says it will not be copied and why, and the rest still copies.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_ffmpeg_a_pick_that_needs_converting_is_marked_and_the_rest_copies() {
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(|dir: &std::path::Path| {
+            common::put(&dir.join("share"), "Music/loose.flac", "untagged.flac");
+            format!(
+                "{}\n[convert]\nffmpeg = {:?}\n",
+                common::filter_library(dir),
+                dir.join("no-such-ffmpeg").to_str().unwrap()
+            )
+        })),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    wait_listed(&ui, "loose").await;
+    let row = row_text(&ui, "#list", "loose").await;
+    assert!(row.contains("needs converting"), "{row}");
+
+    pick(&ui, &["music:loose.flac", "music:rain.mp3"]).await;
+
+    ui.wait_for_text("#tray", "1 file needs converting and will not be copied.")
+        .await;
+    let tray = ui.text("#tray").await;
+    assert!(tray.contains("[convert] ffmpeg"), "{tray}");
+    assert!(tray.contains("free after the copy."), "{tray}");
+    assert!(!copy_is_off(&ui).await, "{tray}");
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 1 copied.").await;
+    assert_eq!(step_of(&ui, "Rain Song").await, "done");
+    let loose = step_of(&ui, "loose").await;
+    assert!(loose.starts_with("needs converting"), "{loose}");
+    assert!(ui.watch.folder().join("Music/Other Band").exists());
+    ui.close().await;
+}
+
+/// 40 music files on the watch, plus the tagged episode.
+fn a_full_watch() -> Vec<(String, &'static str)> {
+    let mut files: Vec<(String, &'static str)> = (1..=40)
+        .map(|n| (format!("Music/Long Album/{n:02}.mp3"), "untagged.mp3"))
+        .collect();
+    files.push(("Podcasts/Show/episode.mp3".into(), "episode.mp3"));
+    files
+}
+
+/// Review of part one: a long section of the watch pane is folded with its
+/// count, a short one is open, and the pane scrolls inside itself, so in
+/// the narrow layout the library stays within reach.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watch_pane_folds_a_long_section_and_scrolls_inside_itself() {
+    let ui = Ui::open(Setup {
+        on_watch: a_full_watch(),
+        width: 600,
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "41 of about 500 audio files")
+        .await;
+    wait_listed(&ui, "Fixture Book").await;
+
+    let open = |kind: &str| {
+        format!(
+            "(d => d ? d.open : null)(document.querySelector('#watch details[data-kind=\"{kind}\"]'))"
+        )
+    };
+    assert_eq!(ui.eval::<Option<bool>>(&open("music")).await, Some(false));
+    assert_eq!(ui.eval::<Option<bool>>(&open("podcast")).await, Some(true));
+    assert!(
+        ui.text("#watch")
+            .await
+            .to_lowercase()
+            .contains("music · 40")
+    );
+
+    ui.click("#watch details[data-kind=\"music\"] summary")
+        .await;
+
+    ui.wait_until("the music section is open", &open("music"), FIVE_SECONDS)
+        .await;
+    let (scroll, client, library_top, height): (f64, f64, f64, f64) = ui
+        .eval(
+            "(() => { const w = document.getElementById('watch');
+                      const top = document.getElementById('library').getBoundingClientRect().top + scrollY;
+                      return [w.scrollHeight, w.clientHeight, top, innerHeight]; })()",
+        )
+        .await;
+    assert!(
+        scroll > client,
+        "the pane does not scroll: {scroll} {client}"
+    );
+    assert!(
+        library_top < height,
+        "the library starts below the first screen: {library_top}"
+    );
+    // A copy changes the watch, so the pane is drawn again: the section
+    // opened by hand stays open.
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 1 copied.").await;
+    ui.wait_until(
+        "the watch pane counts 41 music files",
+        "document.querySelector('#watch').innerText.toLowerCase().includes('music · 41')",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert_eq!(ui.eval::<Option<bool>>(&open("music")).await, Some(true));
+    ui.close().await;
+}
+
+/// A call to the app that fails is one line with the error's text, never
+/// silent: here the app has gone away.
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_app_stops_answering_the_page_says_so_in_one_line() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    assert_eq!(ui.text("#problem").await.trim(), "");
+
+    ui.stop_app();
+
+    ui.wait_for_text("#problem", "The app does not answer")
+        .await;
+    let line = ui.text("#problem").await;
+    assert_eq!(line.trim().lines().count(), 1, "{line}");
+    ui.click(r#"#list [data-act="step"][data-id="audiobook:Book"]"#)
+        .await;
+    ui.wait_for_text("#problem", "That did not work").await;
+    ui.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn in_a_600_px_window_the_panes_stack_with_the_watch_first() {
     let ui = Ui::open(Setup {
@@ -532,5 +1202,121 @@ async fn screenshots_for_the_review_against_the_mockup() {
     ui.wait_for_text("#watch", "Simulated watch").await;
     wait_listed(&ui, "mixtape").await;
     ui.screenshot(&folder.join("5-narrow-600.png")).await;
+    ui.close().await;
+}
+
+/// Not a check: saves the page in the states of the mockup's layout A, for
+/// the review against it. Run with
+/// `cargo test --test browser -- --ignored --exact screenshots_of_part_two_for_the_review_against_the_mockup`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the review screenshots under docs/"]
+async fn screenshots_of_part_two_for_the_review_against_the_mockup() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/sdlc/01-copy-to-watch/screenshots/part-two");
+    let picks = ["music:rain.mp3", "audiobook:Book"];
+
+    // ok: picks in the tray with the plan's numbers.
+    let ui = Ui::open(Setup::default()).await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    wait_listed(&ui, "mixtape").await;
+    pick(&ui, &picks).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.screenshot(&folder.join("ok.png")).await;
+    // copying: caught mid-file.
+    ui.watch.hold_sends(true);
+    ui.click_button("#tray", "Copy to the watch").await;
+    wait_for_step(&ui, "Rain Song", "copying").await;
+    ui.screenshot(&folder.join("copying.png")).await;
+    // done.
+    ui.watch.hold_sends(false);
+    ui.wait_for_text("#tray", "2 of 2 copied.").await;
+    ui.wait_for_text("#watch", "Rain Song").await;
+    ui.screenshot(&folder.join("done.png")).await;
+    ui.close().await;
+
+    // no-watch.
+    let ui = Ui::open(Setup {
+        plugged_in: false,
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "No watch found.").await;
+    wait_listed(&ui, "Fixture Book").await;
+    pick(&ui, &picks).await;
+    ui.wait_for_text("#tray", "Plug in the watch to copy.")
+        .await;
+    ui.screenshot(&folder.join("no-watch.png")).await;
+    ui.close().await;
+
+    // busy: another program holds the watch.
+    let ui = Ui::open(Setup {
+        prepare: Some(Box::new(|watch| watch.hold_elsewhere(true))),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "Another program holds the watch.")
+        .await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.screenshot(&folder.join("busy.png")).await;
+    ui.close().await;
+
+    // no-library: a folder that is not reachable.
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(|dir: &std::path::Path| {
+            let podcasts = dir.join("share/Podcasts");
+            common::put(&podcasts, "Show/ep.mp3", "episode.mp3");
+            common::library_config(Some(&dir.join("share/Music")), Some(&podcasts), None)
+        })),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#library", "not found").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    wait_listed(&ui, "Episode One").await;
+    ui.screenshot(&folder.join("no-library.png")).await;
+    ui.close().await;
+
+    // no-space: picks that do not fit.
+    let ui = Ui::open(Setup {
+        capacity: 9000,
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    wait_listed(&ui, "Fixture Book").await;
+    pick(&ui, &picks).await;
+    ui.wait_for_text("#tray", "Does not fit").await;
+    ui.screenshot(&folder.join("no-space.png")).await;
+    ui.close().await;
+
+    // partial: broke part-way, the watch back, Retry on.
+    let ui = Ui::open(Setup::default()).await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    wait_listed(&ui, "Fixture Book").await;
+    pick(
+        &ui,
+        &["music:rain.mp3", "audiobook:Book", "podcast:Show/chat.mp3"],
+    )
+    .await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.watch.unplug_after_bytes(1467 + 1000);
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 3 copied.").await;
+    ui.watch.plug_in();
+    wait_button_on(&ui, "Retry 2 failed").await;
+    ui.screenshot(&folder.join("partial.png")).await;
+    ui.close().await;
+
+    // narrow-600: a long watch pane above the library.
+    let ui = Ui::open(Setup {
+        on_watch: a_full_watch(),
+        width: 600,
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "41 of about 500 audio files")
+        .await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.screenshot(&folder.join("narrow-600.png")).await;
     ui.close().await;
 }

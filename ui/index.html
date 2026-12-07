@@ -18,7 +18,13 @@
     <p class="label" id="shown">Library</p>
     <div id="list" class="list" role="list"></div>
     <div id="more" aria-hidden="true"></div>
-    <div class="tray" id="tray" aria-label="Copy tray"></div>
+    <div class="tray" id="tray" aria-label="Copy tray">
+      <div id="problem" role="alert"></div>
+      <div id="tray-copy"></div>
+      <div id="tray-notes"></div>
+      <div class="trayline"><div id="tray-line" aria-live="polite"></div><div class="acts" id="tray-acts"></div></div>
+      <div id="tray-marks"></div>
+    </div>
   </section>
 </div>
 <script src="/app.js"></script>
