@@ -29,6 +29,7 @@ pub(crate) struct AppState {
     pub scanner: Scanner,
     pub keeper: Keeper,
     pub store: Arc<Store>,
+    pub copier: crate::copy_api::Copier,
 }
 
 pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
@@ -42,6 +43,7 @@ pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
         .route("/api/watch/retry", post(watch_retry))
         .route("/api/listening/step", post(listening_step))
         .route("/api/listening/set", post(listening_set))
+        .merge(crate::copy_api::routes())
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(guard, guard::check))
 }

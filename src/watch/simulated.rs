@@ -49,6 +49,10 @@ struct Switches {
     unplug_after: Option<u64>,
     not_answering: bool,
     drop_next_send: bool,
+    /// The next send keeps only this many bytes and says it went well.
+    cut_next_send: Option<u64>,
+    /// Sends wait before their first byte until this is off again.
+    holding_sends: bool,
     /// Keep the watch's quirk: a send under a name that was deleted before
     /// is dropped silently. On by default.
     keep_reused_names: bool,
@@ -156,6 +160,20 @@ impl SimulatedWatch {
     /// The next send says it went well, but the file is not kept.
     pub fn drop_next_send(&self) {
         self.switches(|s| s.drop_next_send = true);
+    }
+
+    /// The next send says it went well, but keeps only its first `bytes`
+    /// bytes: the file on the watch has the wrong size.
+    pub fn cut_next_send(&self, bytes: u64) {
+        self.switches(|s| s.cut_next_send = Some(bytes));
+    }
+
+    /// Holds every send before its first byte (or lets them go): a slow
+    /// watch that still makes progress, so the no-progress limit does not
+    /// apply. A held send still ends when it is stopped or the cable is
+    /// pulled. For tests that need a copy caught mid-file.
+    pub fn hold_sends(&self, on: bool) {
+        self.switches(|s| s.holding_sends = on);
     }
 
     /// Whether a send under a name deleted before (in any case) is dropped
@@ -418,6 +436,13 @@ impl Session for SimulatedSession {
         if size > self.inner.space().free {
             return Err(WatchError::Refused(Refusal::Full));
         }
+        while self.inner.state.lock().unwrap().switches.holding_sends {
+            if stop.is_stopped() {
+                return Err(WatchError::Stopped);
+            }
+            self.alive(stop)?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let rel = folder.join(name);
         let mut file = std::fs::File::options()
             .write(true)
@@ -443,8 +468,12 @@ impl Session for SimulatedSession {
             }
             left -= n as u64;
         }
-        drop(file);
         let mut state = self.inner.state.lock().unwrap();
+        if let Some(bytes) = state.switches.cut_next_send.take() {
+            file.set_len(bytes.min(size))
+                .map_err(|e| WatchError::Refused(Refusal::Other(e.to_string())))?;
+        }
+        drop(file);
         let reused = !state.switches.keep_reused_names && state.deleted.contains(&lower(&rel));
         if std::mem::take(&mut state.switches.drop_next_send) || reused {
             let _ = std::fs::remove_file(self.inner.folder.join(&rel));

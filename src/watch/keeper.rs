@@ -38,15 +38,31 @@ struct Shared {
     seen: Mutex<Seen>,
 }
 
+/// Work that needs the watch, run on the keeper's thread: the only thread
+/// that touches the watch. It gets the session the keeper holds (or why
+/// there is none) and gives what to do once the keeper has looked at the
+/// watch again afterwards.
+pub(crate) type Job =
+    Box<dyn FnOnce(Result<&mut dyn Session, WatchError>) -> Box<dyn FnOnce() + Send> + Send>;
+
+/// Runs each time the keeper takes hold of the watch, before it looks.
+pub(crate) type OnOpen = Box<dyn Fn(&mut dyn Session) + Send>;
+
+/// Why the keeper is woken before its next look.
+enum Wake {
+    Retry,
+    Job(Job),
+}
+
 /// The handle the API holds. Dropping it ends the keeper's thread.
 pub(crate) struct Keeper {
     shared: Arc<Shared>,
     simulated: bool,
-    wake: Mutex<mpsc::Sender<()>>,
+    wake: Mutex<mpsc::Sender<Wake>>,
 }
 
 impl Keeper {
-    pub fn start(watch: Box<dyn Watch>, timing: WatchTiming) -> Keeper {
+    pub fn start(watch: Box<dyn Watch>, timing: WatchTiming, on_open: OnOpen) -> Keeper {
         let shared = Arc::new(Shared {
             seen: Mutex::new(Seen::Looking),
         });
@@ -55,7 +71,7 @@ impl Keeper {
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("watch keeper".to_string())
-            .spawn(move || run(thread_shared, watch, timing, woken))
+            .spawn(move || run(thread_shared, watch, timing, on_open, woken))
             .expect("can start the watch keeper thread");
         Keeper {
             shared,
@@ -70,7 +86,14 @@ impl Keeper {
 
     /// Looks for the watch again now, without waiting for the next look.
     pub fn retry(&self) {
-        let _ = self.wake.lock().unwrap().send(());
+        let _ = self.wake.lock().unwrap().send(Wake::Retry);
+    }
+
+    /// Runs `job` on the keeper's thread as soon as it is free. The keeper's
+    /// looks wait while the job runs; afterwards it reads the watch's files
+    /// again, then runs what the job gave back.
+    pub fn run_job(&self, job: Job) {
+        let _ = self.wake.lock().unwrap().send(Wake::Job(job));
     }
 
     pub fn is_simulated(&self) -> bool {
@@ -78,7 +101,13 @@ impl Keeper {
     }
 }
 
-fn run(shared: Arc<Shared>, watch: Box<dyn Watch>, timing: WatchTiming, woken: mpsc::Receiver<()>) {
+fn run(
+    shared: Arc<Shared>,
+    watch: Box<dyn Watch>,
+    timing: WatchTiming,
+    on_open: OnOpen,
+    woken: mpsc::Receiver<Wake>,
+) {
     let set = |seen: Seen| {
         let mut last = shared.seen.lock().unwrap();
         if std::mem::discriminant(&*last) != std::mem::discriminant(&seen) {
@@ -86,30 +115,54 @@ fn run(shared: Arc<Shared>, watch: Box<dyn Watch>, timing: WatchTiming, woken: m
         }
         *last = seen;
     };
+    let open = || {
+        watch.open(timing.limits).map(|mut session| {
+            on_open(session.as_mut());
+            session
+        })
+    };
     // The watch while this program holds it, and how it last looked.
     let mut held: Option<(Box<dyn Session>, Arc<OnWatch>)> = None;
-    let mut retried = false;
+    let mut wake: Option<Wake> = None;
     loop {
-        let looked = match held.take() {
-            None => watch.open(timing.limits).and_then(|mut session| {
+        let mut after_job: Option<Box<dyn FnOnce() + Send>> = None;
+        let looked = match (held.take(), wake.take()) {
+            (held, Some(Wake::Job(job))) => {
+                let session = match held {
+                    Some((session, _)) => Ok(session),
+                    None => open(),
+                };
+                match session {
+                    Ok(mut session) => {
+                        after_job = Some(job(Ok(session.as_mut())));
+                        look(session.as_mut()).map(|on_watch| (session, Arc::new(on_watch)))
+                    }
+                    Err(error) => {
+                        after_job = Some(job(Err(error.clone())));
+                        Err(error)
+                    }
+                }
+            }
+            (None, _) => open().and_then(|mut session| {
                 let on_watch = Arc::new(look(session.as_mut())?);
                 Ok((session, on_watch))
             }),
-            Some((mut session, before)) => {
-                let looked = if retried {
-                    look(session.as_mut()).map(Arc::new)
-                } else {
-                    // Between Retries only the space is read: it is cheap, and
-                    // it is how an unplugged watch is noticed.
-                    session.space(&Stop::new()).map(|space| {
+            (Some((mut session, _)), Some(Wake::Retry)) => {
+                look(session.as_mut()).map(|on_watch| (session, Arc::new(on_watch)))
+            }
+            (Some((mut session, before)), None) => {
+                // Between Retries only the space is read: it is cheap, and
+                // it is how an unplugged watch is noticed.
+                session
+                    .space(&Stop::new())
+                    .map(|space| {
                         Arc::new(OnWatch {
                             name: before.name.clone(),
                             space,
                             files: before.files.clone(),
                         })
                     })
-                };
-                looked.map(|on_watch| (session, on_watch))
+                    .map(|on_watch| (session, on_watch))
             }
         };
         match looked {
@@ -126,9 +179,12 @@ fn run(shared: Arc<Shared>, watch: Box<dyn Watch>, timing: WatchTiming, woken: m
             }
             Err(error) => set(lost(error)),
         }
-        retried = match woken.recv_timeout(timing.poll) {
-            Ok(()) => true,
-            Err(RecvTimeoutError::Timeout) => false,
+        if let Some(after) = after_job {
+            after();
+        }
+        wake = match woken.recv_timeout(timing.poll) {
+            Ok(wake) => Some(wake),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
     }

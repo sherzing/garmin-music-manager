@@ -3,6 +3,8 @@
 
 mod api;
 pub mod config;
+pub mod copy;
+mod copy_api;
 mod guard;
 pub mod library;
 mod listing;
@@ -134,13 +136,22 @@ impl App {
         let guard = Arc::new(Guard::new(address, &server.names));
         let store = Store::open(&config.config.library, places.config_folder().as_deref());
         let scanner = Scanner::start(config.config.library.clone(), places.cache_folder());
-        let keeper = Keeper::start(Box::new(watch), timing);
+        // Whenever the app takes hold of the watch, it first removes what a
+        // copy cut off by an unplug left there.
+        let cleaning = store.clone();
+        let on_open = Box::new(move |session: &mut dyn crate::watch::Session| {
+            if let Err(error) = copy::clean_up(session, &cleaning, &crate::watch::Stop::new()) {
+                eprintln!("gmm: cannot remove the part of a file an unplug left: {error}");
+            }
+        });
+        let keeper = Keeper::start(Box::new(watch), timing, on_open);
         Ok(App {
             state: Arc::new(AppState {
                 config,
                 scanner,
                 keeper,
                 store,
+                copier: Default::default(),
             }),
             guard,
             listen,

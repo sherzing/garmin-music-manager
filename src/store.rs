@@ -66,6 +66,26 @@ pub struct Kept {
     /// What this program copied to the watch, oldest first.
     #[serde(default)]
     copied: Vec<Copied>,
+    /// Watch paths this program deleted or saw a send under go missing. The
+    /// watch may drop a file sent under such a name again, so the copy never
+    /// uses them again (compared without regard to case).
+    #[serde(default)]
+    deleted: Vec<String>,
+    /// The watch path of the send under way. Set before the send starts and
+    /// cleared when it ends, so a send cut off by an unplug leaves a trace
+    /// and its partial file can be removed when the watch is next seen.
+    #[serde(default)]
+    sending: Option<String>,
+}
+
+/// How a send ended, for [`Store::end_send`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendEnd {
+    /// The file is on the watch and checked: it goes into the copy record.
+    Copied(Copied),
+    /// The file is not on the watch (it went missing, or was removed): its
+    /// name is not used again.
+    Gone,
 }
 
 impl Kept {
@@ -75,6 +95,24 @@ impl Kept {
 
     pub fn copied(&self) -> &[Copied] {
         &self.copied
+    }
+
+    /// Whether this program deleted `watch_path` (or saw it go missing)
+    /// before, compared without regard to case.
+    pub fn was_deleted(&self, watch_path: &str) -> bool {
+        let path = watch_path.to_lowercase();
+        self.deleted.iter().any(|d| d.to_lowercase() == path)
+    }
+
+    /// The watch path of a send that was under way and did not end.
+    pub fn sending(&self) -> Option<&str> {
+        self.sending.as_deref()
+    }
+
+    fn add_deleted(&mut self, watch_path: &str) {
+        if !self.was_deleted(watch_path) {
+            self.deleted.push(watch_path.to_string());
+        }
     }
 
     fn set_listening(&mut self, id: &str, state: Listening) {
@@ -406,6 +444,44 @@ impl Store {
                     c.library_id != entry.library_id || c.watch_path != entry.watch_path
                 });
                 kept.copied.push(entry.clone());
+            }
+        })?;
+        Ok(())
+    }
+
+    /// The send that was under way and did not end, as stored now: read
+    /// from the state file, so it is right even before the store has loaded.
+    pub fn sending_now(&self) -> Option<String> {
+        let places = self.places.lock().unwrap();
+        if !places.places.is_empty()
+            && let Ok(Some(kept)) = places.read(places.current)
+        {
+            return kept.sending;
+        }
+        self.memory.lock().unwrap().sending.clone()
+    }
+
+    /// Notes that a send to `watch_path` starts, before the first byte goes.
+    pub fn begin_send(&self, watch_path: &str) -> std::io::Result<()> {
+        self.change(|kept| kept.sending = Some(watch_path.to_string()))?;
+        Ok(())
+    }
+
+    /// Notes how the send to `watch_path` ended: into the copy record, or
+    /// among the names never used again. Clears the send under way.
+    pub fn end_send(&self, watch_path: &str, end: SendEnd) -> std::io::Result<()> {
+        self.change(|kept| {
+            if kept.sending.as_deref() == Some(watch_path) {
+                kept.sending = None;
+            }
+            match &end {
+                SendEnd::Copied(entry) => {
+                    kept.copied.retain(|c| {
+                        c.library_id != entry.library_id || c.watch_path != entry.watch_path
+                    });
+                    kept.copied.push(entry.clone());
+                }
+                SendEnd::Gone => kept.add_deleted(watch_path),
             }
         })?;
         Ok(())

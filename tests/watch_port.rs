@@ -388,6 +388,54 @@ mod simulated_watch {
     }
 
     #[test]
+    fn held_sends_wait_until_they_are_let_go_however_long_that_takes() {
+        let w = simulated();
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        w.sim().hold_sends(true);
+
+        let sending = std::thread::spawn(move || {
+            let sent = session.send(music, "held.mp3", 500, &mut &data(500)[..], &Stop::new());
+            (sent, session)
+        });
+        // Longer than the no-progress limit of 200 ms: a held send is a slow
+        // watch that still makes progress, not one that stopped answering.
+        std::thread::sleep(Duration::from_millis(400));
+        let waited = !sending.is_finished();
+        w.sim().hold_sends(false);
+        let (sent, mut session) = sending.join().unwrap();
+
+        assert!(waited, "the send did not wait");
+        assert!(sent.is_ok(), "{sent:?}");
+        let listed = session.list(music, &Stop::new()).unwrap();
+        assert_eq!((listed[0].name.as_str(), listed[0].size), ("held.mp3", 500));
+    }
+
+    #[test]
+    fn a_cut_short_send_says_ok_but_keeps_only_the_bytes_it_was_given() {
+        let w = simulated();
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        w.sim().cut_next_send(300);
+
+        let cut = session.send(music, "cut.mp3", 500, &mut &data(500)[..], &Stop::new());
+        let whole = session.send(music, "whole.mp3", 500, &mut &data(500)[..], &Stop::new());
+
+        assert!(cut.is_ok(), "{cut:?}");
+        assert!(whole.is_ok(), "{whole:?}");
+        let sizes: Vec<_> = session
+            .list(music, &Stop::new())
+            .unwrap()
+            .into_iter()
+            .map(|o| (o.name, o.size))
+            .collect();
+        assert_eq!(
+            sizes,
+            [("cut.mp3".to_string(), 300), ("whole.mp3".to_string(), 500)]
+        );
+    }
+
+    #[test]
     fn by_default_a_send_under_a_deleted_name_is_dropped_silently() {
         let w = simulated();
         let mut session = w.open();
