@@ -2,25 +2,43 @@
 
 See what audio is on a Garmin watch, browse your own music library, and copy what you pick onto the watch over the USB cable. One program for Linux and macOS that serves a local web UI. No Garmin account and no Garmin desktop software.
 
-**Status: early build.** Nothing here copies to a watch yet. The first slice is specified and being built:
+**Status: works against a simulated watch.** Browsing, search, filters, the listening state, and the whole copy (plan, convert, copy, check, cancel, retry) are built and tested on Linux and macOS. The connection to a real watch over USB is the next step and is not built yet, so today the app copies to a simulated watch, which is a folder on your computer.
 
 - [What it is and what it is measured against](docs/product/overview.md)
+- [How it is built](docs/product/architecture.md)
 - [Spec for slice 01](docs/sdlc/01-copy-to-watch/spec.md)
-- [Why one Rust program with the watch behind a port](docs/product/adr/001-one-rust-program-with-a-watch-port.md)
 - [Decisions so far](docs/product/decided.md)
 
 Target watches: tactix 8, and anything from the fēnix 8 generation on. It handles local files only: what streaming providers store on the watch cannot be reached over the cable.
 
-## Build and run
+## Install
 
-Needs Rust 1.90 or newer (cargo). Checking also needs ffmpeg (`apt install ffmpeg`, `brew install ffmpeg`): the tests convert audio with it. And it needs Chromium or Google Chrome: the browser tests drive the page in a headless browser. They find Google Chrome or Chromium in the usual places; name another one with `GMM_CHROME=<path to the browser program>`.
+You need Rust 1.90 or newer and ffmpeg. ffmpeg is used to convert files the watch cannot play; without it everything else still works.
+
+Linux (Ubuntu shown; on Arch use `pacman -S rust ffmpeg`):
 
 ```sh
-make check            # format check, lint, tests
-cargo run -- serve    # serves the UI on http://127.0.0.1:8377/
+sudo apt install ffmpeg
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # Rust, if you have none
+git clone https://github.com/sherzing/garmin-music-manager.git
+cd garmin-music-manager
+make install          # puts `gmm` into ~/.cargo/bin
 ```
 
-The config file is `~/.config/garmin-music-manager/config.toml` (or `--config <file>`, or `GMM_CONFIG`). Without it the app starts with an empty library. Example:
+macOS, with [Homebrew](https://brew.sh):
+
+```sh
+brew install rust ffmpeg
+git clone https://github.com/sherzing/garmin-music-manager.git
+cd garmin-music-manager
+make install          # puts `gmm` into ~/.cargo/bin
+```
+
+If your shell does not find `gmm` afterwards, add `~/.cargo/bin` to your `PATH`.
+
+## Say where your library is
+
+Write `~/.config/garmin-music-manager/config.toml`, on Linux and macOS alike (or pass `--config <file>`, or set `GMM_CONFIG`). Without it the app starts with an empty library and says where to create it.
 
 ```toml
 [library]
@@ -38,19 +56,47 @@ names = []              # host names the UI is reached by, besides the address,
                         # localhost and this computer's name, e.g. ["<name on your private network>"]
 ```
 
-The app has no login, so it answers only requests whose host name is one of those, and it changes something only for its own page (a JSON request, from no other origin). A request from anywhere else gets a one-line 403.
+A library folder may start with `~` (your home folder) and may hold `*` in a folder name, such as `"<library folder>/*/Podcasts"`. Where library folders nest, the deepest one decides the kind. On a Mac, the Music app keeps its files in `~/Music/Music`. An unknown key (say `podcast` for `podcasts`) is an error that names the key.
 
-No real watch is built in yet, so the app reports "no watch". To try the watch side, run it with a simulated watch kept in a folder of your choice (it makes `Music/`, `Podcasts/`, `Audiobooks/` and `GARMIN/` there; audio files you put in those folders show as on the watch):
+## Run
 
 ```sh
+gmm serve                               # then open http://127.0.0.1:8377/
+gmm serve --simulated-watch <folder>    # the same, with a simulated watch
+```
+
+No real watch is built in yet, so plain `gmm serve` reports "no watch". With `--simulated-watch` the app treats the folder as the watch: it makes `Music/`, `Podcasts/`, `Audiobooks/` and `GARMIN/` there, shows audio files in them as on the watch, and copies into them. The page marks the watch as simulated.
+
+To keep it running on Linux, a systemd user unit does it (`~/.config/systemd/user/gmm.service`, then `systemctl --user enable --now gmm`):
+
+```ini
+[Unit]
+Description=garmin-music-manager
+
+[Service]
+ExecStart=%h/.cargo/bin/gmm serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+## What to know
+
+- **No login.** The app answers only requests whose host name is its own address, `localhost`, this computer's name or one of `[server] names`, and it changes something only for its own page (a JSON request, from no other origin). A request from anywhere else gets a one-line 403. By default it listens on this computer only.
+- **Converting.** Files the watch cannot play (FLAC, Ogg Vorbis, Opus, WMA, Apple Lossless) are converted to MP3 during a copy, keeping their tags and cover art. The app finds ffmpeg on the PATH, in `/opt/homebrew/bin` or in `/usr/local/bin`, or uses the program named under `[convert] ffmpeg`. Without ffmpeg those files are named as not copied and the rest still copies.
+- **Your library is only read.** The one thing the app writes into it is a hidden folder, `.garmin-music-manager`, in the first music folder: it holds the listening state and the record of what was copied, so every computer that uses the same library sees the same state. If that folder cannot be written, the state is kept next to the config file.
+- **Cache.** An index of the last scan is kept in `$XDG_CACHE_HOME/garmin-music-manager/` (else `~/.cache/garmin-music-manager/`), so a later start shows the library at once and picks up changes in the background. It is safe to delete.
+
+## Develop
+
+```sh
+make check                              # format check, lint, all tests
+make check-remote REMOTE=<ssh host>     # the same on another computer, for the other operating system
 cargo run -- serve --simulated-watch <folder>
 ```
 
-Files the watch cannot play (FLAC, Ogg Vorbis, Opus, WMA, Apple Lossless) are converted to MP3 during a copy with the ffmpeg program, keeping their tags and cover art; the library files are never changed. The app finds ffmpeg on the PATH, in `/opt/homebrew/bin` or in `/usr/local/bin`, or uses the program named under `[convert] ffmpeg`. Without ffmpeg everything else still copies, and the files that need converting are named as not copied.
-
-A library folder may start with `~` (your home folder) and may hold `*` in a folder name, such as `"<library folder>/*/Podcasts"`. Where library folders nest, the deepest one decides the kind. An unknown key (say `podcast` for `podcasts`) is an error that names the key.
-
-The app never writes into a library folder. It keeps an index of the last scan in `$XDG_CACHE_HOME/garmin-music-manager/` (else `~/.cache/garmin-music-manager/`), on Linux and macOS alike, so a later start shows the library at once and picks up changes in the background.
+`make check` needs ffmpeg (the tests convert audio with it) and Chromium or Google Chrome (the browser tests drive the page in a headless browser). The tests find the browser in the usual places; name another one with `GMM_CHROME=<path to the browser program>`. Tests fail, never skip, when either is missing. The same checks run on GitHub for Linux and macOS.
 
 ## Licence
 
