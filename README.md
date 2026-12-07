@@ -11,6 +11,28 @@ See what audio is on a Garmin watch, browse your own music library, and copy wha
 
 Target watches: tactix 8, and anything from the fēnix 8 generation on. It handles local files only: what streaming providers store on the watch cannot be reached over the cable.
 
+## Build and run
+
+Needs Rust 1.90 or newer (cargo).
+
+```sh
+make check            # format check, lint, tests
+cargo run -- serve    # serves the UI on http://127.0.0.1:8377/
+```
+
+The config file is `~/.config/garmin-music-manager/config.toml` (or `--config <file>`, or `GMM_CONFIG`). Without it the app starts with an empty library. Example:
+
+```toml
+[library]
+music = ["<library folder>/Music"]
+podcasts = ["<library folder>/Podcasts"]
+audiobooks = ["<library folder>/Audiobooks"]
+
+[server]
+address = "127.0.0.1"   # one specific address; 0.0.0.0 and :: are refused
+port = 8377
+```
+
 ## Licence
 
 [MIT](LICENSE). This is an independent project and is not affiliated with Garmin.

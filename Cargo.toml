@@ -1,0 +1,25 @@
+[package]
+name = "garmin-music-manager"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+description = "See what audio is on a Garmin watch, browse a local library, and copy picked items to the watch over USB."
+publish = false
+
+[[bin]]
+name = "gmm"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["io-util"] }
+tower = { version = "0.5.3", features = ["util"] }

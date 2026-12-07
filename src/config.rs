@@ -1,0 +1,135 @@
+//! The dotfile: which library folders hold which kind, and where the server
+//! listens.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// `~/.config/garmin-music-manager/config.toml`, on Linux and on macOS.
+/// `None` when the home folder is unknown.
+pub fn default_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("garmin-music-manager")
+            .join("config.toml"),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub library: LibraryConfig,
+    pub server: ServerConfig,
+}
+
+/// Library folders per kind. A folder may hold `*` in a folder name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LibraryConfig {
+    pub music: Vec<PathBuf>,
+    pub podcasts: Vec<PathBuf>,
+    pub audiobooks: Vec<PathBuf>,
+}
+
+/// Where the server listens. Only this computer by default (spec P3).
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub address: String,
+    pub port: u16,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            address: "127.0.0.1".to_string(),
+            port: 8377,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Unreadable { path: PathBuf, reason: String },
+    Invalid { path: PathBuf, reason: String },
+}
+
+/// The config as loaded, with where it came from.
+#[derive(Debug)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub path: PathBuf,
+    /// False when there was no file at `path`; `config` then holds the defaults.
+    pub found: bool,
+}
+
+impl LoadedConfig {
+    /// A line for the user when there is no dotfile yet.
+    pub fn note(&self) -> Option<String> {
+        (!self.found).then(|| {
+            format!(
+                "No config file at {}. Starting with an empty library. \
+                 Create that file and name your library folders under [library] \
+                 (music, podcasts, audiobooks).",
+                self.path.display()
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::Unreadable { path, reason } => {
+                write!(
+                    f,
+                    "Cannot read the config file {}: {reason}",
+                    path.display()
+                )
+            }
+            ConfigError::Invalid { path, reason } => {
+                write!(
+                    f,
+                    "The config file {} is not valid: {reason}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    /// Reads the dotfile. A missing file is not an error: the app starts with
+    /// an empty library.
+    pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LoadedConfig {
+                    config: Config::default(),
+                    path: path.to_path_buf(),
+                    found: false,
+                });
+            }
+            Err(e) => {
+                return Err(ConfigError::Unreadable {
+                    path: path.to_path_buf(),
+                    reason: e.to_string(),
+                });
+            }
+        };
+        let config = toml::from_str(&text).map_err(|e| ConfigError::Invalid {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        Ok(LoadedConfig {
+            config,
+            path: path.to_path_buf(),
+            found: true,
+        })
+    }
+}

@@ -131,6 +131,16 @@ bd prime                # Refresh Beads context
 - **Reach:** `http://<this box's tailnet name>:<port>/`. Bind every service to the tailnet address (`tailscale ip -4`) so it stays inside the tailnet. Machine names stay out of tracked files, because the repo is public.
 - **Mockup preview, port 8378:** transient systemd user unit `gmm-mockup`, serving `docs/sdlc/01-copy-to-watch/mockup/`. Restart with `systemctl --user restart gmm-mockup`. After a reboot, start it again from the repo root:
   `systemd-run --user --unit gmm-mockup python3 -m http.server 8378 --bind "$(tailscale ip -4 | head -1)" --directory "$PWD/docs/sdlc/01-copy-to-watch/mockup"`
-- **App, port 8377:** reserved. Nothing serves it yet.
-- **Check command:** none yet. The first build bead adds `make check`.
+- **App, port 8377:** `cargo run -- serve` (or `target/debug/gmm serve`) from the repo root, in the foreground; Ctrl-C stops it. It reads `~/.config/garmin-music-manager/config.toml` (override with `--config <file>` or `GMM_CONFIG`) and listens on `127.0.0.1:8377` unless `[server] address`/`port` say otherwise; a wildcard address (`0.0.0.0`, `::`) is refused. No systemd unit yet (bead .10 adds one). Check it with `curl -s http://127.0.0.1:8377/api/status`.
+- **Check command:** `make check` (fmt check, clippy with warnings as errors, all tests). CI runs the same on Linux and macOS (`.github/workflows/check.yml`).
 - **Screenshots:** headless Chromium is at `~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`. On this box it needs `--headless=new --no-sandbox` (AppArmor blocks its sandbox), so point it at our own pages only.
+
+## Building (slice 01)
+
+- **Read first:** `docs/sdlc/01-copy-to-watch/spec.md` (the checks), `docs/product/glossary.md` (use these words in code, tests and UI text), `docs/product/adr/001-one-rust-program-with-a-watch-port.md`, then your bead (`bd show <id>`).
+- **Test-first:** follow the kit's TDD skill (`~/.claude/skills/tdd/SKILL.md` with its `tests.md` and `mocking.md`). One failing test, then the code that passes it, then the next.
+- **Seams:** tests live at the five seams in the spec's "Test seams" table: watch port, library, copy, HTTP API, browser. Everything else is covered through them.
+- **Licence:** MIT project. Dependencies are MIT, Apache-2.0 or BSD. Facts about the watch come from our own probe, Garmin's documentation and MIT, Apache or BSD sources. GPL projects (openExpress, Music Manager) stay unread.
+- **Watch identity file:** `GARMIN/GarminDevice.xml` holds the serial number and unlock codes. Its content stays on the watch: out of logs, responses, fixtures and commits.
+- **Public repo:** machine names, network addresses and personal paths stay out of tracked files. Tests use temp folders; docs use placeholders such as `<library folder>`.
+- **Gate:** `make check` passes before a bead closes.
