@@ -147,3 +147,5 @@ bd prime                # Refresh Beads context
 - **Watch identity file:** `GARMIN/GarminDevice.xml` holds the serial number and unlock codes. Its content stays on the watch: out of logs, responses, fixtures and commits.
 - **Public repo:** machine names, network addresses and personal paths stay out of tracked files. Tests use temp folders; docs use placeholders such as `<library folder>`.
 - **Gate:** `make check` passes before a bead closes.
+- **Bead notes:** add to a bead's notes with `bd note <id> "<text>"`. `bd update <id> --notes` replaces every earlier note; if that happens, the old text is in `bd history <id> --events`.
+- **Trying with real files:** copy a few library items into a scratch folder and run a second `gmm serve --config <scratch config> --simulated-watch <scratch folder>` on its own port, so the real state file is not touched. Real files show cases the fixtures miss.
