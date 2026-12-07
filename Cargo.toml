@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+lofty = { version = "0.26.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
@@ -21,5 +22,5 @@ toml = "1.2.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["io-util"] }
+tokio = { version = "1.54.1", features = ["io-util", "time"] }
 tower = { version = "0.5.3", features = ["util"] }

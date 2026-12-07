@@ -4,17 +4,50 @@
 mod api;
 pub mod config;
 pub mod library;
+mod scanner;
 pub mod watch;
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
 
 use crate::api::AppState;
 use crate::config::{Config, ConfigError};
+use crate::scanner::Scanner;
 use crate::watch::Watch;
+
+/// The folders of this computer the app uses outside the library.
+#[derive(Clone, Debug, Default)]
+pub struct Places {
+    /// The home folder, for a leading `~` in a library folder.
+    pub home: Option<PathBuf>,
+    /// The user's cache folder (`$XDG_CACHE_HOME`, else `~/.cache`). The
+    /// library index lives in `garmin-music-manager/` below it.
+    pub cache_home: Option<PathBuf>,
+}
+
+impl Places {
+    /// From `HOME` and `XDG_CACHE_HOME`, the same way on Linux and macOS.
+    pub fn from_environment() -> Places {
+        let absolute = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        let home = absolute("HOME");
+        let cache_home =
+            absolute("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache")));
+        Places { home, cache_home }
+    }
+
+    fn cache_folder(&self) -> Option<PathBuf> {
+        self.cache_home
+            .as_ref()
+            .map(|c| c.join("garmin-music-manager"))
+    }
+}
 
 /// The app, built from a config file plus a watch implementation.
 pub struct App {
@@ -52,8 +85,15 @@ impl std::fmt::Display for StartError {
 impl std::error::Error for StartError {}
 
 impl App {
-    pub fn from_config_file(path: &Path, _watch: impl Watch) -> Result<App, StartError> {
-        let config = Config::load(path).map_err(StartError::Config)?;
+    /// Starts the app from a config file, with the home and cache folders
+    /// from the environment. The library scan starts in the background.
+    pub fn from_config_file(path: &Path, watch: impl Watch) -> Result<App, StartError> {
+        App::with_places(path, watch, Places::from_environment())
+    }
+
+    /// Like [`App::from_config_file`], with the home and cache folders given.
+    pub fn with_places(path: &Path, _watch: impl Watch, places: Places) -> Result<App, StartError> {
+        let config = Config::load(path, places.home.as_deref()).map_err(StartError::Config)?;
         let server = &config.config.server;
         let address: IpAddr = server
             .address
@@ -63,8 +103,9 @@ impl App {
             return Err(StartError::WildcardAddress(server.address.clone()));
         }
         let listen = SocketAddr::new(address, server.port);
+        let scanner = Scanner::start(config.config.library.clone(), places.cache_folder());
         Ok(App {
-            state: Arc::new(AppState { config }),
+            state: Arc::new(AppState { config, scanner }),
             listen,
         })
     }

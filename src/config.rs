@@ -18,24 +18,40 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub library: LibraryConfig,
     pub server: ServerConfig,
 }
 
 /// Library folders per kind. A folder may hold `*` in a folder name.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LibraryConfig {
     pub music: Vec<PathBuf>,
     pub podcasts: Vec<PathBuf>,
     pub audiobooks: Vec<PathBuf>,
 }
 
+impl LibraryConfig {
+    /// Replaces a leading `~` in each folder with `home`.
+    fn expand_home(&mut self, home: &Path) {
+        for folder in self
+            .music
+            .iter_mut()
+            .chain(&mut self.podcasts)
+            .chain(&mut self.audiobooks)
+        {
+            if let Ok(rest) = folder.strip_prefix("~") {
+                *folder = home.join(rest);
+            }
+        }
+    }
+}
+
 /// Where the server listens. Only this computer by default (spec P3).
 #[derive(Debug, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub address: String,
     pub port: u16,
@@ -104,8 +120,9 @@ impl std::error::Error for ConfigError {}
 
 impl Config {
     /// Reads the dotfile. A missing file is not an error: the app starts with
-    /// an empty library.
-    pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
+    /// an empty library. A library folder that starts with `~` is taken from
+    /// `home`.
+    pub fn load(path: &Path, home: Option<&Path>) -> Result<LoadedConfig, ConfigError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -122,10 +139,13 @@ impl Config {
                 });
             }
         };
-        let config = toml::from_str(&text).map_err(|e| ConfigError::Invalid {
+        let mut config: Config = toml::from_str(&text).map_err(|e| ConfigError::Invalid {
             path: path.to_path_buf(),
             reason: e.to_string(),
         })?;
+        if let Some(home) = home {
+            config.library.expand_home(home);
+        }
         Ok(LoadedConfig {
             config,
             path: path.to_path_buf(),

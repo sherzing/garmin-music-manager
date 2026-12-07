@@ -1,6 +1,8 @@
 //! Tests at the HTTP API seam: the app is started from a config file plus a
 //! watch implementation, and everything is checked through HTTP responses.
 
+mod common;
+
 use std::path::Path;
 
 use axum::body::{Body, to_bytes};
@@ -13,6 +15,11 @@ fn write_config(dir: &Path, text: &str) -> std::path::PathBuf {
     let path = dir.join("config.toml");
     std::fs::write(&path, text).unwrap();
     path
+}
+
+/// The app with home and cache folders inside the test's temp folder.
+fn app_from(config: &Path) -> App {
+    App::with_places(config, NoWatch, common::places(config.parent().unwrap())).unwrap()
 }
 
 async fn get(app: &App, uri: &str) -> (StatusCode, Option<String>, String) {
@@ -38,7 +45,7 @@ async fn get(app: &App, uri: &str) -> (StatusCode, Option<String>, String) {
 async fn the_root_serves_the_ui_page_as_html() {
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path(), "");
-    let app = App::from_config_file(&config, NoWatch).unwrap();
+    let app = app_from(&config);
 
     let (status, content_type, body) = get(&app, "/").await;
 
@@ -65,7 +72,8 @@ async fn status_reports_version_library_folders_per_kind_with_reachable_and_no_w
             podcasts.to_str().unwrap()
         ),
     );
-    let app = App::from_config_file(&config, NoWatch).unwrap();
+    let app = app_from(&config);
+    common::wait_for_scan(&app).await;
 
     let (status, content_type, body) = get(&app, "/api/status").await;
 
@@ -89,7 +97,7 @@ async fn status_reports_version_library_folders_per_kind_with_reachable_and_no_w
 async fn a_missing_dotfile_starts_with_an_empty_library_and_says_where_to_create_it() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("garmin-music-manager").join("config.toml");
-    let app = App::from_config_file(&missing, NoWatch).unwrap();
+    let app = app_from(&missing);
 
     let (status, _, body) = get(&app, "/api/status").await;
 
@@ -109,7 +117,7 @@ async fn a_missing_dotfile_starts_with_an_empty_library_and_says_where_to_create
 async fn by_default_the_app_listens_on_127_0_0_1_port_8377_only() {
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path(), "[library]\nmusic = []\n");
-    let app = App::from_config_file(&config, NoWatch).unwrap();
+    let app = app_from(&config);
 
     assert_eq!(app.listen_address().to_string(), "127.0.0.1:8377");
 }
@@ -123,7 +131,7 @@ async fn a_wildcard_listen_address_is_refused_with_a_message_that_names_a_specif
             &format!("[server]\naddress = \"{wildcard}\"\nport = 8377\n"),
         );
 
-        let error = match App::from_config_file(&config, NoWatch) {
+        let error = match App::with_places(&config, NoWatch, common::places(dir.path())) {
             Ok(_) => panic!("{wildcard} was accepted"),
             Err(error) => error.to_string(),
         };
@@ -148,7 +156,7 @@ async fn get_over_socket(address: std::net::SocketAddr, path: &str) -> String {
 async fn the_started_server_answers_the_page_and_the_status_on_its_address() {
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path(), "[server]\naddress = \"127.0.0.1\"\nport = 0\n");
-    let app = App::from_config_file(&config, NoWatch).unwrap();
+    let app = app_from(&config);
 
     let server = app.bind().await.unwrap();
     let address = server.local_address();
@@ -180,7 +188,8 @@ async fn a_library_folder_with_a_star_is_reachable_when_the_folder_above_the_sta
             unmounted.to_str().unwrap()
         ),
     );
-    let app = App::from_config_file(&config, NoWatch).unwrap();
+    let app = app_from(&config);
+    common::wait_for_scan(&app).await;
 
     let (_, _, body) = get(&app, "/api/status").await;
 

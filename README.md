@@ -33,6 +33,10 @@ address = "127.0.0.1"   # one specific address; 0.0.0.0 and :: are refused
 port = 8377
 ```
 
+A library folder may start with `~` (your home folder) and may hold `*` in a folder name, such as `"<library folder>/*/Podcasts"`. Where library folders nest, the deepest one decides the kind. An unknown key (say `podcast` for `podcasts`) is an error that names the key.
+
+The app never writes into a library folder. It keeps an index of the last scan in `$XDG_CACHE_HOME/garmin-music-manager/` (else `~/.cache/garmin-music-manager/`), on Linux and macOS alike, so a later start shows the library at once and picks up changes in the background.
+
 ## Licence
 
 [MIT](LICENSE). This is an independent project and is not affiliated with Garmin.
