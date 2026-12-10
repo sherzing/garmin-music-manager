@@ -13,7 +13,7 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
                  ├─ scanner ── library (walk → tags → group → cache)
                  └─ copy ───── convert (ffmpeg, kind tag) ── watch keeper ── watch port
                                                                               ├─ simulated watch (a folder)
-                                                                              └─ real watch over USB (not built yet)
+                                                                              └─ real watch over USB (MTP)
 ```
 
 ## Parts
@@ -23,6 +23,7 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 | Dotfile | `src/config.rs` | Reads `~/.config/garmin-music-manager/config.toml`: library folders per kind, listen address and port, the ffmpeg program. A missing file means an empty library and a note saying where to create it. |
 | Library | `src/library/`, `src/scanner.rs` | Walks the folders, reads tags, groups files into pick units (album, track, show with episodes, book), and searches them. The index is cached, so a later start shows the last scan at once. The scan publishes its growth every few seconds. |
 | Watch port | `src/watch/mod.rs` | The one boundary to the watch: open, name, space, list, create folder, send, delete, read. Everything else in the program talks to the watch only through it. |
+| Real watch | `src/watch/mtp.rs` | The watch port over MTP, on the `mtp-rs` library. Finds the watch by its USB vendor and an interface that speaks MTP, never by a model list. Holds the watch with one session and lets go of all of it when the session ends. Refuses a name that is already in a folder before sending, without regard to case. Never lists or reads below `GARMIN/` and never keeps the serial number. `gmm serve` uses it unless told to simulate. |
 | Simulated watch | `src/watch/simulated.rs` | A watch port backed by a folder, with switches for the failures a real watch shows: unplugged, held by another program, stops answering, drops a file, refuses a reused name. Tests run against it, and `gmm serve --simulated-watch <folder>` uses it. |
 | Watch keeper | `src/watch/keeper.rs` | One thread owns the watch: it keeps looking for it, holds the one session, polls free space, and runs each copy. Nothing else touches the watch. |
 | On the watch | `src/on_watch.rs` | Decides whether a library file is on the watch: by the copy record, else by tags, else by file name and size. |
@@ -60,7 +61,7 @@ Tests exist only at five seams, each driven from outside:
 
 | Seam | Test files | Runs against |
 |---|---|---|
-| Watch port | `tests/watch_port.rs` | The simulated watch; the same suite is meant for the real watch. |
+| Watch port | `tests/watch_port.rs` | One contract suite, three ways: the simulated watch; the real watch's code over `mtp-rs`'s folder-backed virtual device; and the real watch itself when `GMM_REAL_WATCH=1` is set, one test at a time, with `gmm-test-*` names only. |
 | Library | `tests/library.rs`, `tests/library_first_scan.rs` | Fixture folders with one-second audio files. |
 | Copy | `tests/copy.rs` | Fixture library, simulated watch, real ffmpeg. |
 | HTTP API | `tests/http_*.rs` | The program started in the test, over real HTTP. |
@@ -70,5 +71,6 @@ Tests exist only at five seams, each driven from outside:
 
 ## Not built yet
 
-- The real watch: an MTP implementation of the watch port. It waits for the probe on the real watch.
+- The real watch from Linux is built but not yet checked against a watch; from macOS it is.
+- Title and artist for files on the watch that are not in the library: the watch reports them, the app does not read them yet.
 - Playlists and removing from the watch are later slices.

@@ -29,6 +29,10 @@ pub struct Snapshot {
     pub virtual_watch: bool,
     pub props_source: String,
     pub files: Vec<FileRec>,
+    /// Handles the watch lists in the audio folders but cannot describe. They are left out of
+    /// `files`.
+    #[serde(default)]
+    pub nameless: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -69,10 +73,13 @@ fn date(d: &Option<mtp_rs::ptp::DateTime>) -> Option<String> {
     })
 }
 
+/// What is directly in `parent`. A handle the watch lists but cannot describe is left out and
+/// noted in `nameless`: one such object must not end the whole walk.
 async fn children(
     s: &PtpSession,
     sid: StorageId,
     parent: Option<ObjectHandle>,
+    nameless: &mut Vec<u32>,
 ) -> Result<Vec<ObjectInfo>> {
     let handles = match parent {
         Some(p) => s.get_object_handles(sid, None, Some(p)).await?,
@@ -84,7 +91,21 @@ async fn children(
     };
     let mut out = Vec::new();
     for h in handles {
-        let mut info = s.get_object_info(h).await?;
+        let mut info = match s.get_object_info(h).await {
+            Ok(info) => info,
+            Err(PtpError::Protocol {
+                code: ResponseCode::GeneralError,
+                ..
+            }) => {
+                println!(
+                    "  note: handle {:#x} is listed but cannot be described; left out",
+                    h.0
+                );
+                nameless.push(h.0);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         // The ObjectInfo dataset carries no handle: ptp::PtpSession::get_object_info leaves
         // `handle` at 0, so set it from the handle we asked about.
         info.handle = h;
@@ -111,8 +132,11 @@ pub async fn snapshot(opts: &Opts, label: Option<&str>, roots: &[String]) -> Res
 
     // 1. Walk the audio folders.
     let mut files: Vec<(String, ObjectInfo)> = Vec::new();
+    let mut nameless: Vec<u32> = Vec::new();
     for sid in sids {
-        let root = children(&s, sid, None).await.context("listing the root")?;
+        let root = children(&s, sid, None, &mut nameless)
+            .await
+            .context("listing the root")?;
         let mut todo: Vec<(ObjectHandle, String)> = root
             .iter()
             .filter(|o| o.is_folder() && !is_system_folder(&o.filename))
@@ -131,7 +155,7 @@ pub async fn snapshot(opts: &Opts, label: Option<&str>, roots: &[String]) -> Res
             if !seen.insert(h) {
                 continue; // never walk a folder twice, whatever the watch answers
             }
-            for o in children(&s, sid, Some(h)).await? {
+            for o in children(&s, sid, Some(h), &mut nameless).await? {
                 let path = format!("{p}/{}", o.filename);
                 if o.is_folder() {
                     todo.push((o.handle, path));
@@ -264,6 +288,7 @@ pub async fn snapshot(opts: &Opts, label: Option<&str>, roots: &[String]) -> Res
         virtual_watch: opts.virtual_dir.is_some(),
         props_source,
         files: out,
+        nameless,
     };
     let dir = out_dir();
     std::fs::create_dir_all(&dir)?;

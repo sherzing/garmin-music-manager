@@ -85,6 +85,35 @@ All five carry the artist "gmm-probe". After unplugging, note where each title s
 
 Remove them afterwards with `gmm-probe delete-test --all-probe-files`.
 
+## Found while building the watch connection
+
+- **Only real audio.** A file sent under an audio name whose bytes are not audio is answered
+  with OK and then either dropped, or kept as an object the watch lists by handle but can
+  neither describe nor delete (GeneralError for both). A folder holding one could no longer be
+  listed through the library's listing; `DeleteObject` on the folder itself worked.
+- **Six such objects are on the watch** (five in `Music/`, one in `Podcasts/`), left by the
+  first test runs, which sent made-up bytes. They take no space the watch reports and do not
+  show in either listing path. `gmm-probe stuck-test-folders` shows them. Open: whether a
+  restart of the watch clears them.
+- A handle the watch no longer knows is answered with GeneralError, not with "invalid handle".
+- For about a quarter of a second after a session that deleted a folder, the next session's
+  deletes are refused with GeneralError. The connection tries again for 2 s.
+- A name that differs only in case from one in the folder is refused by the app before
+  sending. What the watch itself would do with it was not tried.
+
+## First real copy with the app
+
+Four podcast episodes, 150 to 184 minutes each, 910 MB together, copied with `gmm serve` on
+macOS through its own API: one alone in 8.2 s, then three in 43.8 s. Afterwards the watch
+listed all four in `Podcasts/<show folder>/` with the sizes sent, and reported for each the
+title, the artist, the genre "Podcast" and the full duration. Asking the app for the same
+copy again gave "Nothing to copy" (4 already on the watch). The watch's free space went down
+by 909.8 MB for 909.7 MB sent.
+
+Seen on the way: the four files carry three different album tags (two have the guest's name
+as album). If the watch groups podcasts by album, they show as three podcasts: open until
+the owner has looked (bead `.27`).
+
 ## Still open
 
 | Check | What | Needs |

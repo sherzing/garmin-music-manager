@@ -2,7 +2,7 @@
 
 See what audio is on a Garmin watch, browse your own music library, and copy what you pick onto the watch over the USB cable. One program for Linux and macOS that serves a local web UI. No Garmin account and no Garmin desktop software.
 
-**Status: works against a simulated watch.** Browsing, search, filters, the listening state, and the whole copy (plan, convert, copy, check, cancel, retry) are built and tested on Linux and macOS. The connection to a real watch over USB is the next step and is not built yet, so today the app copies to a simulated watch, which is a folder on your computer.
+**Status: copies to a real watch from macOS.** Browsing, search, filters, the listening state, and the whole copy (plan, convert, copy, check, cancel, retry) are built and tested on Linux and macOS. The connection to a real watch over USB (MTP) is built and has copied to a tactix 8 from a Mac; from Linux it is built but not yet tried against a watch. Removing from the watch and playlists are not built.
 
 - [What it is and what it is measured against](docs/product/overview.md)
 - [How it is built](docs/product/architecture.md)
@@ -65,7 +65,9 @@ gmm serve                               # then open http://127.0.0.1:8377/
 gmm serve --simulated-watch <folder>    # the same, with a simulated watch
 ```
 
-No real watch is built in yet, so plain `gmm serve` reports "no watch". With `--simulated-watch` the app treats the folder as the watch: it makes `Music/`, `Podcasts/`, `Audiobooks/` and `GARMIN/` there, shows audio files in them as on the watch, and copies into them. The page marks the watch as simulated.
+Plain `gmm serve` looks for a Garmin watch on the USB cable. On the watch, USB Mode must be MTP (Settings → System → USB Mode), and no other program may hold it: on macOS quit Garmin Express and Android File Transfer; on Linux the user needs access to the USB device (a udev rule for vendor `091e`). After a copy, unplug the watch so it can index the new files.
+
+With `--simulated-watch` the app treats the folder as the watch: it makes `Music/`, `Podcasts/`, `Audiobooks/` and `GARMIN/` there, shows audio files in them as on the watch, and copies into them. The page marks the watch as simulated.
 
 To keep it running on Linux, a systemd user unit does it (`~/.config/systemd/user/gmm.service`, then `systemctl --user enable --now gmm`):
 
