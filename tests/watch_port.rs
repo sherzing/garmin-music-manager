@@ -1,11 +1,12 @@
 //! Tests at the watch port seam. The contract suite takes a way to get a
-//! watch, so the same tests can run against the real watch later (behind an
-//! environment switch, bead .11). For now they run against the simulated
-//! watch. The fault switches can only be thrown on a simulated watch.
+//! watch, so the same tests run against the simulated watch, against the real
+//! watch's MTP code over mtp-rs's virtual device, and against the real watch
+//! when `GMM_REAL_WATCH=1` (run those with `--test-threads=1`; they take turns
+//! anyway). The fault switches can only be thrown on a simulated watch.
 
 mod common;
 
-use common::watch::{WatchUnderTest, data, top_folder, unique_name};
+use common::watch::{WatchUnderTest, data, m4b, mp3, top_folder, unique_name};
 use garmin_music_manager::watch::simulated::SimulatedWatch;
 use garmin_music_manager::watch::{Handle, ObjectTags, Refusal, Stop, WatchError};
 
@@ -32,16 +33,18 @@ mod contract {
         let mut session = w.open();
         let music = top_folder(session.as_mut(), "Music");
         let name = unique_name("mp3");
+        let sent = mp3(5000);
+        let size = sent.len() as u64;
 
         let handle = session
-            .send(music, &name, 5000, &mut &data(5000)[..], &Stop::new())
+            .send(music, &name, size, &mut &sent[..], &Stop::new())
             .unwrap();
 
         let listed = session.list(music, &Stop::new()).unwrap();
         let file = listed.iter().find(|o| o.name == name).expect("listed");
         assert_eq!(
             (file.handle, file.size, file.is_folder),
-            (handle, 5000, false)
+            (handle, size, false)
         );
         session.delete(handle, &Stop::new()).unwrap();
     }
@@ -50,8 +53,15 @@ mod contract {
         let mut session = w.open();
         let music = top_folder(session.as_mut(), "Music");
         let name = unique_name("mp3");
+        let first = mp3(5000);
         session
-            .send(music, &name, 5000, &mut &data(5000)[..], &Stop::new())
+            .send(
+                music,
+                &name,
+                first.len() as u64,
+                &mut &first[..],
+                &Stop::new(),
+            )
             .unwrap();
 
         let again = session.send(music, &name, 3000, &mut &[7u8; 3000][..], &Stop::new());
@@ -60,12 +70,12 @@ mod contract {
         let listed = session.list(music, &Stop::new()).unwrap();
         let same_name: Vec<_> = listed.iter().filter(|o| o.name == name).collect();
         assert_eq!(same_name.len(), 1);
-        assert_eq!(same_name[0].size, 5000);
+        assert_eq!(same_name[0].size, first.len() as u64);
         let mut back = Vec::new();
         session
             .read(same_name[0].handle, &mut back, &Stop::new())
             .unwrap();
-        assert!(back == data(5000), "the file on the watch changed");
+        assert!(back == first, "the file on the watch changed");
         session.delete(same_name[0].handle, &Stop::new()).unwrap();
     }
 
@@ -73,9 +83,15 @@ mod contract {
         let mut session = w.open();
         let podcasts = top_folder(session.as_mut(), "Podcasts");
         let name = unique_name("mp3");
-        let sent = data(200_000);
+        let sent = mp3(200_000);
         let handle = session
-            .send(podcasts, &name, 200_000, &mut &sent[..], &Stop::new())
+            .send(
+                podcasts,
+                &name,
+                sent.len() as u64,
+                &mut &sent[..],
+                &Stop::new(),
+            )
             .unwrap();
 
         let mut back = Vec::new();
@@ -89,8 +105,15 @@ mod contract {
         let mut session = w.open();
         let audiobooks = top_folder(session.as_mut(), "Audiobooks");
         let name = unique_name("m4b");
+        let book = m4b();
         let handle = session
-            .send(audiobooks, &name, 1000, &mut &data(1000)[..], &Stop::new())
+            .send(
+                audiobooks,
+                &name,
+                book.len() as u64,
+                &mut &book[..],
+                &Stop::new(),
+            )
             .unwrap();
 
         session.delete(handle, &Stop::new()).unwrap();
@@ -108,8 +131,15 @@ mod contract {
         let music = top_folder(session.as_mut(), "Music");
         let name = unique_name("folder");
         let folder = session.create_folder(music, &name, &Stop::new()).unwrap();
+        let track = mp3(100);
         let file = session
-            .send(folder, "track.mp3", 100, &mut &data(100)[..], &Stop::new())
+            .send(
+                folder,
+                "track.mp3",
+                track.len() as u64,
+                &mut &track[..],
+                &Stop::new(),
+            )
             .unwrap();
 
         let listed = session.list(music, &Stop::new()).unwrap();
@@ -119,7 +149,7 @@ mod contract {
         assert_eq!(inside.len(), 1);
         assert_eq!(
             (inside[0].name.as_str(), inside[0].size),
-            ("track.mp3", 100)
+            ("track.mp3", track.len() as u64)
         );
         assert_eq!(
             session.create_folder(music, &name, &Stop::new()),
@@ -170,6 +200,158 @@ mod contract {
         assert_eq!(sent, Err(WatchError::Refused(Refusal::Full)));
         let listed = session.list(music, &Stop::new()).unwrap();
         assert!(listed.iter().all(|o| o.name != name), "left on the watch");
+    }
+
+    pub fn a_name_in_another_case_is_the_same_name(w: &WatchUnderTest) {
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        let name = unique_name("mp3");
+        let audio = mp3(500);
+        let handle = session
+            .send(
+                music,
+                &name,
+                audio.len() as u64,
+                &mut &audio[..],
+                &Stop::new(),
+            )
+            .unwrap();
+        let shouted = name.to_uppercase();
+
+        let sent = session.send(music, &shouted, 300, &mut &[7u8; 300][..], &Stop::new());
+        let folder = session.create_folder(music, &shouted, &Stop::new());
+
+        assert_eq!(sent, Err(WatchError::Refused(Refusal::AlreadyThere)));
+        assert_eq!(folder, Err(WatchError::Refused(Refusal::AlreadyThere)));
+        let listed = session.list(music, &Stop::new()).unwrap();
+        let same: Vec<_> = listed
+            .iter()
+            .filter(|o| o.name.to_lowercase() == name)
+            .collect();
+        assert_eq!(same.len(), 1, "{same:?}");
+        assert_eq!((same[0].handle, same[0].size), (handle, audio.len() as u64));
+        session.delete(handle, &Stop::new()).unwrap();
+    }
+}
+
+/// What the real watch's MTP code keeps beyond the contract, checked over the
+/// virtual device and on the real watch.
+mod mtp_contract {
+    use super::*;
+
+    pub fn while_a_session_lives_the_watch_cannot_be_opened_again_and_a_drop_lets_go(
+        w: &WatchUnderTest,
+    ) {
+        let first = w.open();
+
+        assert_eq!(
+            w.watch.open(w.limits).err(),
+            Some(WatchError::HeldElsewhere)
+        );
+
+        drop(first);
+        let mut again = w.open();
+        assert!(again.space(&Stop::new()).is_ok());
+    }
+
+    pub fn the_name_is_the_model_and_never_the_serial_number(w: &WatchUnderTest) {
+        let session = w.open();
+
+        let name = session.name();
+
+        assert!(!name.trim().is_empty());
+        if let Some(serial) = w.serial.as_deref().filter(|s| !s.is_empty()) {
+            // The name only: the serial number stays out of the output.
+            assert!(!name.contains(serial), "the name {name:?} holds the serial");
+        }
+    }
+
+    pub fn the_space_has_a_capacity_and_free_bytes_within_it(w: &WatchUnderTest) {
+        let mut session = w.open();
+
+        let space = session.space(&Stop::new()).unwrap();
+
+        assert!(space.capacity > 0, "{space:?}");
+        assert!(space.free <= space.capacity, "{space:?}");
+    }
+
+    pub fn the_garmin_folder_is_never_listed_or_deleted(w: &WatchUnderTest) {
+        let mut session = w.open();
+        let garmin = top_folder(session.as_mut(), "GARMIN");
+
+        let listed = session.list(garmin, &Stop::new());
+        let deleted = session.delete(garmin, &Stop::new());
+
+        assert!(
+            matches!(listed, Err(WatchError::Refused(_))),
+            "listed: {:?}",
+            listed.map(|l| l.len())
+        );
+        assert!(
+            matches!(deleted, Err(WatchError::Refused(_))),
+            "{deleted:?}"
+        );
+    }
+
+    pub fn a_send_stopped_part_way_leaves_nothing_and_the_session_goes_on(w: &WatchUnderTest) {
+        let mut session = w.open();
+        let podcasts = top_folder(session.as_mut(), "Podcasts");
+        let name = unique_name("mp3");
+        let audio = mp3(3 * 1024 * 1024);
+        let size = audio.len();
+        let stop = Stop::new();
+        let mut data = StopAfter {
+            data: audio,
+            at: 0,
+            stop_at: 1024 * 1024,
+            stop: stop.clone(),
+        };
+
+        let sent = session.send(podcasts, &name, size as u64, &mut data, &stop);
+
+        assert_eq!(sent, Err(WatchError::Stopped));
+        let listed = session.list(podcasts, &Stop::new()).unwrap();
+        assert!(
+            listed.iter().all(|o| o.name != name),
+            "left on the watch: {:?}",
+            listed.iter().find(|o| o.name == name)
+        );
+    }
+
+    pub fn a_stopped_operation_does_not_start(w: &WatchUnderTest) {
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        let name = unique_name("mp3");
+        let stop = Stop::new();
+        stop.stop();
+
+        let sent = session.send(music, &name, 10, &mut &data(10)[..], &stop);
+        let listed = session.list(music, &stop);
+
+        assert_eq!(sent, Err(WatchError::Stopped));
+        assert_eq!(listed.err(), Some(WatchError::Stopped));
+        let listed = session.list(music, &Stop::new()).unwrap();
+        assert!(listed.iter().all(|o| o.name != name), "sent anyway");
+    }
+
+    /// Test data that pulls a stop once `stop_at` bytes are read.
+    struct StopAfter {
+        data: Vec<u8>,
+        at: usize,
+        stop_at: usize,
+        stop: Stop,
+    }
+
+    impl std::io::Read for StopAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.data.len() - self.at);
+            buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            if self.at >= self.stop_at {
+                self.stop.stop();
+            }
+            Ok(n)
+        }
     }
 }
 
@@ -501,31 +683,173 @@ mod simulated_watch {
     }
 }
 
-/// Runs each contract test against a fresh watch from `$get`.
-macro_rules! contract_suite {
-    ($module:ident, $get:expr, [$($test:ident),* $(,)?]) => {
+/// The real watch's MTP code over mtp-rs's virtual device, for what only a
+/// fake device can show.
+mod mtp_virtual_only {
+    use super::*;
+    use common::watch::virtual_mtp_with;
+    use garmin_music_manager::watch::mtp::MtpWatch;
+    use garmin_music_manager::watch::{Limits, Watch};
+    use std::time::{Duration, Instant};
+
+    fn failing_to_open(error: fn() -> mtp_rs::Error) -> MtpWatch {
+        MtpWatch::opening_with(move |_| Box::pin(async move { Err(error()) }))
+    }
+
+    #[test]
+    fn no_device_is_no_watch_and_the_next_look_says_so_again() {
+        let watch = failing_to_open(|| mtp_rs::Error::NoDevice);
+
+        assert_eq!(
+            watch.open(Limits::default()).err(),
+            Some(WatchError::NoWatch)
+        );
+        assert_eq!(
+            watch.open(Limits::default()).err(),
+            Some(WatchError::NoWatch)
+        );
+    }
+
+    #[test]
+    fn a_device_gone_while_opening_is_no_watch() {
+        let watch = failing_to_open(|| mtp_rs::Error::Disconnected);
+
+        assert_eq!(
+            watch.open(Limits::default()).err(),
+            Some(WatchError::NoWatch)
+        );
+    }
+
+    #[test]
+    fn a_device_held_exclusively_is_held_elsewhere() {
+        let watch = failing_to_open(|| mtp_rs::Error::ExclusiveAccess);
+
+        assert_eq!(
+            watch.open(Limits::default()).err(),
+            Some(WatchError::HeldElsewhere)
+        );
+    }
+
+    #[test]
+    fn a_file_the_watch_will_not_describe_is_not_found() {
+        // The real watch answers GeneralError for a handle it does not know.
+        let serial = format!("{}-undescribed", common::watch::VIRTUAL_SERIAL);
+        let w = virtual_mtp_with(|c| c.serial = serial.clone());
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        let handle = session
+            .send(music, "song.mp3", 100, &mut &data(100)[..], &Stop::new())
+            .unwrap();
+        let object = mtp_rs::ObjectHandle(u64::from(handle.0));
+        assert!(mtp_rs::virtual_device::force_object_info_error(
+            &serial, object, None
+        ));
+
+        let read = session.read(handle, &mut Vec::new(), &Stop::new());
+        let deleted = session.delete(handle, &Stop::new());
+
+        assert_eq!(read, Err(WatchError::Refused(Refusal::NotFound)));
+        assert_eq!(deleted, Err(WatchError::Refused(Refusal::NotFound)));
+    }
+
+    #[test]
+    fn a_watch_that_takes_every_byte_but_never_answers_is_not_answering() {
+        let mut w = virtual_mtp_with(|c| c.send_object_answer_delay = Duration::from_secs(10));
+        w.limits.no_progress = Duration::from_millis(300);
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        let start = Instant::now();
+
+        let sent = session.send(music, "late.mp3", 1000, &mut &data(1000)[..], &Stop::new());
+
+        assert_eq!(sent, Err(WatchError::NotAnswering));
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(300),
+            "gave up early: {took:?}"
+        );
+        assert!(took < Duration::from_secs(5), "waited too long: {took:?}");
+    }
+}
+
+/// What only the real watch can show: the OS lets one holder claim it.
+mod real_watch_only {
+    use super::*;
+    use garmin_music_manager::watch::Watch;
+    use garmin_music_manager::watch::mtp::MtpWatch;
+
+    #[test]
+    fn a_second_program_cannot_open_the_watch_until_the_first_session_is_dropped() {
+        let Some(w) = common::watch::real_watch(
+            "a_second_program_cannot_open_the_watch_until_the_first_session_is_dropped",
+        ) else {
+            return;
+        };
+        // A second adapter knows nothing of the first: only the OS refuses.
+        let other = MtpWatch::new();
+        let first = w.open();
+
+        assert_eq!(other.open(w.limits).err(), Some(WatchError::HeldElsewhere));
+
+        drop(first);
+        let mut second = other
+            .open(w.limits)
+            .unwrap_or_else(|e| panic!("cannot open after the drop: {e}"));
+        assert!(second.space(&Stop::new()).is_ok());
+    }
+}
+
+/// Runs each test in `$suite` against a fresh watch from `$get`, which
+/// gives `None` when that watch is not there to test.
+macro_rules! suite {
+    ($module:ident, $suite:ident, $get:path, [$($test:ident),* $(,)?]) => {
         mod $module {
             $(
                 #[test]
                 fn $test() {
-                    super::contract::$test(&$get);
+                    if let Some(w) = $get(stringify!($test)) {
+                        super::$suite::$test(&w);
+                    }
                 }
             )*
         }
     };
 }
 
-contract_suite!(
-    simulated,
-    crate::common::watch::simulated(),
-    [
-        the_top_holds_the_music_podcasts_and_audiobooks_folders,
-        a_sent_file_is_listed_in_its_folder_with_its_size,
-        a_send_onto_an_existing_name_is_refused_and_the_file_stays,
-        a_sent_file_reads_back_byte_for_byte,
-        a_deleted_file_is_gone,
-        a_folder_made_by_name_holds_files_and_is_deleted_only_when_empty,
-        a_name_that_is_a_path_or_empty_is_refused,
-        a_send_bigger_than_the_free_space_is_refused_and_leaves_nothing,
-    ]
-);
+/// The contract suite, against every watch.
+macro_rules! contract_suites {
+    ([$($test:ident),* $(,)?]) => {
+        suite!(simulated, contract, crate::common::watch::simulated_for, [$($test),*]);
+        suite!(mtp_virtual, contract, crate::common::watch::virtual_mtp_for, [$($test),*]);
+        suite!(real_watch, contract, crate::common::watch::real_watch, [$($test),*]);
+    };
+}
+
+/// The MTP code's own suite, against the virtual device and the real watch.
+macro_rules! mtp_suites {
+    ([$($test:ident),* $(,)?]) => {
+        suite!(mtp_virtual_more, mtp_contract, crate::common::watch::virtual_mtp_for, [$($test),*]);
+        suite!(real_watch_more, mtp_contract, crate::common::watch::real_watch, [$($test),*]);
+    };
+}
+
+contract_suites!([
+    the_top_holds_the_music_podcasts_and_audiobooks_folders,
+    a_sent_file_is_listed_in_its_folder_with_its_size,
+    a_send_onto_an_existing_name_is_refused_and_the_file_stays,
+    a_sent_file_reads_back_byte_for_byte,
+    a_deleted_file_is_gone,
+    a_folder_made_by_name_holds_files_and_is_deleted_only_when_empty,
+    a_name_that_is_a_path_or_empty_is_refused,
+    a_send_bigger_than_the_free_space_is_refused_and_leaves_nothing,
+    a_name_in_another_case_is_the_same_name,
+]);
+
+mtp_suites!([
+    while_a_session_lives_the_watch_cannot_be_opened_again_and_a_drop_lets_go,
+    the_name_is_the_model_and_never_the_serial_number,
+    the_space_has_a_capacity_and_free_bytes_within_it,
+    the_garmin_folder_is_never_listed_or_deleted,
+    a_send_stopped_part_way_leaves_nothing_and_the_session_goes_on,
+    a_stopped_operation_does_not_start,
+]);

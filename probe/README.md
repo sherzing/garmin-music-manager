@@ -13,6 +13,12 @@ workspace, outside `make check`, not part of the product.
 - **Deletes only names that start with `gmm-probe-<timestamp>-`.** `delete-test` checks the name you
   type before it connects, and again on the name the watch reports for the object right before
   `DeleteObject`. Anything else is refused with exit code 2. Folders are never deleted.
+- **One exception, `stuck-test-folders --delete`:** it removes what the app's own test suite
+  left behind and the watch can no longer list: folders named `gmm-test-*` directly in `Music/`,
+  `Podcasts/` or `Audiobooks/` with what is in them, and objects in those folders that the watch
+  lists by handle but cannot describe. Such an object has no name to check, so it goes only
+  when its handle is above `--made-after <handle>`: the highest handle known from before the
+  test run. Without `--delete` the command only looks.
 - **`GARMIN/GarminDevice.xml`** (serial number, unlock codes) is read only by `media-folders`,
   into memory. Only the `MEDIA_*` entries (path, extension, direction) are kept and printed;
   the rest is dropped. It is never written to disk or printed. No other command reads any file's
@@ -51,6 +57,12 @@ research.md "Needs the real device".
 | 10 | `gmm-probe write-test --size-mb 100`, then `--size-mb 1024` | Data phase, answer after last byte, MiB/s. Delete each afterwards with `delete-test`. | 14 |
 | 11 | Unplug. Play one track to the end and half a podcast or audiobook. Replug. `gmm-probe snapshot --label after`, then `gmm-probe diff probe/out/snapshot-…-before.json probe/out/snapshot-…-after.json` | Any `<== play state` line, any changed date or size. Handles can renumber between sessions; that alone means nothing. | 8 |
 | 12 | Optional, last: `gmm-probe overwrite-test --yes-burn-a-name`, and/or with `--after-delete` | How many objects with that name after the second send, and their sizes (5 s = v1, 9 s = v2). Unplug: does the title show, which length? Replug: `tree`. | 9 |
+
+If the app's test suite was run against the watch (`GMM_REAL_WATCH=1`) and something of it
+stayed behind, `gmm-probe stuck-test-folders` shows it. On the tactix 8, a file sent under an
+audio name whose bytes are not audio became an object without a description that the watch
+refuses to delete, and a folder holding one could no longer be listed; `DeleteObject` on the
+folder itself worked.
 
 Not covered by the probe: check 6 (playlists), 12 on a second distro, 13 fully (watch the screen
 yourself), 15 (libmtp's device table; this probe does not use libmtp), 16 (limits), 17 (macOS).

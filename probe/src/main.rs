@@ -10,6 +10,7 @@ mod look;
 mod names;
 mod props;
 mod snapshot;
+mod stuck;
 mod transfer;
 mod watch;
 mod writes;
@@ -102,6 +103,24 @@ enum Cmd {
     },
     /// Compare two snapshots.
     Diff { before: PathBuf, after: PathBuf },
+    /// Look at what the app's test suite left in the audio folders and the watch cannot list:
+    /// gmm-test-* folders and objects without a description. With --delete remove exactly those.
+    StuckTestFolders {
+        #[arg(long)]
+        delete: bool,
+        /// Objects without a description are deleted only above this handle (the highest
+        /// handle known from before the test run), e.g. 0x1000076.
+        #[arg(long, value_parser = parse_handle)]
+        made_after: Option<u32>,
+    },
+}
+
+/// A handle as a number, decimal or 0x-prefixed hex.
+fn parse_handle(text: &str) -> Result<u32, std::num::ParseIntError> {
+    match text.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => text.parse(),
+    }
 }
 
 #[tokio::main]
@@ -143,6 +162,9 @@ async fn main() -> ExitCode {
             .await
             .map(|_| ()),
         Cmd::Diff { before, after } => snapshot::diff(before, after),
+        Cmd::StuckTestFolders { delete, made_after } => {
+            stuck::run(&opts, *delete, *made_after).await
+        }
     };
     println!("  [{:>10}] total", watch::secs(started.elapsed()));
     match result {

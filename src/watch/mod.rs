@@ -12,8 +12,9 @@
 //! progress for [`Limits::no_progress`], and ends early with
 //! [`WatchError::Stopped`] when its [`Stop`] is pulled from another thread.
 //!
-//! Two things implement the port: [`simulated::SimulatedWatch`] for tests and
-//! development, and later an MTP implementation for the real watch.
+//! Three things implement the port: [`mtp::MtpWatch`] for the real watch over
+//! USB, [`simulated::SimulatedWatch`] for tests and development, and
+//! [`NoWatch`] for tests that need no watch.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -26,6 +27,7 @@ use serde::Serialize;
 use crate::library::Kind;
 
 pub(crate) mod keeper;
+pub mod mtp;
 pub mod simulated;
 
 /// A way to reach a watch.
@@ -319,8 +321,7 @@ pub(crate) fn check_name(name: &str) -> Result<(), WatchError> {
     }
 }
 
-/// No watch at all: every open says [`WatchError::NoWatch`]. The program uses
-/// this until the real watch is built in.
+/// No watch at all: every open says [`WatchError::NoWatch`].
 pub struct NoWatch;
 
 impl Watch for NoWatch {

@@ -16,14 +16,18 @@ axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 gethostname = "1.1.0"
 lofty = { version = "0.26.0", default-features = false }
+mtp-rs = "0.41.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 toml = "1.2.3"
 
 [dev-dependencies]
 chromiumoxide = "0.9.1"
 futures-util = "0.3.34"
+# The folder-backed fake MTP device, so the tests reach the real watch's code
+# path without a watch.
+mtp-rs = { version = "0.41.1", features = ["virtual-device"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["io-util", "time"] }
 tower = { version = "0.5.3", features = ["util"] }

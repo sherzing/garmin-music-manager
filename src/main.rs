@@ -5,8 +5,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use garmin_music_manager::App;
+use garmin_music_manager::watch::Watch;
+use garmin_music_manager::watch::mtp::MtpWatch;
 use garmin_music_manager::watch::simulated::SimulatedWatch;
-use garmin_music_manager::watch::{NoWatch, Watch};
 
 #[derive(Parser)]
 #[command(
@@ -26,8 +27,10 @@ enum Command {
         /// The config file [default: ~/.config/garmin-music-manager/config.toml]
         #[arg(long, env = "GMM_CONFIG")]
         config: Option<PathBuf>,
-        /// Use a simulated watch kept in this folder instead of a real one,
-        /// for development and tests. Makes the folder if needed.
+        /// Use a simulated watch kept in this folder instead of the Garmin
+        /// watch on USB, for development and tests. Makes the folder if
+        /// needed. Without it, the app looks for the watch plugged in over
+        /// USB in MTP mode.
         #[arg(long, value_name = "FOLDER")]
         simulated_watch: Option<PathBuf>,
     },
@@ -49,9 +52,11 @@ async fn serve(config: Option<PathBuf>, simulated_watch: Option<PathBuf>) -> Exi
         eprintln!("gmm: no home folder is set. Name the config file with --config or GMM_CONFIG.");
         return ExitCode::FAILURE;
     };
-    // No real watch yet (bead .11): without a simulated one there is no watch.
     let watch: Box<dyn Watch> = match simulated_watch {
-        None => Box::new(NoWatch),
+        None => {
+            eprintln!("gmm: looking for the Garmin watch on USB (MTP mode)");
+            Box::new(MtpWatch::new())
+        }
         Some(folder) => match SimulatedWatch::new(&folder) {
             Ok(watch) => {
                 eprintln!(

@@ -1,11 +1,18 @@
-//! Watches for the tests: the simulated watch in a temp folder, and the
-//! things a contract test needs to know about the watch it runs against.
+//! Watches for the tests: the simulated watch in a temp folder, the real
+//! watch's code over mtp-rs's virtual MTP device, the real watch itself when
+//! `GMM_REAL_WATCH=1` says one is plugged in, and the things a contract test
+//! needs to know about the watch it runs against.
 
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use garmin_music_manager::watch::mtp::MtpWatch;
 use garmin_music_manager::watch::simulated::SimulatedWatch;
 use garmin_music_manager::watch::{Handle, Limits, Session, Stop, Watch};
+use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
 
 /// A watch to run the contract suite against.
 pub struct WatchUnderTest {
@@ -13,11 +20,28 @@ pub struct WatchUnderTest {
     pub limits: Limits,
     /// The switches, when the watch is simulated.
     pub simulated: Option<SimulatedWatch>,
+    /// The serial number the watch reports over USB, so a test can check
+    /// that it shows up nowhere. Never printed.
+    pub serial: Option<String>,
+    /// Whether this is the real watch: a test that fails part-way leaves
+    /// its `gmm-test-*` files there, so they are removed on the way out.
+    real: bool,
     _folder: Option<tempfile::TempDir>,
+    /// Held while a test runs against the real watch: only one program, and
+    /// one session in it, can hold the watch.
+    _one_at_a_time: Option<MutexGuard<'static, ()>>,
 }
 
 /// The no-progress limit the tests use for the simulated watch.
 pub const TEST_LIMIT: Duration = Duration::from_millis(200);
+
+/// The no-progress limit for the virtual MTP device: it answers at once, but
+/// it speaks the whole protocol, so it gets more room than the simulated
+/// watch on a busy test machine.
+pub const VIRTUAL_LIMIT: Duration = Duration::from_secs(5);
+
+/// The serial number the virtual MTP device reports.
+pub const VIRTUAL_SERIAL: &str = "VIRTUAL-SERIAL-NOT-A-REAL-ONE";
 
 /// A fresh simulated watch in its own temp folder, with `capacity` bytes.
 pub fn simulated_with_capacity(capacity: u64) -> WatchUnderTest {
@@ -29,12 +53,110 @@ pub fn simulated_with_capacity(capacity: u64) -> WatchUnderTest {
             no_progress: TEST_LIMIT,
         },
         simulated: Some(simulated),
+        serial: None,
+        real: false,
         _folder: Some(folder),
+        _one_at_a_time: None,
     }
 }
 
 pub fn simulated() -> WatchUnderTest {
     simulated_with_capacity(10_000_000)
+}
+
+/// A fresh virtual MTP device in its own temp folder, laid out like the
+/// watch, reached through the real watch's adapter.
+pub fn virtual_mtp() -> WatchUnderTest {
+    virtual_mtp_with(|_| {})
+}
+
+/// Like [`virtual_mtp`], with `change` made to the device's configuration.
+pub fn virtual_mtp_with(change: impl FnOnce(&mut VirtualDeviceConfig)) -> WatchUnderTest {
+    let folder = tempfile::tempdir().unwrap();
+    for name in ["Music", "Podcasts", "Audiobooks", "GARMIN"] {
+        std::fs::create_dir_all(folder.path().join(name)).unwrap();
+    }
+    std::fs::write(
+        folder.path().join("GARMIN").join("GarminDevice.xml"),
+        SimulatedWatch::IDENTITY_SENTINEL,
+    )
+    .unwrap();
+    let mut config = VirtualDeviceConfig {
+        manufacturer: "Garmin".into(),
+        model: "Virtual watch".into(),
+        serial: VIRTUAL_SERIAL.into(),
+        storages: vec![VirtualStorageConfig {
+            description: "Internal Storage".into(),
+            capacity: 64 * 1024 * 1024,
+            backing_dir: folder.path().to_path_buf(),
+            read_only: false,
+        }],
+        // Like the watch: no Android extensions, so a stopped send is ended
+        // the way a camera or the watch ends it.
+        android: false,
+        supports_edit_objects: false,
+        event_poll_interval: Duration::ZERO,
+        watch_backing_dirs: false,
+        ..Default::default()
+    };
+    change(&mut config);
+    let watch =
+        MtpWatch::opening_with(move |builder| Box::pin(builder.open_virtual(config.clone())));
+    WatchUnderTest {
+        watch: Box::new(watch),
+        limits: Limits {
+            no_progress: VIRTUAL_LIMIT,
+        },
+        simulated: None,
+        serial: Some(VIRTUAL_SERIAL.into()),
+        real: false,
+        _folder: Some(folder),
+        _one_at_a_time: None,
+    }
+}
+
+/// The real watch over USB when `GMM_REAL_WATCH=1`. Otherwise says on the
+/// terminal (past the test harness's capture) that `test` did not run, and
+/// gives `None`. Tests on the real watch take turns.
+pub fn real_watch(test: &str) -> Option<WatchUnderTest> {
+    if std::env::var("GMM_REAL_WATCH").as_deref() != Ok("1") {
+        let _ = writeln!(
+            std::io::stderr(),
+            "NOT RUN on the real watch: {test} (set GMM_REAL_WATCH=1 with the watch plugged in)"
+        );
+        return None;
+    }
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(WatchUnderTest {
+        watch: Box::new(MtpWatch::new()),
+        limits: Limits::default(),
+        simulated: None,
+        serial: real_serial(),
+        real: true,
+        _folder: None,
+        _one_at_a_time: Some(turn),
+    })
+}
+
+/// The serial number of the Garmin MTP device on USB, as its descriptor
+/// gives it.
+fn real_serial() -> Option<String> {
+    mtp_rs::MtpDevice::list_devices()
+        .ok()?
+        .into_iter()
+        .find(|d| d.vendor_id == 0x091e)
+        .and_then(|d| d.serial_number)
+}
+
+/// A contract suite's way to get a watch for one test: `None` when that
+/// watch is not there to test.
+pub fn simulated_for(_test: &str) -> Option<WatchUnderTest> {
+    Some(simulated())
+}
+
+pub fn virtual_mtp_for(_test: &str) -> Option<WatchUnderTest> {
+    Some(virtual_mtp())
 }
 
 impl WatchUnderTest {
@@ -64,6 +186,48 @@ impl WatchUnderTest {
     }
 }
 
+impl Drop for WatchUnderTest {
+    /// After a test on the real watch failed part-way, removes what this run
+    /// made there: objects named by [`unique_name`] in this process, in the
+    /// three audio folders, with what is in them. Nothing else is touched.
+    fn drop(&mut self) {
+        if !self.real || !std::thread::panicking() {
+            return;
+        }
+        let Ok(mut session) = self.watch.open(self.limits) else {
+            return;
+        };
+        let ours = NAMES_MADE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default();
+        let stop = Stop::new();
+        let Ok(top) = session.list(Handle::TOP, &stop) else {
+            return;
+        };
+        for folder in top
+            .iter()
+            .filter(|o| o.is_folder && ["Music", "Podcasts", "Audiobooks"].contains(&&*o.name))
+        {
+            let Ok(listed) = session.list(folder.handle, &stop) else {
+                continue;
+            };
+            for object in listed.iter().filter(|o| ours.contains(&o.name)) {
+                if object.is_folder {
+                    for inside in session.list(object.handle, &stop).unwrap_or_default() {
+                        let _ = session.delete(inside.handle, &stop);
+                    }
+                }
+                let _ = session.delete(object.handle, &stop);
+            }
+        }
+    }
+}
+
+/// The names [`unique_name`] gave out in this process.
+static NAMES_MADE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
 /// The handle of the folder `name` at the top of the watch.
 pub fn top_folder(session: &mut dyn Session, name: &str) -> Handle {
     session
@@ -84,7 +248,35 @@ pub fn unique_name(extension: &str) -> String {
         .unwrap()
         .as_nanos();
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("gmm-test-{nanos}-{n}.{extension}")
+    let name = format!("gmm-test-{nanos}-{n}.{extension}");
+    NAMES_MADE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashSet::new)
+        .insert(name.clone());
+    name
+}
+
+/// An MP3 of at least `n` bytes: the fixture `morning.mp3` with its audio
+/// frames repeated, one stream under one tag. The real watch reads every
+/// file it is sent under an audio name; bytes that are not audio it drops,
+/// or keeps as an object it then cannot describe. The app only ever sends
+/// audio.
+pub fn mp3(n: usize) -> Vec<u8> {
+    let file = std::fs::read(super::fixture("morning.mp3")).unwrap();
+    assert_eq!(&file[..3], b"ID3", "morning.mp3 starts with an ID3v2 tag");
+    let tag = 10
+        + file[6..10]
+            .iter()
+            .fold(0usize, |size, &b| (size << 7) | usize::from(b & 0x7f));
+    let (head, frames) = file.split_at(tag);
+    let copies = n.saturating_sub(head.len()).div_ceil(frames.len()).max(1);
+    [head, &frames.repeat(copies)].concat()
+}
+
+/// A small M4B audiobook.
+pub fn m4b() -> Vec<u8> {
+    std::fs::read(super::fixture("book.m4b")).unwrap()
 }
 
 /// `n` bytes of test data, not all the same.
