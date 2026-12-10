@@ -16,7 +16,7 @@ Terms are in [the glossary](../../product/glossary.md).
 ### Watch
 
 - **W1** With the watch plugged in and in MTP mode, the app shows its name, used and free space, and the number of audio files within 20 s of the first connect and 5 s after that. Free space is within 1 % of the watch's own storage screen.
-- **W2** It lists every audio file in the watch's music, podcast and audiobook folders by kind, including files this tool did not copy. Those show as "not in the library".
+- **W2** It lists every audio file in the watch's music, podcast and audiobook folders by kind, including files this tool did not copy. Those show as "not in the library". A folder the watch refuses to list is left out and named in one line ("1 folder on the watch could not be read: Music/<name>"); everything else is shown and can be copied to.
 - **W3** No watch: the app says so in one line and names the two things to check (data cable, USB Mode = MTP). The library stays usable; Copy is off. A watch plugged in later appears within 5 s without a reload.
 - **W4** Another program holds the watch: the app says so and offers Retry. No watch operation waits more than 30 s without progress; it is ended with a message.
 - **W5** Unplugging at any time shows "no watch" within 5 s. The app keeps running.
@@ -47,9 +47,10 @@ Terms are in [the glossary](../../product/glossary.md).
 
 ### Copy
 
-- **C1** I pick albums, tracks, episodes and books. The app shows the count, the size to copy, and the free space left afterwards.
+- **C1** I pick albums, tracks, episodes and books. The app shows the count, the size the copy takes on the watch, and the free space left afterwards. The watch stores in steps of 32 KiB, so each file counts rounded up to that.
 - **C2** Picks that do not fit: Copy is off and the app says by how much. Nothing is copied.
 - **C3** Files the watch cannot play (FLAC, WMA, OGG, Opus, ALAC) are converted during the copy. Tags and cover art are kept. The originals are not touched and no temporary file is left behind. A file that cannot be converted fails alone with a reason I can read (for example "the file has no audio in it"), and the rest still copies.
+- **C3a** Only real audio is sent. A file that is sent as it is must read as audio of the kind its name says (not empty, the right kind of file, readable start to the audio); one that does not fails alone with "the file does not read as audio; it was not sent", Retry does not send it either, and the rest still copies. On the real watch such a file stays behind as an object that can be neither listed nor deleted.
 - **C4** Each file lands in the watch folder for its kind and is tagged so the watch files it under that kind ⟨probe⟩. Names are made safe for the watch.
 - **C5** Nothing on the watch is ever overwritten. Copying the same pick twice copies nothing the second time and says "already on the watch".
 - **C6** Every file is checked on the watch after it is sent. A file that is missing or the wrong size is cleaned up and reported as failed.

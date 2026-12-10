@@ -32,7 +32,7 @@ pub struct WatchNow {
 pub fn look(session: &mut dyn Session, stop: &Stop) -> Result<WatchNow, WatchError> {
     Ok(WatchNow {
         space: session.space(stop)?,
-        files: audio_files(session, stop)?,
+        files: audio_files(session, stop)?.files,
     })
 }
 
@@ -68,6 +68,16 @@ pub struct Tools {
 /// The number of audio files above which the watch may not list them all
 /// (spec C10, to be confirmed by the probe).
 pub const FILE_LIMIT: usize = 500;
+
+/// The step in which the watch's free space goes down: each file takes a
+/// whole number of these (found by the probe: a file of 81,379 bytes took
+/// 98,304).
+pub const WATCH_STEP: u64 = 32 * 1024;
+
+/// The space a file of `size` bytes takes on the watch.
+fn on_watch_size(size: u64) -> u64 {
+    size.div_ceil(WATCH_STEP) * WATCH_STEP
+}
 
 /// What the copy does with one library file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -123,7 +133,8 @@ pub struct Plan {
     pub files: usize,
     /// Of those, the files converted first.
     pub converting: usize,
-    /// Bytes to copy.
+    /// Bytes the copy takes on the watch: each file rounded up to
+    /// [`WATCH_STEP`]. The sizes of the files themselves are in `items`.
     pub bytes: u64,
     /// Whether `bytes` holds estimates: the sizes of files to convert.
     pub estimated: bool,
@@ -313,7 +324,10 @@ pub fn plan(
     let count = |action: Action| all_files().filter(|f| f.action == action).count();
     let sent = |f: &&PlannedFile| matches!(f.action, Action::Copy | Action::Convert);
     let files = all_files().filter(sent).count();
-    let bytes: u64 = all_files().filter(sent).map(|f| f.size).sum();
+    let bytes: u64 = all_files()
+        .filter(sent)
+        .map(|f| on_watch_size(f.size))
+        .sum();
     let free = now.space.free;
     let fits = bytes <= free;
     let short_by = bytes.saturating_sub(free);
@@ -501,6 +515,10 @@ impl Report {
 
 /// Why a file that needs converting was not copied.
 const NO_FFMPEG: &str = "needs converting, and ffmpeg was not found";
+
+/// Why a file that would be sent as it is was not sent: its bytes are not
+/// audio of the kind its name says.
+const NOT_AUDIO: &str = "the file does not read as audio; it was not sent";
 
 /// The line that tells to unplug the watch (spec C9).
 pub const UNPLUG: &str = "Unplug the watch so it can index the new files.";
@@ -886,6 +904,12 @@ impl Copier<'_> {
                 temp: Some(temp),
             });
         }
+        // Sent as it is: on the real watch a file under an audio name whose
+        // bytes are not audio is kept as an object nobody can list or
+        // delete, so it is never sent.
+        if !crate::library::tags::reads_as_audio(&planned.path, &planned.format) {
+            return Err(Failure::file(NOT_AUDIO));
+        }
         let Some(genre) = genre else {
             return Ok(as_it_is(None));
         };
@@ -1151,7 +1175,14 @@ fn start(report: &mut Report, plan: &Plan) {
         totals: Totals {
             files: plan.files,
             files_done: 0,
-            bytes: plan.bytes,
+            // The files' own sizes, which the sends count up to.
+            bytes: plan
+                .items
+                .iter()
+                .flat_map(|i| &i.files)
+                .filter(|f| matches!(f.action, Action::Copy | Action::Convert))
+                .map(|f| f.size)
+                .sum(),
             bytes_done: 0,
         },
         ..Report::default()

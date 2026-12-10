@@ -277,20 +277,39 @@ fn kind_of_top_folder(name: &str) -> Option<Kind> {
     }
 }
 
+/// What a walk of the watch's audio folders found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioFiles {
+    /// The audio files, by path.
+    pub files: Vec<WatchFile>,
+    /// The folders the watch refused to list, by path from the top (such as
+    /// `Music/Band`), sorted. What is in them is not in `files`.
+    pub unreadable_folders: Vec<String>,
+}
+
 /// Every audio file in the watch's music, podcast and audiobook folders and
-/// the folders below them, by path. Nothing else on the watch is read.
-pub(crate) fn audio_files(
-    session: &mut dyn Session,
-    stop: &Stop,
-) -> Result<Vec<WatchFile>, WatchError> {
+/// the folders below them, by path. Nothing else on the watch is read. A
+/// folder whose listing the watch refuses is skipped and named; when the
+/// watch is gone, stops answering or the walk is stopped, the walk ends with
+/// that error.
+pub fn audio_files(session: &mut dyn Session, stop: &Stop) -> Result<AudioFiles, WatchError> {
     let mut files = Vec::new();
+    let mut unreadable_folders = Vec::new();
     for top in session.list(Handle::TOP, stop)? {
         let Some(kind) = kind_of_top_folder(&top.name).filter(|_| top.is_folder) else {
             continue;
         };
         let mut folders = vec![(top.handle, top.name)];
         while let Some((folder, path)) = folders.pop() {
-            for object in session.list(folder, stop)? {
+            let listed = match session.list(folder, stop) {
+                Ok(listed) => listed,
+                Err(WatchError::Refused(_)) => {
+                    unreadable_folders.push(path);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for object in listed {
                 let object_path = format!("{path}/{}", object.name);
                 if object.is_folder {
                     folders.push((object.handle, object_path));
@@ -307,7 +326,11 @@ pub(crate) fn audio_files(
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
+    unreadable_folders.sort();
+    Ok(AudioFiles {
+        files,
+        unreadable_folders,
+    })
 }
 
 /// Refuses a name that is empty, `.` or `..`, or holds a path separator or

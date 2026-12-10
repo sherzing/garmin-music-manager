@@ -55,6 +55,35 @@ async fn the_watch_pane_shows_the_watchs_name_storage_and_its_files_by_kind() {
     ui.close().await;
 }
 
+/// A folder the watch cannot list: the pane shows everything else and one
+/// plain line naming the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_the_watch_cannot_list_is_named_in_one_line_and_the_rest_is_shown() {
+    let mut setup = Setup::default();
+    setup
+        .on_watch
+        .push(("Music/Broken/rain.mp3".into(), "rain.mp3"));
+    setup.prepare = Some(Box::new(|watch| watch.refuse_to_list("Music/Broken")));
+    let ui = Ui::open(setup).await;
+
+    ui.wait_for_text(
+        "#watch",
+        "1 folder on the watch could not be read: Music/Broken",
+    )
+    .await;
+
+    let watch = ui.text("#watch").await.to_lowercase();
+    assert!(watch.contains("music · 2"), "{watch}");
+    assert!(watch.contains("podcasts · 1"), "{watch}");
+    assert!(
+        row_text(&ui, "#watch", "Morning Song")
+            .await
+            .contains("fixture band")
+    );
+    assert_eq!(row_text(&ui, "#watch", "rain").await, "");
+    ui.close().await;
+}
+
 /// The text of every row of the library list, in order, in lower case.
 async fn list_rows(ui: &Ui) -> Vec<String> {
     ui.eval("[...document.querySelectorAll('#list .row')].map(r => r.innerText.toLowerCase())")
@@ -429,9 +458,9 @@ async fn picking_shows_the_count_the_size_and_the_free_space_after_the_copy_in_t
 
     pick(&ui, &["music:rain.mp3", "audiobook:Book"]).await;
 
-    // rain.mp3 is 1467 bytes, the book's file 3384: 4851 bytes. The watch
-    // has 32 GB with a few kB used.
-    ui.wait_for_text("#tray", "2 picked · 4.9 kB").await;
+    // rain.mp3 is 1467 bytes, the book's file 3384: each takes 32 KiB on
+    // the watch, 65,536 bytes. The watch has 32 GB with a few kB used.
+    ui.wait_for_text("#tray", "2 picked · 65.5 kB").await;
     ui.wait_for_text("#tray", "32.0 GB free after the copy.")
         .await;
     let copy_off: bool = ui
@@ -461,13 +490,13 @@ async fn picks_that_do_not_fit_leave_copy_off_and_the_tray_says_by_how_much() {
     wait_listed(&ui, "First Light").await;
     ui.wait_for_text("#watch", "Simulated watch").await;
 
-    // 1472 + 1472 + 1467 bytes.
+    // 1472 + 1472 + 1467 bytes, 32 KiB each on the watch: 98,304 bytes.
     pick(&ui, &["music:Band/First Light", "music:rain.mp3"]).await;
 
     ui.wait_for_text("#tray", "Does not fit: ").await;
     let tray = ui.text("#tray").await;
-    assert!(tray.contains("2 picked · 4.4 kB"), "{tray}");
-    assert!(tray.contains("too much. 4.4 kB to copy, "), "{tray}");
+    assert!(tray.contains("2 picked · 98.3 kB"), "{tray}");
+    assert!(tray.contains("too much. 98.3 kB to copy, "), "{tray}");
     assert!(copy_is_off(&ui).await, "{tray}");
     ui.close().await;
 }
@@ -657,8 +686,9 @@ async fn a_file_the_watch_cannot_play_shows_as_converting_and_arrives_as_mp3() {
     assert_eq!(label, "converts first");
     pick(&ui, &["music:Flac Album"]).await;
 
-    // 30 % of the FLAC file's 12068 bytes, rounded up: 3621 bytes.
-    ui.wait_for_text("#tray", "1 picked · about 3.6 kB").await;
+    // 30 % of the FLAC file's 12068 bytes, rounded up: 3621 bytes, which
+    // take 32 KiB on the watch.
+    ui.wait_for_text("#tray", "1 picked · about 32.8 kB").await;
     ui.wait_for_text("#tray", "Converted sizes are estimates.")
         .await;
     ui.click_button("#tray", "Copy to the watch").await;

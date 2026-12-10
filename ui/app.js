@@ -126,6 +126,15 @@ function storage(w, files) {
     <p class="note">${w.audio_files} of about 500 audio files · other is maps, apps and what streaming apps store</p>`;
 }
 
+/** One line naming the folders the watch refused to list; nothing when it
+ * listed them all. What is in them is not in the pane. */
+function unreadable(w) {
+  const folders = w.unreadable_folders || [];
+  if (!folders.length) return '';
+  const n = folders.length === 1 ? '1 folder' : `${folders.length} folders`;
+  return `<p class="msg warn"><strong>${n} on the watch could not be read: ${folders.map(esc).join(', ')}</strong></p>`;
+}
+
 function watchRow(f) {
   const by = f.kind === 'music' ? [f.artist, f.album] : [f.album || f.artist];
   const sub = by.filter(Boolean).map(esc).concat(f.in_library ? [] : ['not in the library']).join(' · ');
@@ -147,7 +156,7 @@ function renderWatch() {
   let html = watchHead(w);
   if (w.state === 'plugged_in') {
     const files = S.watchFiles && S.watchFiles.state === 'plugged_in' ? S.watchFiles : null;
-    html += storage(w, files);
+    html += storage(w, files) + unreadable(w);
     for (const kind of ['music', 'podcast', 'audiobook']) {
       const list = files ? files[kind] : [];
       const open = S.folds.has(kind) ? S.folds.get(kind) : list.length <= FOLD_OVER;

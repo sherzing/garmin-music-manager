@@ -56,6 +56,9 @@ struct Switches {
     /// Keep the watch's quirk: a send under a name that was deleted before
     /// is dropped silently. On by default.
     keep_reused_names: bool,
+    /// Folders whose listing is refused with a general error, by their path
+    /// from the top in lower case.
+    unlistable: HashSet<PathBuf>,
 }
 
 impl Switches {
@@ -180,6 +183,15 @@ impl SimulatedWatch {
     /// silently, as the real watch is reported to do. On by default.
     pub fn drop_reused_names(&self, on: bool) {
         self.switches(|s| s.keep_reused_names = !on);
+    }
+
+    /// Listing the folder at `folder` (from the top, `/` between folders,
+    /// in any case) is refused from now on with a general error, as the real
+    /// watch once refused one folder below `Music`. Everything else works.
+    pub fn refuse_to_list(&self, folder: &str) {
+        self.switches(|s| {
+            s.unlistable.insert(lower(Path::new(folder)));
+        });
     }
 
     /// Another program holds the watch (or lets go of it): opening fails
@@ -373,6 +385,9 @@ impl Session for SimulatedSession {
         let rel = state
             .path_of(folder)
             .ok_or(WatchError::Refused(Refusal::NotFound))?;
+        if state.switches.unlistable.contains(&lower(&rel)) {
+            return Err(WatchError::Refused(Refusal::Other("general error".into())));
+        }
         let entries = std::fs::read_dir(self.inner.folder.join(&rel))
             .map_err(|_| WatchError::Refused(Refusal::NotFound))?;
         let mut objects = Vec::new();

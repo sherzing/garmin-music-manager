@@ -44,9 +44,10 @@ async fn the_plan_gives_the_count_the_bytes_and_the_free_space_after_the_copy() 
 
     assert_eq!(code, 200, "{plan}");
     assert_eq!(plan["files"], 3);
-    assert_eq!(plan["bytes"], 4403);
+    // Three files of under 32 KiB, each taking 32 KiB on the watch.
+    assert_eq!(plan["bytes"], 98_304);
     assert_eq!(plan["free"], free);
-    assert_eq!(plan["free_after"], free - 4403);
+    assert_eq!(plan["free_after"], free - 98_304);
     assert_eq!(plan["fits"], true);
     assert_eq!(plan["warning"], serde_json::Value::Null);
     assert_eq!(plan["items"][0]["id"], "music:Band/First Light");
@@ -399,7 +400,8 @@ async fn the_plan_and_the_progress_show_a_file_being_converted() {
     let finished = wait_for_copy_end(&app).await;
 
     assert_eq!(code, 200, "{plan}");
-    // 30 % of the FLAC file's 12068 bytes, rounded up.
+    // 30 % of the FLAC file's 12068 bytes, rounded up, is 3621; it takes
+    // 32 KiB on the watch.
     assert_eq!(
         (
             &plan["files"],
@@ -407,7 +409,7 @@ async fn the_plan_and_the_progress_show_a_file_being_converted() {
             &plan["bytes"],
             &plan["estimated"]
         ),
-        (&json!(1), &json!(1), &json!(3621), &json!(true))
+        (&json!(1), &json!(1), &json!(32_768), &json!(true))
     );
     assert_eq!(plan["items"][0]["files"][0]["action"], "convert");
     assert_eq!(plan["items"][0]["files"][0]["estimated"], true);

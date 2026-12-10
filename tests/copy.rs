@@ -152,11 +152,12 @@ fn the_plan_counts_the_files_the_bytes_to_copy_and_the_free_space_left_afterward
 
     let plan = s.plan(&["music:Band/First Light", "podcast:Show/ep.mp3"]);
 
-    // 1472 + 1472 for the album's two tracks, 1459 for the episode.
+    // The album's two tracks (1472 bytes each) and the episode (1459
+    // bytes) take 32 KiB each on the watch.
     assert_eq!(plan.files, 3);
-    assert_eq!(plan.bytes, 4403);
+    assert_eq!(plan.bytes, 98_304);
     assert_eq!(plan.free, free);
-    assert_eq!(plan.free_after, free - 4403);
+    assert_eq!(plan.free_after, free - 98_304);
     assert!(plan.fits);
     assert_eq!(plan.short_by, 0);
     assert_eq!(plan.already_on_watch, 0);
@@ -186,8 +187,9 @@ fn picks_that_do_not_fit_say_by_how_much_and_a_copy_of_them_copies_nothing() {
     let report = s.copy(&["music:Band/First Light"]);
 
     assert!(!plan.fits);
-    assert_eq!(plan.bytes, 2944);
-    assert_eq!(plan.short_by, 2944 - free);
+    // Two tracks of 1472 bytes, 32 KiB each on the watch.
+    assert_eq!(plan.bytes, 65_536);
+    assert_eq!(plan.short_by, 65_536 - free);
     assert!(
         plan.message.starts_with("Does not fit: "),
         "{}",
@@ -197,6 +199,37 @@ fn picks_that_do_not_fit_say_by_how_much_and_a_copy_of_them_copies_nothing() {
     assert!(report.line.starts_with("Does not fit: "), "{}", report.line);
     assert_eq!(s.on_watch(), Vec::<String>::new());
     assert!(s.store.kept().copied().is_empty());
+}
+
+/// Found by the probe: the watch's free space goes down in steps of 32 KiB
+/// per file (a file of 81,379 bytes took 98,304). A pick that fits by its
+/// plain sizes but not by the space the watch gives it does not fit.
+#[test]
+fn the_fit_check_counts_each_file_rounded_up_to_32_kib_as_the_watch_takes_it() {
+    let s = setup_with_capacity(70_000);
+    let free = s.free();
+
+    let plan = s.plan(&["music:Band/First Light", "podcast:Show/ep.mp3"]);
+
+    // Three files of 1472, 1472 and 1459 bytes take 32,768 bytes each.
+    assert!(free > 4403 && free < 98_304, "free {free}");
+    assert_eq!(plan.bytes, 98_304);
+    assert!(!plan.fits);
+    assert_eq!(plan.short_by, 98_304 - free);
+    assert_eq!(plan.free_after, 0);
+    let sizes: Vec<u64> = plan
+        .items
+        .iter()
+        .flat_map(|i| &i.files)
+        .map(|f| f.size)
+        .collect();
+    assert_eq!(sizes, [1472, 1472, 1459]);
+
+    let one = s.plan(&["music:rain.mp3"]);
+
+    assert!(one.fits);
+    assert_eq!(one.bytes, 32_768);
+    assert_eq!(one.free_after, free - 32_768);
 }
 
 #[test]
@@ -341,7 +374,7 @@ fn without_ffmpeg_files_that_need_converting_are_marked_and_not_copied_while_the
 
     assert_eq!(
         (plan.files, plan.bytes, plan.needs_converting),
-        (2, 2944, 1)
+        (2, 65_536, 1)
     );
     let planned_flac = plan.items[0]
         .files
@@ -792,12 +825,13 @@ fn the_plan_counts_a_file_to_convert_with_an_estimated_size_and_says_it_is_an_es
     let plan = s.plan(&["music:Band/First Light", "music:Mixed"]);
 
     // FLAC: 30 % of 12068 bytes, rounded up, is 3621. Opus: 250 % of 1042
-    // bytes is 2605. Plus 1472 + 1472 for the two MP3 tracks.
+    // bytes is 2605. Plus 1472 + 1472 for the two MP3 tracks. On the watch
+    // each of the four takes 32 KiB.
     assert_eq!(plan.files, 4);
     assert_eq!(plan.converting, 2);
     assert_eq!(plan.needs_converting, 0);
-    assert_eq!(plan.bytes, 1472 + 1472 + 3621 + 2605);
-    assert_eq!(plan.free_after, free - 9170);
+    assert_eq!(plan.bytes, 4 * 32_768);
+    assert_eq!(plan.free_after, free - 4 * 32_768);
     assert!(plan.estimated);
     let flac = plan.items[0]
         .files
@@ -940,6 +974,106 @@ fn a_file_ffmpeg_cannot_convert_fails_with_the_reason_and_the_rest_still_copies(
     assert_eq!(s.temp_files(), Vec::<String>::new());
 }
 
+/// Found on the real watch: a file sent under an audio name whose bytes are
+/// not audio is kept there as an object nobody can list or delete. Such a
+/// file in the library fails alone and never reaches the watch, not on Retry
+/// either; the rest of the pick still copies.
+#[test]
+fn a_file_named_like_audio_that_does_not_read_as_audio_is_never_sent_and_the_rest_still_copies() {
+    let s = setup_with(10_000_000, |share| {
+        common::put_bytes(share, "Music/Broken/1 empty.mp3", b"");
+        common::put_text(
+            share,
+            "Music/Broken/2 text.mp3",
+            "not audio, only some text\n",
+        );
+        common::put_bytes(
+            share,
+            "Music/Broken/3 noise.mp3",
+            &common::noise(64 * 1024, 1),
+        );
+        common::put_bytes(
+            share,
+            "Music/Broken/4 noise.m4a",
+            &common::noise(64 * 1024, 2),
+        );
+        common::put(share, "Music/Broken/5 good.mp3", "untagged.mp3");
+        common::put_bytes(
+            share,
+            "Podcasts/Noise/noise.mp3",
+            &common::noise(64 * 1024, 3),
+        );
+    });
+    let picks = ["music:Broken", "podcast:Noise"];
+
+    let report = s.copy(&picks);
+    let again = s.copy(
+        &report
+            .failed_ids()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+
+    let not_audio = Some("the file does not read as audio; it was not sent");
+    let files: Vec<(&str, copy::Step, Option<&str>)> = report
+        .items
+        .iter()
+        .flat_map(|item| &item.files)
+        .map(|f| (f.title.as_str(), f.step, f.why.as_deref()))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("1 empty", copy::Step::Failed, not_audio),
+            ("2 text", copy::Step::Failed, not_audio),
+            ("3 noise", copy::Step::Failed, not_audio),
+            ("4 noise", copy::Step::Failed, not_audio),
+            ("5 good", copy::Step::Done, None),
+            ("noise", copy::Step::Failed, not_audio),
+        ]
+    );
+    assert_eq!(report.state, copy::RunState::Done);
+    assert_eq!(again.line, "0 of 2 copied.");
+    assert_eq!(s.on_watch(), ["Music/Broken/5 good.mp3"]);
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+/// A folder on the watch that the watch refuses to list does not stop the
+/// copy: the files meant for it fail with the watch's reason, the rest copy.
+#[test]
+fn a_pick_for_a_folder_the_watch_cannot_list_fails_with_the_watchs_reason_and_the_rest_copies() {
+    let s = setup();
+    s.watch
+        .put_foreign_fixture("Music/Fixture Band/old.mp3", "untagged.mp3");
+    s.watch.sim().refuse_to_list("Music/Fixture Band");
+
+    let report = s.copy(&["music:Band/First Light", "podcast:Show/ep.mp3"]);
+
+    let items: Vec<(&str, copy::Step, Option<&str>)> = report
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.step, i.why.as_deref()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (
+                "music:Band/First Light",
+                copy::Step::Failed,
+                Some("the watch refused: general error")
+            ),
+            ("podcast:Show/ep.mp3", copy::Step::Done, None),
+        ]
+    );
+    assert_eq!(report.state, copy::RunState::Done);
+    assert_eq!(report.line, "1 of 2 copied.");
+    assert_eq!(
+        s.on_watch(),
+        ["Music/Fixture Band/old.mp3", "Podcasts/Fixture Show/ep.mp3"]
+    );
+}
+
 /// Waits until `progress` shows what `wanted` looks for (10 s at most).
 fn wait_for(progress: &Progress, wanted: impl Fn(&Report) -> bool) -> Report {
     let start = std::time::Instant::now();
@@ -1024,20 +1158,35 @@ fn progress_shows_converting_and_a_cancel_while_converting_stops_after_that_file
 
 #[test]
 fn a_converted_file_that_turns_out_too_big_for_the_free_space_fails_alone() {
-    let s = setup_with(10_000_000, |share| {
+    let mut s = setup_with(10_000_000, |share| {
         common::put(share, "Music/Mixed/1.opus", "tagged.opus");
         common::put(share, "Music/Mixed/2.mp3", "untagged.mp3");
     });
-    // Leaves 5000 bytes free: the plan's estimate for the Opus file (2605
-    // bytes) fits, the real MP3 (about 8 kB) does not.
+    let gate = s.dir.path().join("gate");
+    let config = ConvertConfig {
+        ffmpeg: Some(common::gated_ffmpeg(s.dir.path(), &gate)),
+    };
+    s.tools.converter = Converter::find(&config);
+    let progress = Progress::new();
     let free = s.free();
-    s.watch
-        .put_foreign("GARMIN/filler.bin", &vec![0u8; (free - 5000) as usize]);
 
-    let plan = s.plan(&["music:Mixed"]);
-    let report = s.copy(&["music:Mixed"]);
+    // The copy's plan fits. While the Opus file is converted (nothing is
+    // sent yet, and the copy holds the watch) the watch fills up to 5000
+    // bytes free: the real MP3 (about 8 kB) then does not fit, the 1388
+    // bytes of 2.mp3 do.
+    let report = std::thread::scope(|scope| {
+        let copying = scope.spawn(|| s.copy_with(&["music:Mixed"], &progress));
+        wait_for(&progress, |r| {
+            r.items
+                .first()
+                .is_some_and(|i| i.step == copy::Step::Converting)
+        });
+        s.watch
+            .put_foreign("GARMIN/filler.bin", &vec![0u8; (free - 5000) as usize]);
+        std::fs::write(&gate, b"").unwrap();
+        copying.join().unwrap()
+    });
 
-    assert!(plan.fits);
     assert_eq!(report.state, copy::RunState::Done);
     let files: Vec<(copy::Step, String)> = report.items[0]
         .files

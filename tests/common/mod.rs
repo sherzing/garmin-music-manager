@@ -120,6 +120,28 @@ pub fn put_text(root: &Path, rel: &str, text: &str) -> PathBuf {
     target
 }
 
+/// Writes `bytes` at `root/rel`, making the folders on the way.
+pub fn put_bytes(root: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
+    let target = root.join(rel);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, bytes).unwrap();
+    target
+}
+
+/// `n` bytes that look random, the same for the same `seed` (xorshift), so
+/// a test that uses them gives the same result on every run.
+pub fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(6_364_136_223_846_793_005) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
 /// Sets a file's modification time to `secs` after the Unix epoch.
 pub fn set_modified(path: &Path, secs: u64) {
     let file = std::fs::File::options().write(true).open(path).unwrap();

@@ -8,7 +8,7 @@ mod common;
 
 use common::watch::{WatchUnderTest, data, m4b, mp3, top_folder, unique_name};
 use garmin_music_manager::watch::simulated::SimulatedWatch;
-use garmin_music_manager::watch::{Handle, ObjectTags, Refusal, Stop, WatchError};
+use garmin_music_manager::watch::{Handle, ObjectTags, Refusal, Stop, WatchError, audio_files};
 
 /// The contract every watch keeps. Each test uses only files and folders it
 /// makes itself, under names no run has used before, and removes them again,
@@ -393,6 +393,49 @@ mod simulated_watch {
                 artist: Some("Fixture Band".into()),
                 album: Some("First Light".into()),
             }
+        );
+    }
+
+    /// Found on the real watch: listing one folder below `Music` failed with
+    /// a general error, and that blanked everything else on the watch.
+    #[test]
+    fn a_folder_the_watch_cannot_list_is_skipped_and_named_and_the_rest_is_read() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/First Light/morning.mp3", "morning.mp3");
+        w.put_foreign_fixture("Music/Broken/rain.mp3", "rain.mp3");
+        w.put_foreign_fixture("Podcasts/Show/episode.mp3", "episode.mp3");
+        w.put_foreign_fixture("Audiobooks/Book/book.m4b", "book.m4b");
+        w.sim().refuse_to_list("Music/Broken");
+        w.sim().refuse_to_list("Podcasts");
+        let mut session = w.open();
+
+        let walked = audio_files(session.as_mut(), &Stop::new()).unwrap();
+
+        let paths: Vec<&str> = walked.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "Audiobooks/Book/book.m4b",
+                "Music/Band/First Light/morning.mp3"
+            ]
+        );
+        assert_eq!(walked.unreadable_folders, ["Music/Broken", "Podcasts"]);
+    }
+
+    #[test]
+    fn a_folder_the_watch_cannot_list_is_refused_with_a_general_error() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Broken/rain.mp3", "rain.mp3");
+        w.sim().refuse_to_list("music/broken");
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        let broken = session.list(music, &Stop::new()).unwrap()[0].handle;
+
+        let listed = session.list(broken, &Stop::new());
+
+        assert_eq!(
+            listed,
+            Err(WatchError::Refused(Refusal::Other("general error".into())))
         );
     }
 

@@ -22,6 +22,35 @@ pub(crate) fn audio_extension(path: &Path) -> Option<(String, bool)> {
     Some((extension, playable))
 }
 
+/// Whether the file at `path`, of `format` as the library gives it, reads as
+/// audio of that format: it is not empty, its bytes say the same kind of
+/// file as its name, and the tag library reads its audio properties without
+/// an error. For MP3 that means two frame headers that follow each other at
+/// the distance the first one gives (lofty's search for the first frame
+/// checks this), so random bytes with a chance frame sync do not pass. Only
+/// the formats the watch plays as they are can pass; no ffmpeg is needed.
+pub(crate) fn reads_as_audio(path: &Path, format: &str) -> bool {
+    use lofty::file::FileType;
+    let wanted = match format {
+        "mp3" => FileType::Mpeg,
+        "m4a" | "m4b" => FileType::Mp4,
+        "aac" => FileType::Aac,
+        "wav" => FileType::Wav,
+        _ => return false,
+    };
+    if std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
+        return false;
+    }
+    let options = ParseOptions::new().read_cover_art(false);
+    let Some(probe) = Probe::open(path)
+        .ok()
+        .and_then(|p| p.options(options).guess_file_type().ok())
+    else {
+        return false;
+    };
+    probe.file_type() == Some(wanted) && probe.read().is_ok()
+}
+
 /// What reading one file gives: its tags, its format and whether the watch
 /// can play it as it is.
 pub(crate) struct Read {

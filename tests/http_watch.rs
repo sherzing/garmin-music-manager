@@ -67,7 +67,7 @@ async fn a_plugged_in_watch_shows_its_name_used_and_free_space_and_its_audio_fil
         json!({
             "state": "plugged_in", "simulated": true, "name": "Simulated watch",
             "capacity": 1_000_000, "used": used, "free": 1_000_000 - used,
-            "audio_files": 3,
+            "audio_files": 3, "unreadable_folders": [],
         })
     );
 }
@@ -122,6 +122,33 @@ async fn the_files_on_the_watch_are_listed_by_kind_with_tags_including_those_ano
     assert_eq!(body["audiobook"][0]["path"], "Audiobooks/Book/book.m4b");
     assert_eq!(body["audiobook"][0]["title"], "Chapter One");
     assert_eq!(body["audiobook"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_folder_the_watch_cannot_list_is_named_and_everything_else_on_the_watch_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    put_files_of_another_tool(&watch);
+    put(watch.folder(), "Music/Broken/rain.mp3", "rain.mp3");
+    watch.refuse_to_list("Music/Broken");
+    let app = start_with_watch(dir.path(), "", watch);
+
+    let status = wait_for_watch(&app, "plugged_in").await;
+    let (_, files) = common::get_json(&app, "/api/watch/files").await;
+
+    assert_eq!(status["audio_files"], 3);
+    assert_eq!(status["unreadable_folders"], json!(["Music/Broken"]));
+    assert_eq!(files["state"], "plugged_in");
+    assert_eq!(files["unreadable_folders"], json!(["Music/Broken"]));
+    let music: Vec<&str> = files["music"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(music, ["Music/Band/First Light/morning.mp3"]);
+    assert_eq!(files["podcast"].as_array().unwrap().len(), 1);
+    assert_eq!(files["audiobook"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

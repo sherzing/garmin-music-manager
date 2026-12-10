@@ -211,6 +211,7 @@ fn watch_status(seen: &Seen, simulated: bool) -> serde_json::Value {
             "used": on_watch.space.used(),
             "free": on_watch.space.free,
             "audio_files": on_watch.files.len(),
+            "unreadable_folders": *on_watch.unreadable_folders,
         }),
     }
 }
@@ -568,8 +569,13 @@ async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
             })
             .collect::<Vec<_>>()
     };
+    let unreadable_folders = match &seen {
+        Seen::PluggedIn(on_watch) => on_watch.unreadable_folders.to_vec(),
+        _ => Vec::new(),
+    };
     Json(serde_json::json!({
         "state": watch_state,
+        "unreadable_folders": unreadable_folders,
         "music": of_kind(Kind::Music),
         "podcast": of_kind(Kind::Podcast),
         "audiobook": of_kind(Kind::Audiobook),

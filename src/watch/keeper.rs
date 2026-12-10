@@ -32,6 +32,8 @@ pub(crate) struct OnWatch {
     pub name: String,
     pub space: Space,
     pub files: Arc<Vec<WatchFile>>,
+    /// The folders the watch refused to list, by path from the top.
+    pub unreadable_folders: Arc<Vec<String>>,
 }
 
 struct Shared {
@@ -160,6 +162,7 @@ fn run(
                             name: before.name.clone(),
                             space,
                             files: before.files.clone(),
+                            unreadable_folders: before.unreadable_folders.clone(),
                         })
                     })
                     .map(|on_watch| (session, on_watch))
@@ -204,10 +207,14 @@ fn lost(error: WatchError) -> Seen {
 /// Reads the watch's name, space and audio files.
 fn look(session: &mut dyn Session) -> Result<OnWatch, WatchError> {
     let stop = Stop::new();
+    let name = session.name();
+    let space = session.space(&stop)?;
+    let walked = audio_files(session, &stop)?;
     Ok(OnWatch {
-        name: session.name(),
-        space: session.space(&stop)?,
-        files: Arc::new(audio_files(session, &stop)?),
+        name,
+        space,
+        files: Arc::new(walked.files),
+        unreadable_folders: Arc::new(walked.unreadable_folders),
     })
 }
 
