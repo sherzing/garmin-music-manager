@@ -166,6 +166,9 @@ pub async fn tree(opts: &Opts, compare: bool) -> Result<()> {
         if opts.use_prop_list { "allowed" } else { "off" }
     );
     let _ = dev.close().await;
+    // The storage keeps the USB claim alive; a second open in this process is refused
+    // ("held exclusively by another process") until it is gone.
+    drop(storage);
 
     if compare {
         println!();
