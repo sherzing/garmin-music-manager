@@ -18,6 +18,10 @@ use crate::common;
 /// The environment variable that names the browser to use.
 pub const BROWSER_VARIABLE: &str = "GMM_CHROME";
 
+/// How often starting the browser is tried before a test fails with "cannot
+/// start the browser".
+const BROWSER_STARTS: u32 = 3;
+
 /// The Chromium or Chrome to drive: `GMM_CHROME` first, then the usual
 /// places on Linux and macOS. Panics, naming the variable, when there is
 /// none: the browser tests fail, never skip, without a browser.
@@ -222,28 +226,42 @@ impl Ui {
             axum::serve(listener, router).await.unwrap();
         });
 
-        let config = BrowserConfig::builder()
-            .chrome_executable(find_browser())
-            .new_headless_mode()
-            // The tests only ever open our own local page; on some Linux
-            // set-ups (AppArmor) Chromium's sandbox cannot start at all.
-            .no_sandbox()
-            .user_data_dir(dir.path().join("browser"))
-            .window_size(setup.width, setup.height)
-            .viewport(Viewport {
-                width: setup.width,
-                height: setup.height,
-                device_scale_factor: Some(1.0),
-                emulating_mobile: false,
-                is_landscape: setup.width > setup.height,
-                has_touch: false,
-            })
-            .launch_timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-        let (browser, mut handler) = Browser::launch(config)
-            .await
-            .unwrap_or_else(|e| panic!("cannot start the browser: {e}"));
+        // Starting can fail without any fault of ours: on macOS, Chrome starts from a
+        // clone of its own program folder, and several Chromes starting at once can clear
+        // away each other's clone ("Library not loaded ... code_sign_clone"). So the
+        // start, and only the start, is tried up to three times, each with its own
+        // profile folder.
+        let mut tries = 0;
+        let (browser, mut handler) = loop {
+            tries += 1;
+            let config = BrowserConfig::builder()
+                .chrome_executable(find_browser())
+                .new_headless_mode()
+                // The tests only ever open our own local page; on some Linux
+                // set-ups (AppArmor) Chromium's sandbox cannot start at all.
+                .no_sandbox()
+                .user_data_dir(dir.path().join(format!("browser-{tries}")))
+                .window_size(setup.width, setup.height)
+                .viewport(Viewport {
+                    width: setup.width,
+                    height: setup.height,
+                    device_scale_factor: Some(1.0),
+                    emulating_mobile: false,
+                    is_landscape: setup.width > setup.height,
+                    has_touch: false,
+                })
+                .launch_timeout(Duration::from_secs(30))
+                .build()
+                .unwrap();
+            match Browser::launch(config).await {
+                Ok(started) => break started,
+                Err(e) if tries < BROWSER_STARTS => {
+                    eprintln!("the browser did not start (try {tries} of {BROWSER_STARTS}): {e}");
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(tries))).await;
+                }
+                Err(e) => panic!("cannot start the browser: {e}"),
+            }
+        };
         let browser_events = tokio::spawn(async move { while handler.next().await.is_some() {} });
         let page = browser.new_page("about:blank").await.unwrap();
         page.add_init_script(ERROR_TRAP).await.unwrap();
