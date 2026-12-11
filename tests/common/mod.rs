@@ -142,6 +142,44 @@ pub fn noise(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// A real MP3 with a damaged tag, as found in a real library: the audio of
+/// fixture `name` (its own ID3v2 tag left out) behind a new ID3v2.4 tag that
+/// holds `title`, `artist` and `album` and then a comment frame whose text
+/// encoding byte is 9, where only 0 to 3 exist. ffmpeg skips the bad frame
+/// and plays the file; the tag library refuses the whole file.
+pub fn mp3_with_damaged_comment(name: &str, title: &str, artist: &str, album: &str) -> Vec<u8> {
+    fn syncsafe(n: usize) -> [u8; 4] {
+        [21, 14, 7, 0].map(|shift| ((n >> shift) & 0x7f) as u8)
+    }
+    fn frame(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut frame = id.to_vec();
+        frame.extend(syncsafe(data.len()));
+        frame.extend([0, 0]);
+        frame.extend(data);
+        frame
+    }
+    let text = |value: &str| [&[3u8][..], value.as_bytes(), &[0]].concat();
+    let mut frames = Vec::new();
+    frames.extend(frame(b"TIT2", &text(title)));
+    frames.extend(frame(b"TPE1", &text(artist)));
+    frames.extend(frame(b"TALB", &text(album)));
+    frames.extend(frame(b"COMM", b"\x09eng\x00a comment"));
+    let source = std::fs::read(fixture(name)).unwrap();
+    let audio = if source.starts_with(b"ID3") {
+        let size = source[6..10]
+            .iter()
+            .fold(0usize, |n, b| (n << 7) | usize::from(*b));
+        &source[10 + size..]
+    } else {
+        &source[..]
+    };
+    let mut bytes = b"ID3\x04\x00\x00".to_vec();
+    bytes.extend(syncsafe(frames.len()));
+    bytes.extend(frames);
+    bytes.extend(audio);
+    bytes
+}
+
 /// Sets a file's modification time to `secs` after the Unix epoch.
 pub fn set_modified(path: &Path, secs: u64) {
     let file = std::fs::File::options().write(true).open(path).unwrap();

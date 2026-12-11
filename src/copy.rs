@@ -520,6 +520,10 @@ const NO_FFMPEG: &str = "needs converting, and ffmpeg was not found";
 /// audio of the kind its name says.
 const NOT_AUDIO: &str = "the file does not read as audio; it was not sent";
 
+/// Why such a file was not sent when ffmpeg was there to repair it: ffmpeg
+/// could not read it, or what it made does not read as audio either.
+const DAMAGED: &str = "the file is damaged and could not be repaired; it was not sent";
+
 /// The line that tells to unplug the watch (spec C9).
 pub const UNPLUG: &str = "Unplug the watch so it can index the new files.";
 
@@ -775,7 +779,7 @@ impl Copier<'_> {
         planned: &PlannedFile,
         at: At,
     ) -> Result<String, Failure> {
-        let prepared = self.prepare(kind, planned)?;
+        let prepared = self.prepare(kind, planned, at)?;
         let unreadable =
             |e: std::io::Error| Failure::file(format!("cannot read the library file: {e}"));
         let mut source = std::fs::File::open(prepared.path()).map_err(unreadable)?;
@@ -790,7 +794,9 @@ impl Copier<'_> {
         if prepared.temp.is_some() {
             // The plan's fit check used an estimate: check the real size.
             let free = self.session.space(&self.stop)?.free;
-            if size > free {
+            // The watch takes it in whole steps, as the plan counted it.
+            let needed = on_watch_size(size);
+            if needed > free {
                 let once = if planned.action == Action::Convert {
                     " once converted"
                 } else {
@@ -798,7 +804,7 @@ impl Copier<'_> {
                 };
                 return Err(Failure::file(format!(
                     "does not fit on the watch{once}: {} needed, {} free",
-                    size_text(size),
+                    size_text(needed),
                     size_text(free)
                 )));
             }
@@ -877,7 +883,7 @@ impl Copier<'_> {
     /// What to send for `planned`, a file of `kind`: a temp file converted
     /// from it, a temp copy of it with its kind as its genre, or the library
     /// file as it is.
-    fn prepare(&self, kind: Kind, planned: &PlannedFile) -> Result<Prepared, Failure> {
+    fn prepare(&self, kind: Kind, planned: &PlannedFile, at: At) -> Result<Prepared, Failure> {
         let file_name = planned
             .path
             .file_name()
@@ -908,7 +914,9 @@ impl Copier<'_> {
         // bytes are not audio is kept as an object nobody can list or
         // delete, so it is never sent.
         if !crate::library::tags::reads_as_audio(&planned.path, &planned.format) {
-            return Err(Failure::file(NOT_AUDIO));
+            return self
+                .repair(planned, genre, at)
+                .map(|temp| as_it_is(Some(temp)));
         }
         let Some(genre) = genre else {
             return Ok(as_it_is(None));
@@ -930,6 +938,44 @@ impl Copier<'_> {
                 );
                 Ok(as_it_is(None))
             }
+        }
+    }
+
+    /// A file that would be sent as it is but does not read as audio: a real
+    /// song with a damaged tag or container reads again once ffmpeg has
+    /// rewritten it without re-encoding. The result is checked the same way
+    /// and sent from a temp file; anything else is never sent. Shown as
+    /// converting while ffmpeg runs.
+    fn repair(
+        &self,
+        planned: &PlannedFile,
+        genre: Option<&str>,
+        at: At,
+    ) -> Result<TempFile, Failure> {
+        if self.tools.converter.ffmpeg().is_none() {
+            return Err(Failure::file(NOT_AUDIO));
+        }
+        self.set(at, Step::Converting, None);
+        let extension = planned
+            .path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let temp = TempFile::new(&self.tools.temp_folder, &extension)
+            .map_err(|e| Failure::file(format!("cannot make a temp file to repair into: {e}")))?;
+        let repaired = self
+            .tools
+            .converter
+            .repair(&planned.path, &planned.format, genre, &temp)
+            .map_err(|why| {
+                eprintln!("gmm: cannot repair {}: {why}", planned.path.display());
+            })
+            .is_ok()
+            && crate::library::tags::reads_as_audio(temp.path(), &planned.format);
+        if repaired {
+            Ok(temp)
+        } else {
+            Err(Failure::file(DAMAGED))
         }
     }
 

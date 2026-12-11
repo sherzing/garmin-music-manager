@@ -2,6 +2,8 @@
 
 _Every decision, newest first. Format: `D-<n> <date> [me|data:src|assumed|inferred] <decision> — <why> (bead <id>)`_
 
+- D-57 2026-12-11 [assumed] A real song the audio check refuses is repaired on the way when ffmpeg is there (rewritten without re-encoding) instead of being refused; a cover picture may be lost in the repaired copy, the library file is never touched — both of my real songs with damaged tags came out playable with title, artist and album; spec C3a updated (bead garmin-music-manager-0n9.29)
+- D-56 2026-12-11 [me] The web UI does not follow the Omarchy theme now; that comes later with the Omarchy panel, as planned for slice 3 (D-33) — I said "do it later as it was planned" (bead garmin-music-manager-avf)
 - D-55 2026-12-11 [assumed] No listening position is read from the watch in slice 1: a file played part-way showed no change over the cable, so the listening state stays the one I set by hand (spec S1); whether a file played to the end shows is still open and would be a follow-up — I said to go on without waiting for my check of the test titles (bead garmin-music-manager-0n9.4)
 - D-54 2026-12-11 [me] The web UI's look is good as built (two panes, watch left, library right) — I used it on the real watch; replaces the assumption in D-32 (bead garmin-music-manager-0n9)
 - D-53 2026-12-11 [me] Until I have checked the test titles on the watch, assume they show where they were put: the folder decides the kind. The app puts each file into the folder for its kind and also sets the genre, so both readings are served — one test title was under Podcasts, the `.m4b` in `Music/` under Songs, and the four episodes were under Podcasts (beads garmin-music-manager-0n9.4, garmin-music-manager-0n9.28)

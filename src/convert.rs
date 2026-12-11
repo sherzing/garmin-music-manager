@@ -140,6 +140,35 @@ impl Converter {
         self.run(source, &args, out)
     }
 
+    /// Rewrites `source`, a file of `format` (one the watch plays as it is)
+    /// that ffmpeg reads but whose container or tag is damaged, into `out`:
+    /// its first audio stream copied as it is (no re-encoding), its tags as
+    /// far as ffmpeg can read them, with the genre set to `genre` when given.
+    /// Cover art is not kept. Fails with ffmpeg's own words.
+    pub(crate) fn repair(
+        &self,
+        source: &Path,
+        format: &str,
+        genre: Option<&str>,
+        out: &TempFile,
+    ) -> Result<(), String> {
+        let mut args = ["-map", "0:a:0", "-map_metadata", "0", "-c:a", "copy"]
+            .map(String::from)
+            .to_vec();
+        if let Some(genre) = genre {
+            args.extend(["-metadata".to_string(), format!("genre={genre}")]);
+        }
+        let muxer: &[&str] = match format {
+            "mp3" => &["-id3v2_version", "3", "-write_id3v1", "0", "-f", "mp3"],
+            "m4a" | "m4b" => &["-f", "ipod"],
+            "aac" => &["-f", "adts"],
+            "wav" => &["-f", "wav"],
+            _ => return Err(format!("cannot repair a file of format {format}")),
+        };
+        args.extend(muxer.iter().map(|a| a.to_string()));
+        self.run(source, &args, out)
+    }
+
     /// Runs ffmpeg on `source` with the output options `args`, into `out`.
     fn run(&self, source: &Path, args: &[String], out: &TempFile) -> Result<(), String> {
         let Some(ffmpeg) = &self.ffmpeg else {

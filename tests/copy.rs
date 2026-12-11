@@ -977,33 +977,62 @@ fn a_file_ffmpeg_cannot_convert_fails_with_the_reason_and_the_rest_still_copies(
 /// Found on the real watch: a file sent under an audio name whose bytes are
 /// not audio is kept there as an object nobody can list or delete. Such a
 /// file in the library fails alone and never reaches the watch, not on Retry
-/// either; the rest of the pick still copies.
+/// either; the rest of the pick still copies. With ffmpeg there, it is tried
+/// as a damaged file first: what ffmpeg cannot make into audio is not sent.
 #[test]
 fn a_file_named_like_audio_that_does_not_read_as_audio_is_never_sent_and_the_rest_still_copies() {
-    let s = setup_with(10_000_000, |share| {
-        common::put_bytes(share, "Music/Broken/1 empty.mp3", b"");
-        common::put_text(
-            share,
-            "Music/Broken/2 text.mp3",
-            "not audio, only some text\n",
-        );
-        common::put_bytes(
-            share,
-            "Music/Broken/3 noise.mp3",
-            &common::noise(64 * 1024, 1),
-        );
-        common::put_bytes(
-            share,
-            "Music/Broken/4 noise.m4a",
-            &common::noise(64 * 1024, 2),
-        );
-        common::put(share, "Music/Broken/5 good.mp3", "untagged.mp3");
-        common::put_bytes(
-            share,
-            "Podcasts/Noise/noise.mp3",
-            &common::noise(64 * 1024, 3),
-        );
-    });
+    let s = setup_with(10_000_000, put_not_audio);
+
+    never_sent(
+        &s,
+        "the file is damaged and could not be repaired; it was not sent",
+    );
+}
+
+#[test]
+fn without_ffmpeg_a_file_that_does_not_read_as_audio_is_never_sent_and_says_it_is_not_audio() {
+    let mut s = setup_with(10_000_000, put_not_audio);
+    without_ffmpeg(&mut s);
+
+    never_sent(&s, "the file does not read as audio; it was not sent");
+}
+
+/// Files named like audio that are not audio (empty, text, a web page,
+/// noise), and one good file, in album "Broken" and show "Noise".
+fn put_not_audio(share: &std::path::Path) {
+    common::put_bytes(share, "Music/Broken/1 empty.mp3", b"");
+    common::put_text(
+        share,
+        "Music/Broken/2 text.mp3",
+        "not audio, only some text\n",
+    );
+    common::put_bytes(
+        share,
+        "Music/Broken/3 noise.mp3",
+        &common::noise(64 * 1024, 1),
+    );
+    common::put_bytes(
+        share,
+        "Music/Broken/4 noise.m4a",
+        &common::noise(64 * 1024, 2),
+    );
+    common::put(share, "Music/Broken/5 good.mp3", "untagged.mp3");
+    common::put_text(
+        share,
+        "Music/Broken/6 page.mp3",
+        "<!DOCTYPE html>\n<html><head><title>Song</title></head>\
+         <body><p>Download the song here.</p></body></html>\n",
+    );
+    common::put_bytes(
+        share,
+        "Podcasts/Noise/noise.mp3",
+        &common::noise(64 * 1024, 3),
+    );
+}
+
+/// Copies what [`put_not_audio`] put, then retries the failed picks, and
+/// checks that only the good file was sent and the others failed with `why`.
+fn never_sent(s: &Setup, why: &str) {
     let picks = ["music:Broken", "podcast:Noise"];
 
     let report = s.copy(&picks);
@@ -1015,7 +1044,7 @@ fn a_file_named_like_audio_that_does_not_read_as_audio_is_never_sent_and_the_res
             .collect::<Vec<_>>(),
     );
 
-    let not_audio = Some("the file does not read as audio; it was not sent");
+    let failed = Some(why);
     let files: Vec<(&str, copy::Step, Option<&str>)> = report
         .items
         .iter()
@@ -1025,17 +1054,99 @@ fn a_file_named_like_audio_that_does_not_read_as_audio_is_never_sent_and_the_res
     assert_eq!(
         files,
         [
-            ("1 empty", copy::Step::Failed, not_audio),
-            ("2 text", copy::Step::Failed, not_audio),
-            ("3 noise", copy::Step::Failed, not_audio),
-            ("4 noise", copy::Step::Failed, not_audio),
+            ("1 empty", copy::Step::Failed, failed),
+            ("2 text", copy::Step::Failed, failed),
+            ("3 noise", copy::Step::Failed, failed),
+            ("4 noise", copy::Step::Failed, failed),
             ("5 good", copy::Step::Done, None),
-            ("noise", copy::Step::Failed, not_audio),
+            ("6 page", copy::Step::Failed, failed),
+            ("noise", copy::Step::Failed, failed),
         ]
     );
     assert_eq!(report.state, copy::RunState::Done);
     assert_eq!(again.line, "0 of 2 copied.");
     assert_eq!(s.on_watch(), ["Music/Broken/5 good.mp3"]);
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+/// Found with a real library: a real song whose tag is damaged, which ffmpeg
+/// plays but the tag library cannot read. It is repaired through ffmpeg on
+/// the way (no re-encoding), checked again, and sent; a second copy of the
+/// same picks copies nothing.
+#[test]
+fn a_real_song_with_a_damaged_tag_is_repaired_on_the_way_and_a_second_copy_copies_nothing() {
+    let damaged =
+        common::mp3_with_damaged_comment("untagged.mp3", "Hurt Song", "Hurt Band", "Damaged");
+    let s = setup_with(10_000_000, |share| {
+        common::put_bytes(share, "Music/Damaged/1 hurt.mp3", &damaged);
+        common::put_bytes(share, "Podcasts/Hurt/ep.mp3", &damaged);
+    });
+    let library_file = s.dir.path().join("share/Music/Damaged/1 hurt.mp3");
+    // The fixture is what the real library had: the tag library refuses it,
+    // ffmpeg reads it to the end.
+    assert!(lofty::read_from_path(&library_file).is_err());
+    let read = std::process::Command::new(s.tools.converter.ffmpeg().unwrap())
+        .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(&library_file)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(read.status.success(), "{read:?}");
+    let picks = ["music:Damaged", "podcast:Hurt"];
+
+    let report = s.copy(&picks);
+    let plan = s.plan(&picks);
+    let again = s.copy(&picks);
+
+    let files: Vec<(copy::Step, Option<&str>)> = report
+        .items
+        .iter()
+        .flat_map(|item| &item.files)
+        .map(|f| (f.step, f.why.as_deref()))
+        .collect();
+    assert_eq!(files, [(copy::Step::Done, None), (copy::Step::Done, None)]);
+    assert_eq!(report.line, "2 of 2 copied.");
+    assert_eq!(
+        s.on_watch(),
+        ["Music/Damaged/1 hurt.mp3", "Podcasts/Hurt/ep.mp3"]
+    );
+    // What arrived reads as audio, with the tags ffmpeg could read, and the
+    // episode with its kind as its genre.
+    let music = s.watch_file("Music/Damaged/1 hurt.mp3");
+    let episode = s.watch_file("Podcasts/Hurt/ep.mp3");
+    assert_eq!(
+        common::tags(&music),
+        (
+            "Hurt Song".to_string(),
+            "Hurt Band".to_string(),
+            "Damaged".to_string()
+        )
+    );
+    assert_eq!(common::genre(&episode).as_deref(), Some("Podcast"));
+    // The repaired file is another size than the library file: the report,
+    // the check on the watch and the copy record go by what was sent.
+    let sent = s.watch_size("Music/Damaged/1 hurt.mp3");
+    assert_ne!(sent, damaged.len() as u64);
+    assert_eq!(report.items[0].files[0].size, sent);
+    let kept = s.store.kept();
+    let recorded: Vec<(&str, u64)> = kept
+        .copied()
+        .iter()
+        .map(|c| (c.watch_path.as_str(), c.size))
+        .collect();
+    assert!(
+        recorded.contains(&("Music/Damaged/1 hurt.mp3", sent)),
+        "{recorded:?}"
+    );
+    assert_eq!((plan.files, plan.already_on_watch), (0, 2));
+    assert_eq!(
+        again.line,
+        "Nothing copied: everything picked is already on the watch."
+    );
+    assert_eq!(
+        s.on_watch(),
+        ["Music/Damaged/1 hurt.mp3", "Podcasts/Hurt/ep.mp3"]
+    );
     assert_eq!(s.temp_files(), Vec::<String>::new());
 }
 
@@ -1157,6 +1268,50 @@ fn progress_shows_converting_and_a_cancel_while_converting_stops_after_that_file
 }
 
 #[test]
+fn progress_shows_converting_while_a_damaged_file_is_repaired_and_a_cancel_then_leaves_no_temp_file()
+ {
+    let mut s = setup_with(10_000_000, |share| {
+        let damaged =
+            common::mp3_with_damaged_comment("untagged.mp3", "Hurt Song", "Hurt Band", "Damaged");
+        common::put_bytes(share, "Music/Damaged/1 hurt.mp3", &damaged);
+    });
+    let gate = s.dir.path().join("gate");
+    let config = ConvertConfig {
+        ffmpeg: Some(common::gated_ffmpeg(s.dir.path(), &gate)),
+    };
+    s.tools.converter = Converter::find(&config);
+    let progress = Progress::new();
+
+    let report = std::thread::scope(|scope| {
+        let copying = scope.spawn(|| s.copy_with(&["music:Damaged", "music:rain.mp3"], &progress));
+        // Opens the gate also when an assert below fails, so the copy ends
+        // and the test fails instead of waiting for ever.
+        struct OpenOnDrop<'a>(&'a std::path::Path);
+        impl Drop for OpenOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::write(self.0, b"");
+            }
+        }
+        let _open = OpenOnDrop(&gate);
+        let repairing = wait_for(&progress, |r| {
+            r.items
+                .first()
+                .is_some_and(|i| i.step == copy::Step::Converting)
+        });
+        assert_eq!(repairing.line, "Copying: 0 of 2 copied.");
+        progress.cancel();
+        std::fs::write(&gate, b"").unwrap();
+        copying.join().unwrap()
+    });
+
+    assert_eq!(report.state, copy::RunState::Cancelled);
+    let steps: Vec<copy::Step> = report.items.iter().map(|i| i.step).collect();
+    assert_eq!(steps, [copy::Step::Done, copy::Step::NotCopied]);
+    assert_eq!(s.on_watch(), ["Music/Damaged/1 hurt.mp3"]);
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+#[test]
 fn a_converted_file_that_turns_out_too_big_for_the_free_space_fails_alone() {
     let mut s = setup_with(10_000_000, |share| {
         common::put(share, "Music/Mixed/1.opus", "tagged.opus");
@@ -1203,6 +1358,61 @@ fn a_converted_file_that_turns_out_too_big_for_the_free_space_fails_alone() {
     );
     assert_eq!(files[1], (copy::Step::Done, String::new()));
     assert_eq!(s.on_watch(), ["Music/Fixture Band/Converted/2.mp3"]);
+    assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+/// The watch takes each file in whole steps of 32 KiB: a converted file
+/// whose own bytes would just fit in the free space, but not rounded up to
+/// the next 32 KiB, does not fit.
+#[test]
+fn a_converted_file_fits_only_when_its_size_rounded_up_to_32_kib_fits() {
+    let put = |share: &std::path::Path| {
+        common::put(share, "Music/Mixed/1.opus", "tagged.opus");
+    };
+    // The same file converted once before tells its real size.
+    let before = setup_with(10_000_000, put);
+    before.copy(&["music:Mixed"]);
+    let real_size = before.watch_size("Music/Fixture Band/Converted/1.mp3");
+    assert_ne!(real_size % (32 * 1024), 0);
+    let mut s = setup_with(10_000_000, put);
+    let gate = s.dir.path().join("gate");
+    let config = ConvertConfig {
+        ffmpeg: Some(common::gated_ffmpeg(s.dir.path(), &gate)),
+    };
+    s.tools.converter = Converter::find(&config);
+    let progress = Progress::new();
+    let free = s.free();
+
+    // While the file is converted, the watch fills up to exactly its real
+    // size free: its own bytes fit, its 32 KiB steps do not.
+    let report = std::thread::scope(|scope| {
+        let copying = scope.spawn(|| s.copy_with(&["music:Mixed"], &progress));
+        struct OpenOnDrop<'a>(&'a std::path::Path);
+        impl Drop for OpenOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::write(self.0, b"");
+            }
+        }
+        let _open = OpenOnDrop(&gate);
+        wait_for(&progress, |r| {
+            r.items
+                .first()
+                .is_some_and(|i| i.step == copy::Step::Converting)
+        });
+        s.watch
+            .put_foreign("GARMIN/filler.bin", &vec![0u8; (free - real_size) as usize]);
+        std::fs::write(&gate, b"").unwrap();
+        copying.join().unwrap()
+    });
+
+    let file = &report.items[0].files[0];
+    assert_eq!(file.step, copy::Step::Failed);
+    let why = file.why.as_deref().unwrap_or_default();
+    assert!(
+        why.starts_with("does not fit on the watch once converted: "),
+        "{why}"
+    );
+    assert_eq!(s.on_watch(), Vec::<String>::new());
     assert_eq!(s.temp_files(), Vec::<String>::new());
 }
 
