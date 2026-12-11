@@ -130,6 +130,28 @@ the owner has looked (bead `.27`).
 - The watch's free space was 98,304 B (three steps of 32 KiB) lower than after the copy,
   with the same nine files: the watch stores something of its own after indexing.
 
+## From Linux (Ubuntu 26.04, 2026-12-11)
+
+The same watch on a Linux desktop box, over SSH, with the udev rule from the README in place
+(the user had read and write on the device without sudo).
+
+| Check | Result |
+|---|---|
+| Identify | Same as from macOS: `091e:52a7`, interface `ff/ff/00` named "MTP", software 24.20, 37 operations. |
+| Listing | Both listing paths agree on 55 objects. |
+| Write, read back | 100 MiB at 15.8 MiB/s, answer 0.16 s after the last byte, read back identical. |
+| Delete | Gone from the listing; free space back by exactly 100 MiB (32 KiB steps). |
+| Contract suite | 16 passed against the real watch, nothing left behind. |
+| Who holds it | The desktop's file service (`gvfsd-mtp`) takes the watch the moment it appears in MTP mode. The probe names the holder; the app says "Another program holds the watch". After `gio mount -u <the mtp mount>` and Retry the app showed the watch within 1.5 s. |
+
+**Difference from macOS: the watch did not switch to MTP on its own.** Plugged in three
+times, it stayed the plain Garmin device (`091e:0003`, one vendor-specific interface without
+a name) for minutes, with USB Mode = MTP set on the watch. No kernel driver was bound, the
+device was not suspended, and the system's MTP probing looked at it at every plug-in ("was
+not an MTP device"). After a USB reset from user space (`usbreset 091e:0003`, which
+triggers no probing) it left after 15 s and came back as the MTP device. Not yet shown: that
+the probing at plug-in is what holds it back (bead `.30`).
+
 ## Still open
 
 | Check | What | Needs |
@@ -140,5 +162,5 @@ the owner has looked (bead `.27`).
 | 10 | No ghost entry after a delete | Look at the watch's menus |
 | 11 | Free space against the watch's storage screen | Look |
 | 13 | Passcode and USB Mode = Garmin: what the app sees | Change the setting, plug in |
-| 1, 12, 15 | The same from Linux | Watch on the dev box's cable (bead `.21`) |
+| 1 | Why the watch does not switch to MTP at plug-in on Linux | One test with the system's MTP probing switched off for Garmin devices (bead `.31`) |
 | 6, 16 | Playlists, limits (more than 500 files, long names) | Slice 2 |

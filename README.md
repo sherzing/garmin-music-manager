@@ -65,7 +65,12 @@ gmm serve                               # then open http://127.0.0.1:8377/
 gmm serve --simulated-watch <folder>    # the same, with a simulated watch
 ```
 
-Plain `gmm serve` looks for a Garmin watch on the USB cable. On the watch, USB Mode must be MTP (Settings → System → USB Mode), and no other program may hold it: on macOS quit Garmin Express and Android File Transfer; on Linux the user needs access to the USB device (a udev rule for vendor `091e`). After a copy, unplug the watch so it can index the new files.
+Plain `gmm serve` looks for a Garmin watch on the USB cable. On the watch, USB Mode must be MTP (on a tactix 8: Watch Settings → System → Advanced → USB Mode), and no other program may hold it: on macOS quit Garmin Express and Android File Transfer; on Linux the user needs access to the USB device (a udev rule for vendor `091e`). After a copy, unplug the watch so it can index the new files.
+
+On a Linux desktop two more things can be in the way (seen on Ubuntu 26.04):
+
+- **The file manager takes the watch** as soon as it appears. The app then says "Another program holds the watch". Eject the watch in the file manager, or run `gio mount -l` to find its `mtp://` entry and `gio mount -u <that entry>`, then press Retry.
+- **The watch may not offer its storage at all**: the app says "No watch found" although the watch is plugged in, and `lsusb` shows it as `091e:0003`. `usbreset 091e:0003` (from `usbutils`, no sudo needed with the udev rule) made it switch within 15 seconds.
 
 With `--simulated-watch` the app treats the folder as the watch: it makes `Music/`, `Podcasts/`, `Audiobooks/` and `GARMIN/` there, shows audio files in them as on the watch, and copies into them. The page marks the watch as simulated.
 
