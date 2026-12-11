@@ -2,7 +2,7 @@
 
 See what audio is on a Garmin watch, browse your own music library, and copy what you pick onto the watch over the USB cable. One program for Linux and macOS that serves a local web UI. No Garmin account and no Garmin desktop software.
 
-**Status: copies to a real watch from macOS.** Browsing, search, filters, the listening state, and the whole copy (plan, convert, copy, check, cancel, retry) are built and tested on Linux and macOS. The connection to a real watch over USB (MTP) is built and has copied to a tactix 8 from a Mac; from Linux it is built but not yet tried against a watch. Removing from the watch and playlists are not built.
+**Status: copies to a real watch.** Browsing, search, filters, the listening state, and the whole copy (plan, convert, copy, check, cancel, retry) are built and tested on Linux and macOS. The connection to a real watch over USB (MTP) is built and has copied to a tactix 8 from a Mac. From Linux (Ubuntu) it lists, sends, reads back and deletes on the same watch; a whole copy through the app from Linux has not been done yet. Removing from the watch and playlists are not built.
 
 - [What it is and what it is measured against](docs/product/overview.md)
 - [How it is built](docs/product/architecture.md)

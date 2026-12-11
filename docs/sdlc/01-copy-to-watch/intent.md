@@ -1,4 +1,4 @@
-status: accepted 2026-12-06 (given by me in chat); revised 2026-12-07: macOS moved into this slice (D-18)
+status: done 2026-12-11 (closed with one sitting on Linux still open, D-59); accepted 2026-12-06 (given by me in chat); revised 2026-12-07: macOS moved into this slice (D-18)
 epic: garmin-music-manager-0n9
 
 # Intent: see what is on my Garmin watch and copy from my library
