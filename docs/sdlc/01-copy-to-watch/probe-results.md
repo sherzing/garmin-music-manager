@@ -81,7 +81,7 @@ All five carry the artist "gmm-probe". After unplugging, note where each title s
 | B | `Podcasts/` | Rock | gmm-probe B: genre Rock, in Podcasts | *open* |
 | C | `Audiobooks/` | none | gmm-probe C: genre none, in Audiobooks | *open* |
 | D | `Music/` | Audiobook | gmm-probe D: genre Audiobook, in Music | *open* |
-| E | `Music/` (`.m4b`) | none | gmm-probe E: genre none, in Music, .m4b | *open* |
+| E | `Music/` (`.m4b`) | none | gmm-probe E: genre none, in Music, .m4b | Songs (owner, 2026-12-11) |
 
 Remove them afterwards with `gmm-probe delete-test --all-probe-files`.
 
@@ -91,10 +91,10 @@ Remove them afterwards with `gmm-probe delete-test --all-probe-files`.
   with OK and then either dropped, or kept as an object the watch lists by handle but can
   neither describe nor delete (GeneralError for both). A folder holding one could no longer be
   listed through the library's listing; `DeleteObject` on the folder itself worked.
-- **Six such objects are on the watch** (five in `Music/`, one in `Podcasts/`), left by the
-  first test runs, which sent made-up bytes. They take no space the watch reports and do not
-  show in either listing path. `gmm-probe stuck-test-folders` shows them. Open: whether a
-  restart of the watch clears them.
+- **Six such objects were on the watch** (five in `Music/`, one in `Podcasts/`), left by the
+  first test runs, which sent made-up bytes. The watch refused to delete them. After the
+  watch was unplugged and plugged in again they were gone: `gmm-probe stuck-test-folders`
+  found nothing.
 - A handle the watch no longer knows is answered with GeneralError, not with "invalid handle".
 - For about a quarter of a second after a session that deleted a folder, the next session's
   deletes are refused with GeneralError. The connection tries again for 2 s.
@@ -113,6 +113,22 @@ by 909.8 MB for 909.7 MB sent.
 Seen on the way: the four files carry three different album tags (two have the guest's name
 as album). If the watch groups podcasts by album, they show as three podcasts: open until
 the owner has looked (bead `.27`).
+
+## After the first unplug and replug (2026-12-11)
+
+- **Handles are new after every plug-in.** All nine files had other handles, and the
+  property called "persistent unique object identifier" changed with them. A file is
+  therefore known across connections only by its path and size, which is what the app uses:
+  after the replug it still found all four episodes as on the watch.
+- **A test file played part-way shows nothing over the cable.** The owner played one of the
+  20-second test files for a bit. Its play count (`UseCount`) stayed 0 and no other property
+  of any file changed. Still open: whether the count moves after a file was played to the
+  end.
+- **Category test so far:** E (`.m4b`, no genre, in `Music/`) shows under Songs, so the
+  extension alone does not make an audiobook. One test title shows under Podcasts; which one
+  (A or B) and where C and D show is still to be noted.
+- The watch's free space was 98,304 B (three steps of 32 KiB) lower than after the copy,
+  with the same nine files: the watch stores something of its own after indexing.
 
 ## Still open
 
