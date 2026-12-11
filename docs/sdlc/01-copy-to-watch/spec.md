@@ -64,7 +64,7 @@ Terms are in [the glossary](../../product/glossary.md).
 - **P1** All checks above pass against a simulated watch on Linux and on macOS: on the dev box, on my MacBook Air, and on GitHub's Linux and macOS machines. W1, W2, C4–C6 and C8 also pass on the real tactix 8 from Linux, and W1 and a three-file copy pass from the Mac before I travel.
 - **P2** Installing is one program. Converting needs ffmpeg; without it, items that need converting are marked and everything else still copies.
 - **P3** The UI is served on this computer only. It is reachable from my other devices only when the dotfile turns that on. It is never public. There is no login.
-- **P4** The UI follows the mockup, layout A (two panes: watch left, library right) ⟨assumed, D-32⟩, and stacks into one column in a narrow window. Dark panel, monospace type, small uppercase section labels, thin level bars, rows with a check mark, and one plain line for every empty or failed state. Everything works from the keyboard; `/` jumps to search.
+- **P4** The UI follows the mockup, layout A (two panes: watch left, library right) (accepted, D-54), and stacks into one column in a narrow window. Dark panel, monospace type, small uppercase section labels, thin level bars, rows with a check mark, and one plain line for every empty or failed state. Everything works from the keyboard; `/` jumps to search.
 
 ## Test seams (confirmed 2026-12-07, D-29)
 
