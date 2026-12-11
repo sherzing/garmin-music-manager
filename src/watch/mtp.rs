@@ -1,8 +1,11 @@
 //! The real watch, over MTP (on mtp-rs).
 //!
 //! The watch is found by its USB vendor (Garmin, `091e`) and an interface
-//! that says it speaks MTP, never by a list of models (spec W7). In Garmin USB
-//! mode the watch shows no MTP interface, so it counts as no watch.
+//! that says it speaks MTP, never by a list of models (spec W7). A Garmin
+//! device on USB with no MTP interface (Garmin USB mode, or a watch that has
+//! not switched to MTP yet) is a watch not offering its music storage. A
+//! wake resets such a device's USB connection (nusb), which can make the
+//! watch come back offering MTP; it never resets anything else.
 //!
 //! mtp-rs is async and the port is not: each session owns a small runtime of
 //! its own and blocks on it. So the port must not be called from inside an
@@ -56,12 +59,18 @@ pub struct MtpWatch {
     /// A session of this watch is alive. The OS refuses a second claim of the
     /// USB interface anyway; this says so before trying.
     held: Arc<AtomicBool>,
+    /// The watch is the one on USB, so the USB devices are looked at when
+    /// none offers MTP, and a wake resets them.
+    on_usb: bool,
 }
 
 impl MtpWatch {
     /// The watch on USB.
     pub fn new() -> MtpWatch {
-        MtpWatch::opening_with(open_on_usb)
+        MtpWatch {
+            on_usb: true,
+            ..MtpWatch::opening_with(open_on_usb)
+        }
     }
 
     /// A watch that `open` opens instead of the one on USB, such as mtp-rs's
@@ -73,6 +82,7 @@ impl MtpWatch {
         MtpWatch {
             opener: Box::new(open),
             held: Arc::new(AtomicBool::new(false)),
+            on_usb: false,
         }
     }
 }
@@ -107,6 +117,109 @@ fn is_the_watch(vendor: u16, reason: MtpMatchReason) -> bool {
         )
 }
 
+/// A USB device as the system lists it, without opening it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UsbDevice {
+    vendor: u16,
+    /// It shows an MTP interface (as [`is_the_watch`] asks for).
+    offers_mtp: bool,
+}
+
+/// What is on USB, as far as the watch goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnUsb {
+    /// A Garmin device that offers MTP.
+    Watch,
+    /// Garmin devices, none of which offers MTP: the watch is plugged in but
+    /// not offering its music storage.
+    NotOffering,
+    /// No Garmin device at all.
+    NoWatch,
+}
+
+fn on_usb(devices: &[UsbDevice]) -> OnUsb {
+    let garmin = devices.iter().filter(|d| d.vendor == GARMIN);
+    if garmin.clone().any(|d| d.offers_mtp) {
+        OnUsb::Watch
+    } else if garmin.count() > 0 {
+        OnUsb::NotOffering
+    } else {
+        OnUsb::NoWatch
+    }
+}
+
+/// A USB class, subclass and protocol.
+type Class = (u8, u8, u8);
+
+/// Whether a device shows an MTP interface in its listing, judged as mtp-rs
+/// judges it before opening anything (its `StandardClass` and
+/// `InterfaceString` reasons, the two [`is_the_watch`] accepts): the MTP
+/// class on the device, or, on a composite or vendor-specific device, an
+/// interface of the MTP class or named "MTP".
+fn offers_mtp(device: Class, interfaces: &[(Class, Option<&str>)]) -> bool {
+    let mtp_class = |(class, subclass, protocol): Class| {
+        matches!(class, 6 | 0xff) && subclass == 1 && protocol == 1
+    };
+    if mtp_class(device) {
+        return true;
+    }
+    matches!(device.0, 0 | 0xff)
+        && interfaces.iter().any(|&(class, name)| {
+            mtp_class(class) || name.is_some_and(|n| n.trim().eq_ignore_ascii_case("MTP"))
+        })
+}
+
+/// Whether a wake may reset `device`: only a Garmin device that offers no
+/// MTP. Never the watch while it offers its storage, never another vendor's.
+fn may_wake(device: UsbDevice) -> bool {
+    device.vendor == GARMIN && !device.offers_mtp
+}
+
+/// The USB devices as the system lists them, without opening any; none when
+/// they cannot be listed.
+fn usb_devices() -> Vec<(UsbDevice, nusb::DeviceInfo)> {
+    use nusb::MaybeFuture;
+    let Ok(devices) = nusb::list_devices().wait() else {
+        return Vec::new();
+    };
+    devices
+        .map(|info| {
+            let interfaces: Vec<(Class, Option<&str>)> = info
+                .interfaces()
+                .map(|i| {
+                    (
+                        (i.class(), i.subclass(), i.protocol()),
+                        i.interface_string(),
+                    )
+                })
+                .collect();
+            let device = UsbDevice {
+                vendor: info.vendor_id(),
+                offers_mtp: offers_mtp(
+                    (info.class(), info.subclass(), info.protocol()),
+                    &interfaces,
+                ),
+            };
+            (device, info)
+        })
+        .collect()
+}
+
+/// Resets the USB connection of every device [`may_wake`] allows. The
+/// device leaves USB and comes back, which can take the watch some seconds.
+fn wake_on_usb() {
+    use nusb::MaybeFuture;
+    for (device, info) in usb_devices() {
+        if !may_wake(device) {
+            continue;
+        }
+        match info.open().wait().and_then(|d| d.reset().wait()) {
+            Ok(()) => eprintln!("gmm: asked the watch to start again (USB reset)"),
+            Err(e) => eprintln!("gmm: could not ask the watch to start again: {e}"),
+        }
+    }
+}
+
 impl Watch for MtpWatch {
     fn open(&self, limits: Limits) -> Result<Box<dyn Session>, WatchError> {
         let hold = Hold::take(&self.held)?;
@@ -117,8 +230,9 @@ impl Watch for MtpWatch {
         let builder = MtpDevice::builder()
             .timeout(limits.no_progress)
             .upload_pacing(UploadPacing::HeldOpen);
-        let device =
-            wait(&runtime, limits.no_progress * 2, (self.opener)(builder)).map_err(opening)?;
+        let device = wait(&runtime, limits.no_progress * 2, (self.opener)(builder))
+            .map_err(opening)
+            .map_err(|error| self.why_no_watch(error))?;
         let storage = wait(&runtime, limits.no_progress, device.storages())
             .map_err(opening)?
             .into_iter()
@@ -138,6 +252,31 @@ impl Watch for MtpWatch {
             runtime,
             _hold: hold,
         }))
+    }
+
+    /// Resets the Garmin devices on USB that offer no MTP. Not while this
+    /// program holds the watch, and never another device.
+    fn wake(&self) {
+        if self.on_usb && !self.held.load(Ordering::SeqCst) {
+            wake_on_usb();
+        }
+    }
+}
+
+impl MtpWatch {
+    /// With no watch offering MTP, whether a Garmin device is there anyway.
+    fn why_no_watch(&self, error: WatchError) -> WatchError {
+        let devices = || {
+            usb_devices()
+                .into_iter()
+                .map(|(d, _)| d)
+                .collect::<Vec<_>>()
+        };
+        if error == WatchError::NoWatch && self.on_usb && on_usb(&devices()) == OnUsb::NotOffering {
+            WatchError::NotOffering
+        } else {
+            error
+        }
     }
 }
 
@@ -570,6 +709,68 @@ mod tests {
         assert!(!is_the_watch(GARMIN, MtpMatchReason::KnownVidPid));
         // A phone.
         assert!(!is_the_watch(0x18d1, MtpMatchReason::StandardClass));
+    }
+
+    fn garmin(offers_mtp: bool) -> UsbDevice {
+        UsbDevice {
+            vendor: GARMIN,
+            offers_mtp,
+        }
+    }
+
+    #[test]
+    fn a_garmin_device_without_mtp_is_a_watch_not_offering_its_storage() {
+        let phone = UsbDevice {
+            vendor: 0x18d1,
+            offers_mtp: true,
+        };
+        let keyboard = UsbDevice {
+            vendor: 0x046d,
+            offers_mtp: false,
+        };
+
+        assert_eq!(on_usb(&[]), OnUsb::NoWatch);
+        assert_eq!(on_usb(&[phone, keyboard]), OnUsb::NoWatch);
+        assert_eq!(on_usb(&[keyboard, garmin(false)]), OnUsb::NotOffering);
+        assert_eq!(on_usb(&[garmin(true)]), OnUsb::Watch);
+        // One that offers MTP is the watch, whatever else is there.
+        assert_eq!(on_usb(&[garmin(false), garmin(true)]), OnUsb::Watch);
+    }
+
+    #[test]
+    fn a_wake_resets_only_garmin_devices_that_offer_no_mtp() {
+        let phone_without_mtp = UsbDevice {
+            vendor: 0x18d1,
+            offers_mtp: false,
+        };
+        let phone = UsbDevice {
+            vendor: 0x18d1,
+            offers_mtp: true,
+        };
+
+        assert!(may_wake(garmin(false)));
+        assert!(!may_wake(garmin(true)), "the watch offering MTP");
+        assert!(!may_wake(phone_without_mtp));
+        assert!(!may_wake(phone));
+    }
+
+    #[test]
+    fn a_device_offers_mtp_by_its_class_or_an_interface_named_mtp_as_listed() {
+        const COMPOSITE: Class = (0, 0, 0);
+        const STILL_IMAGE: Class = (6, 1, 1);
+        const VENDOR: Class = (0xff, 0xff, 0);
+
+        // The watch stuck as the plain Garmin device: one vendor-specific
+        // interface without a name.
+        assert!(!offers_mtp(COMPOSITE, &[(VENDOR, None)]));
+        // The watch in MTP mode, as mtp-rs finds it.
+        assert!(offers_mtp(COMPOSITE, &[(VENDOR, Some(" mtp "))]));
+        assert!(offers_mtp(COMPOSITE, &[(STILL_IMAGE, None)]));
+        assert!(offers_mtp((0xff, 1, 1), &[]));
+        assert!(offers_mtp(STILL_IMAGE, &[]));
+        // A device of another class is not looked into, as mtp-rs does.
+        assert!(!offers_mtp((2, 0, 0), &[(VENDOR, Some("MTP"))]));
+        assert!(!offers_mtp(COMPOSITE, &[(VENDOR, Some("MTP device"))]));
     }
 
     #[test]

@@ -496,6 +496,31 @@ mod simulated_watch {
     }
 
     #[test]
+    fn a_watch_not_offering_its_storage_cannot_be_opened_until_it_is_woken() {
+        let w = simulated();
+        w.sim().not_offering_until_woken();
+
+        assert_eq!(w.watch.open(w.limits).err(), Some(WatchError::NotOffering));
+        assert_eq!(w.watch.open(w.limits).err(), Some(WatchError::NotOffering));
+
+        w.watch.wake();
+        assert!(w.watch.open(w.limits).is_ok());
+    }
+
+    #[test]
+    fn a_watch_that_stays_not_offering_cannot_be_opened_after_a_wake_until_it_offers_by_itself() {
+        let w = simulated();
+        w.sim().not_offering_even_when_woken();
+
+        w.watch.wake();
+        assert_eq!(w.watch.open(w.limits).err(), Some(WatchError::NotOffering));
+
+        // As on macOS, a few seconds after plugging in.
+        w.sim().start_offering();
+        assert!(w.watch.open(w.limits).is_ok());
+    }
+
+    #[test]
     fn only_one_session_holds_the_watch_at_a_time() {
         let w = simulated();
         let first = w.open();

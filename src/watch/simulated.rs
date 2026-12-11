@@ -43,6 +43,10 @@ struct Switches {
     /// as the count it was opened under.
     unplugs: u64,
     held_elsewhere: bool,
+    /// The watch is plugged in but does not offer its music storage.
+    not_offering: bool,
+    /// A wake leaves the watch not offering its storage.
+    stays_not_offering: bool,
     /// A session of this program holds the watch (under this unplug count).
     held_by_us: Option<u64>,
     /// Pull the cable once this many more bytes have been sent.
@@ -200,6 +204,32 @@ impl SimulatedWatch {
         self.switches(|s| s.held_elsewhere = held);
     }
 
+    /// The watch is plugged in but does not offer its music storage until
+    /// it is woken ([`Watch::wake`]): opening fails with
+    /// [`WatchError::NotOffering`] until then.
+    pub fn not_offering_until_woken(&self) {
+        self.switches(|s| {
+            s.not_offering = true;
+            s.stays_not_offering = false;
+        });
+    }
+
+    /// The watch is plugged in but does not offer its music storage, and a
+    /// wake does not change that: opening fails with
+    /// [`WatchError::NotOffering`] until [`SimulatedWatch::start_offering`].
+    pub fn not_offering_even_when_woken(&self) {
+        self.switches(|s| {
+            s.not_offering = true;
+            s.stays_not_offering = true;
+        });
+    }
+
+    /// The watch offers its music storage by itself, without a wake (as it
+    /// does on macOS a few seconds after it is plugged in).
+    pub fn start_offering(&self) {
+        self.switches(|s| s.not_offering = false);
+    }
+
     /// Plugs the watch back in.
     pub fn plug_in(&self) {
         self.switches(|s| s.unplugged = false);
@@ -252,6 +282,9 @@ impl Watch for SimulatedWatch {
         if switches.unplugged {
             return Err(WatchError::NoWatch);
         }
+        if switches.not_offering {
+            return Err(WatchError::NotOffering);
+        }
         if switches.held_elsewhere || switches.held_by_us == Some(switches.unplugs) {
             return Err(WatchError::HeldElsewhere);
         }
@@ -261,6 +294,10 @@ impl Watch for SimulatedWatch {
             limits,
             plugged_in_as: switches.unplugs,
         }))
+    }
+
+    fn wake(&self) {
+        self.switches(|s| s.not_offering &= s.stays_not_offering);
     }
 
     fn is_simulated(&self) -> bool {

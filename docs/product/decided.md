@@ -2,6 +2,7 @@
 
 _Every decision, newest first. Format: `D-<n> <date> [me|data:src|assumed|inferred] <decision> — <why> (bead <id>)`_
 
+- D-58 2026-12-11 [assumed] A watch that is plugged in but not offering its music storage is woken only when I press the button, never by the app on its own — on a computer running Garmin's own program an automatic restart of the cable connection could cut its sync; on my Linux box the restart is what brought the watch in; spec W3 updated (bead garmin-music-manager-0n9.30)
 - D-57 2026-12-11 [assumed] A real song the audio check refuses is repaired on the way when ffmpeg is there (rewritten without re-encoding) instead of being refused; a cover picture may be lost in the repaired copy, the library file is never touched — both of my real songs with damaged tags came out playable with title, artist and album; spec C3a updated (bead garmin-music-manager-0n9.29)
 - D-56 2026-12-11 [me] The web UI does not follow the Omarchy theme now; that comes later with the Omarchy panel, as planned for slice 3 (D-33) — I said "do it later as it was planned" (bead garmin-music-manager-avf)
 - D-55 2026-12-11 [assumed] No listening position is read from the watch in slice 1: a file played part-way showed no change over the cable, so the listening state stays the one I set by hand (spec S1); whether a file played to the end shows is still open and would be a follow-up — I said to go on without waiting for my check of the test titles (bead garmin-music-manager-0n9.4)

@@ -17,7 +17,7 @@ Terms are in [the glossary](../../product/glossary.md).
 
 - **W1** With the watch plugged in and in MTP mode, the app shows its name, used and free space, and the number of audio files within 20 s of the first connect and 5 s after that. Free space is within 1 % of the watch's own storage screen.
 - **W2** It lists every audio file in the watch's music, podcast and audiobook folders by kind, including files this tool did not copy. Those show as "not in the library". A folder the watch refuses to list is left out and named in one line ("1 folder on the watch could not be read: Music/<name>"); everything else is shown and can be copied to.
-- **W3** No watch: the app says so in one line and names the two things to check (data cable, USB Mode = MTP). The library stays usable; Copy is off. A watch plugged in later appears within 5 s without a reload.
+- **W3** No watch: the app says so in one line and names the two things to check (data cable, USB Mode = MTP). The library stays usable; Copy is off. A watch plugged in later appears within 5 s without a reload. A Garmin watch that is on the cable but not offering its music storage for 5 s is its own state: the app says so, names what to do on the watch, and offers "Wake the watch", which starts the watch's cable connection again. The app never does that by itself.
 - **W4** Another program holds the watch: the app says so and offers Retry. No watch operation waits more than 30 s without progress; it is ended with a message.
 - **W5** Unplugging at any time shows "no watch" within 5 s. The app keeps running.
 - **W6** The watch's identity file (serial number, unlock codes) is never shown, stored or logged.

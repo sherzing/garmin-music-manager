@@ -980,6 +980,88 @@ async fn a_watch_held_by_another_program_shows_its_line_and_retry_brings_it_in()
     ui.close().await;
 }
 
+/// A Garmin watch on the cable that does not offer its music storage: the
+/// pane says so in one line, names what to do on the watch, and offers a
+/// wake, which works from the keyboard and brings the watch in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_not_offering_its_storage_shows_its_line_the_checks_and_a_wake_that_brings_it_in() {
+    let ui = Ui::open(Setup {
+        prepare: Some(Box::new(|watch| watch.not_offering_until_woken())),
+        ..Setup::default()
+    })
+    .await;
+
+    ui.wait_for_text(
+        "#watch",
+        "A Garmin watch is plugged in but is not offering its music storage.",
+    )
+    .await;
+    let pane = ui.text("#watch").await;
+    let lines: Vec<&str> = pane.lines().map(str::trim).collect();
+    for check in [
+        "Wait a few seconds: the watch switches by itself.",
+        "Unlock the watch and answer any question on its screen.",
+        "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
+    ] {
+        assert!(lines.contains(&check), "{pane}");
+    }
+    assert!(!pane.contains("No watch found"), "{pane}");
+    assert!(!pane.contains("Retry"), "{pane}");
+    ui.wait_for_text("#tray", "Plug in the watch to copy.")
+        .await;
+
+    let focused: bool = ui
+        .eval(
+            "(() => { const b = [...document.querySelectorAll('#watch button')]
+               .find(b => b.innerText.trim() === 'Wake the watch');
+             if (!b) return false; b.focus(); return document.activeElement === b; })()",
+        )
+        .await;
+    assert!(focused, "no Wake the watch button to focus: {pane}");
+    ui.press("Enter").await;
+
+    ui.wait_until(
+        "the woken watch is in",
+        "document.querySelector('#watch').innerText.includes('Simulated watch')",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert_eq!(ui.text("#problem").await.trim(), "");
+    ui.close().await;
+}
+
+/// After a wake the pane says the watch was asked to start again, in place
+/// of the button, while the app waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_wake_the_pane_says_the_watch_was_asked_to_start_again_instead_of_the_button() {
+    let ui = Ui::open(Setup {
+        prepare: Some(Box::new(|watch| watch.not_offering_even_when_woken())),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text(
+        "#watch",
+        "A Garmin watch is plugged in but is not offering its music storage.",
+    )
+    .await;
+
+    ui.click_button("#watch", "Wake the watch").await;
+
+    ui.wait_for_text(
+        "#watch",
+        "Asked the watch to start again; this can take 20 seconds.",
+    )
+    .await;
+    let pane = ui.text("#watch").await;
+    assert!(
+        pane.contains("A Garmin watch is plugged in but is not offering its music storage."),
+        "{pane}"
+    );
+    assert!(!pane.contains("Wake the watch"), "{pane}");
+    assert_eq!(ui.text("#problem").await.trim(), "");
+    ui.close().await;
+}
+
 /// Spec P2: without ffmpeg a pick that needs converting is marked, the tray
 /// says it will not be copied and why, and the rest still copies.
 #[tokio::test(flavor = "multi_thread")]

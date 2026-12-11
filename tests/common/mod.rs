@@ -314,6 +314,8 @@ pub fn fast_watch_timing() -> WatchTiming {
         limits: Limits {
             no_progress: watch::TEST_LIMIT,
         },
+        not_offering_grace: std::time::Duration::ZERO,
+        after_wake: std::time::Duration::from_secs(30),
     }
 }
 

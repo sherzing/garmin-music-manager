@@ -528,6 +528,7 @@ dependencies = [
  "gethostname",
  "lofty",
  "mtp-rs",
+ "nusb",
  "serde",
  "serde_json",
  "tempfile",

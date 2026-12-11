@@ -20,6 +20,14 @@ _Avoid_: sync, transfer, upload, send
 Stored on the watch right now.
 _Avoid_: synced, transferred, downloaded
 
+**Not offering its music storage**:
+The watch is plugged in and seen on the cable, but shows no way to reach its audio. Not the same as no watch: the cable works.
+_Avoid_: not in MTP mode, stuck, not mounted
+
+**Wake**:
+Asking a watch that is not offering its music storage to start its cable connection again, so that it does. Only ever done because I pressed the button.
+_Avoid_: reset, reconnect, restart the watch
+
 **Simulated watch**:
 A folder on the computer that stands in for the watch, for trying the app and for tests. The page marks it as simulated.
 _Avoid_: fake watch, mock, virtual watch

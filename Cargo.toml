@@ -17,6 +17,9 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 gethostname = "1.1.0"
 lofty = { version = "0.26.0", default-features = false }
 mtp-rs = "0.41.1"
+# Lists USB devices to tell a Garmin watch that offers no MTP from no watch,
+# and resets it on a wake. Already in the tree through mtp-rs, same version.
+nusb = "0.2.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }

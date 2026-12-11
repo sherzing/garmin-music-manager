@@ -1174,6 +1174,7 @@ fn reason(error: &WatchError) -> String {
     match error {
         WatchError::NoWatch | WatchError::Unplugged => "the watch was unplugged".to_string(),
         WatchError::NotAnswering => "the watch stopped answering".to_string(),
+        WatchError::NotOffering => "the watch is not offering its music storage".to_string(),
         WatchError::HeldElsewhere => "another program holds the watch".to_string(),
         WatchError::Stopped => "stopped".to_string(),
         WatchError::Refused(why) => format!("the watch refused: {why}"),

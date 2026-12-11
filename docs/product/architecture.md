@@ -23,7 +23,7 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 | Dotfile | `src/config.rs` | Reads `~/.config/garmin-music-manager/config.toml`: library folders per kind, listen address and port, the ffmpeg program. A missing file means an empty library and a note saying where to create it. |
 | Library | `src/library/`, `src/scanner.rs` | Walks the folders, reads tags, groups files into pick units (album, track, show with episodes, book), and searches them. The index is cached, so a later start shows the last scan at once. The scan publishes its growth every few seconds. |
 | Watch port | `src/watch/mod.rs` | The one boundary to the watch: open, name, space, list, create folder, send, delete, read. Everything else in the program talks to the watch only through it. |
-| Real watch | `src/watch/mtp.rs` | The watch port over MTP, on the `mtp-rs` library. Finds the watch by its USB vendor and an interface that speaks MTP, never by a model list. Holds the watch with one session and lets go of all of it when the session ends. Refuses a name that is already in a folder before sending, without regard to case. Never lists or reads below `GARMIN/` and never keeps the serial number. `gmm serve` uses it unless told to simulate. |
+| Real watch | `src/watch/mtp.rs` | The watch port over MTP, on the `mtp-rs` library. Finds the watch by its USB vendor and an interface that speaks MTP, never by a model list. Holds the watch with one session and lets go of all of it when the session ends. Refuses a name that is already in a folder before sending, without regard to case. Never lists or reads below `GARMIN/` and never keeps the serial number. A Garmin device on the cable that shows no MTP is reported as a watch not offering its music storage; a wake resets that device's USB connection and nothing else. `gmm serve` uses it unless told to simulate. |
 | Simulated watch | `src/watch/simulated.rs` | A watch port backed by a folder, with switches for the failures a real watch shows: unplugged, held by another program, stops answering, drops a file, refuses a reused name. Tests run against it, and `gmm serve --simulated-watch <folder>` uses it. |
 | Watch keeper | `src/watch/keeper.rs` | One thread owns the watch: it keeps looking for it, holds the one session, polls free space, and runs each copy. Nothing else touches the watch. |
 | On the watch | `src/on_watch.rs` | Decides whether a library file is on the watch: by the copy record, else by tags, else by file name and size. |
@@ -71,6 +71,7 @@ Tests exist only at five seams, each driven from outside:
 
 ## Not built yet
 
-- The real watch from Linux is built but not yet checked against a watch; from macOS it is.
+- A copy through the app from a Linux library to the real watch has not been done; the watch port itself is checked against the real watch from Linux and from macOS.
+- Whether a wake brings the real watch in has not been tried with the app (it did with the system's own reset tool).
 - Title and artist for files on the watch that are not in the library: the watch reports them, the app does not read them yet.
 - Playlists and removing from the watch are later slices.

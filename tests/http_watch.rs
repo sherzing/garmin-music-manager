@@ -33,6 +33,14 @@ async fn with_no_watch_the_status_says_so_and_names_the_two_things_to_check() {
         "{checks:?}"
     );
     assert!(checks[1].as_str().unwrap().contains("MTP"), "{checks:?}");
+    // Where the setting is, as Garmin's manual has it.
+    assert!(
+        checks[1]
+            .as_str()
+            .unwrap()
+            .contains("(Watch Settings > System > Advanced > USB Mode)"),
+        "{checks:?}"
+    );
 }
 
 /// A simulated watch of 1,000,000 bytes in `dir/watch`.
@@ -178,6 +186,142 @@ async fn a_watch_held_by_another_program_is_reported_with_retry_and_retry_takes_
     let (status, _) = common::post_json(&app, "/api/watch/retry").await;
     assert_eq!(status, 202);
     wait_for_watch(&app, "plugged_in").await;
+}
+
+#[tokio::test]
+async fn a_watch_not_offering_its_storage_is_reported_with_what_to_do_on_the_watch_and_a_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.not_offering_until_woken();
+    let app = start_with_watch(dir.path(), "", watch);
+
+    let status = wait_for_watch(&app, "not_offering").await;
+
+    assert_eq!(
+        status,
+        json!({
+            "state": "not_offering", "simulated": true,
+            "message": "A Garmin watch is plugged in but is not offering its music storage.",
+            "checks": [
+                "Wait a few seconds: the watch switches by itself.",
+                "Unlock the watch and answer any question on its screen.",
+                "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
+            ],
+            "wake": "/api/watch/wake",
+        })
+    );
+}
+
+/// The app with `watch` that looks once at the start, then only when asked
+/// to.
+fn start_looking_only_when_asked(dir: &Path, watch: SimulatedWatch) -> App {
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let timing = WatchTiming {
+        poll: Duration::from_secs(3600),
+        ..common::fast_watch_timing()
+    };
+    App::with_timing(&config, watch, common::places(dir), timing).unwrap()
+}
+
+#[tokio::test]
+async fn a_wake_answers_at_once_and_the_woken_watch_is_shown_as_plugged_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.not_offering_until_woken();
+    let app = start_looking_only_when_asked(dir.path(), watch);
+    wait_for_watch(&app, "not_offering").await;
+
+    let (status, _) = common::post_json(&app, "/api/watch/wake").await;
+
+    assert_eq!(status, 202);
+    wait_for_watch(&app, "plugged_in").await;
+}
+
+/// The watch state after the keeper has had many looks (every 20 ms).
+async fn state_after_many_looks(app: &App) -> serde_json::Value {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    common::get_json(app, "/api/status").await.1["watch"]["state"].clone()
+}
+
+#[tokio::test]
+async fn a_watch_not_offering_for_less_than_the_grace_keeps_the_state_before_and_appears_once_it_offers()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.not_offering_until_woken();
+    let switches = watch.clone();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let timing = WatchTiming {
+        not_offering_grace: Duration::from_secs(3600),
+        ..common::fast_watch_timing()
+    };
+    let app = App::with_timing(&config, watch, common::places(dir.path()), timing).unwrap();
+
+    assert_eq!(state_after_many_looks(&app).await, "looking");
+    switches.unplug();
+    wait_for_watch(&app, "none").await;
+    switches.plug_in();
+    assert_eq!(state_after_many_looks(&app).await, "none");
+
+    // As on macOS, a few seconds after plugging in: no wake needed.
+    switches.start_offering();
+    wait_for_watch(&app, "plugged_in").await;
+}
+
+/// Waits until the status's `watch` part has `what`, and gives it.
+async fn wait_for_watch_with(
+    app: &App,
+    what: &str,
+    has: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let mut last = serde_json::Value::Null;
+    for _ in 0..250 {
+        last = common::get_json(app, "/api/status").await.1["watch"].clone();
+        if has(&last) {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the watch did not get {what} within 5 s; last: {last}");
+}
+
+#[tokio::test]
+async fn after_a_wake_the_status_says_so_through_the_watchs_absence_until_the_wait_is_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.not_offering_even_when_woken();
+    let switches = watch.clone();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let timing = WatchTiming {
+        after_wake: Duration::from_millis(1500),
+        ..common::fast_watch_timing()
+    };
+    let app = App::with_timing(&config, watch, common::places(dir.path()), timing).unwrap();
+    wait_for_watch(&app, "not_offering").await;
+
+    common::post_json(&app, "/api/watch/wake").await;
+    let waking = wait_for_watch_with(&app, "a waking line", |w| w["waking"].is_string()).await;
+
+    assert_eq!(
+        waking,
+        json!({
+            "state": "not_offering", "simulated": true,
+            "message": "A Garmin watch is plugged in but is not offering its music storage.",
+            "checks": [
+                "Wait a few seconds: the watch switches by itself.",
+                "Unlock the watch and answer any question on its screen.",
+                "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
+            ],
+            "waking": "Asked the watch to start again; this can take 20 seconds.",
+        })
+    );
+    // A reset watch leaves USB for a while before it comes back.
+    switches.unplug();
+    assert_eq!(state_after_many_looks(&app).await, "not_offering");
+    wait_for_watch(&app, "none").await;
 }
 
 #[tokio::test]

@@ -58,6 +58,7 @@ pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
         .route("/api/library/rescan", post(rescan))
         .route("/api/watch/files", get(watch_files))
         .route("/api/watch/retry", post(watch_retry))
+        .route("/api/watch/wake", post(watch_wake))
         .route("/api/listening/step", post(listening_step))
         .route("/api/listening/set", post(listening_set))
         .merge(crate::copy_api::routes())
@@ -166,8 +167,19 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
 /// The things to check when no watch is found (spec W3).
 const CHECKS: [&str; 2] = [
     "A data cable: many charging cables carry no data. Plug straight into the computer.",
-    "USB Mode = MTP on the watch (Settings > System > USB Mode).",
+    "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
 ];
+
+/// What to do on the watch when it is plugged in but not offering its
+/// music storage, in the order the cause is likeliest.
+const NOT_OFFERING_CHECKS: [&str; 3] = [
+    "Wait a few seconds: the watch switches by itself.",
+    "Unlock the watch and answer any question on its screen.",
+    "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
+];
+
+/// Where the UI sends a wake.
+const WAKE: &str = "/api/watch/wake";
 
 /// Where the UI sends a Retry.
 const RETRY: &str = "/api/watch/retry";
@@ -182,6 +194,17 @@ fn watch_status(seen: &Seen, simulated: bool) -> serde_json::Value {
         Seen::None => serde_json::json!({
             "state": "none", "simulated": simulated,
             "message": "No watch found.", "checks": CHECKS,
+        }),
+        Seen::NotOffering { waking: false } => serde_json::json!({
+            "state": "not_offering", "simulated": simulated,
+            "message": crate::watch::WatchError::NotOffering.to_string(),
+            "checks": NOT_OFFERING_CHECKS, "wake": WAKE,
+        }),
+        Seen::NotOffering { waking: true } => serde_json::json!({
+            "state": "not_offering", "simulated": simulated,
+            "message": crate::watch::WatchError::NotOffering.to_string(),
+            "checks": NOT_OFFERING_CHECKS,
+            "waking": "Asked the watch to start again; this can take 20 seconds.",
         }),
         Seen::Unplugged => serde_json::json!({
             "state": "unplugged", "simulated": simulated,
@@ -586,6 +609,14 @@ async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
 /// its files again. `/api/status` follows.
 async fn watch_retry(State(state): State<Arc<AppState>>) -> StatusCode {
     state.keeper.retry();
+    StatusCode::ACCEPTED
+}
+
+/// Wakes a watch that is plugged in but not offering its music storage.
+/// Answers at once: the keeper wakes it and looks again; `/api/status`
+/// follows.
+async fn watch_wake(State(state): State<Arc<AppState>>) -> StatusCode {
+    state.keeper.wake_the_watch();
     StatusCode::ACCEPTED
 }
 

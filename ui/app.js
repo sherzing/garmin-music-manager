@@ -27,6 +27,7 @@ const api = {
   status: () => api.get('/api/status'),
   watchFiles: () => api.get('/api/watch/files'),
   retryWatch: path => api.post(path || '/api/watch/retry'),
+  wakeWatch: path => api.post(path || '/api/watch/wake'),
   library(f) {
     const p = new URLSearchParams({q: f.q, kind: f.kind, place: plugged() ? f.place : 'everything'});
     if (f.listening !== 'any') p.set('listening', f.listening);
@@ -103,7 +104,7 @@ const WATCH_SVG = '<svg width="34" height="34" viewBox="0 0 34 34" fill="none" s
 // ---------- the watch pane ----------
 const WATCH_STATE_LABEL = {
   looking: 'Looking for the watch', none: 'No watch', unplugged: 'No watch', held: 'Held by another program',
-  not_answering: 'Not answering', failed: 'Failed',
+  not_answering: 'Not answering', failed: 'Failed', not_offering: 'Not offering its storage',
 };
 
 // A full watch holds hundreds of files: a kind with more than this many is
@@ -143,11 +144,13 @@ function watchRow(f) {
 }
 
 function watchProblem(w) {
-  const tone = w.state === 'held' ? 'warn' : (w.state === 'failed' || w.state === 'not_answering') ? 'bad' : '';
+  const tone = (w.state === 'held' || w.state === 'not_offering') ? 'warn' : (w.state === 'failed' || w.state === 'not_answering') ? 'bad' : '';
   // The things to check, each on a line of its own.
   const checks = (w.checks || []).map(c => `<li>${esc(c)}</li>`).join('');
   return `<div class="problem"><p class="msg ${tone}"><strong>${esc(w.message)}</strong></p>${checks ? `<ul class="checks">${checks}</ul>` : ''}
-    ${w.retry ? `<button class="btn" data-act="retry-watch" data-path="${esc(w.retry)}">Retry</button>` : ''}</div>`;
+    ${w.retry ? `<button class="btn" data-act="retry-watch" data-path="${esc(w.retry)}">Retry</button>` : ''}
+    ${w.wake ? `<button class="btn" data-act="wake-watch" data-path="${esc(w.wake)}">Wake the watch</button>` : ''}
+    ${w.waking ? `<p class="note">${esc(w.waking)}</p>` : ''}</div>`;
 }
 
 function renderWatch() {
@@ -768,6 +771,7 @@ const actions = {
     await showListening(body.listening);
   },
   'retry-watch': b => api.retryWatch(b.dataset.path),
+  'wake-watch': b => api.wakeWatch(b.dataset.path),
   rescan: () => api.rescan(),
   async expand(b) {
     const id = b.dataset.id, unit = S.units.find(u => u.id === id);

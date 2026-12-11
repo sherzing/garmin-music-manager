@@ -5,6 +5,7 @@
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::{Session, Space, Stop, Watch, WatchError, WatchFile, WatchTiming, audio_files};
 
@@ -15,6 +16,12 @@ pub(crate) enum Seen {
     Looking,
     /// No watch plugged in.
     None,
+    /// A Garmin watch is plugged in but does not offer its music storage.
+    /// `waking`: the app asked it to start again a moment ago (a wake), and
+    /// waits for it.
+    NotOffering {
+        waking: bool,
+    },
     /// Another program holds the watch.
     Held,
     /// The watch was unplugged while the app ran, and is not back.
@@ -51,8 +58,10 @@ pub(crate) type Job =
 pub(crate) type OnOpen = Box<dyn Fn(&mut dyn Session) + Send>;
 
 /// Why the keeper is woken before its next look.
-enum Wake {
+enum Call {
     Retry,
+    /// Wake a watch that is plugged in but not offering its storage.
+    WakeTheWatch,
     Job(Job),
 }
 
@@ -60,7 +69,7 @@ enum Wake {
 pub(crate) struct Keeper {
     shared: Arc<Shared>,
     simulated: bool,
-    wake: Mutex<mpsc::Sender<Wake>>,
+    wake: Mutex<mpsc::Sender<Call>>,
 }
 
 impl Keeper {
@@ -88,14 +97,21 @@ impl Keeper {
 
     /// Looks for the watch again now, without waiting for the next look.
     pub fn retry(&self) {
-        let _ = self.wake.lock().unwrap().send(Wake::Retry);
+        let _ = self.wake.lock().unwrap().send(Call::Retry);
+    }
+
+    /// Wakes a watch that is plugged in but not offering its music storage
+    /// ([`Watch::wake`]), then looks for it again. Does nothing in any other
+    /// state.
+    pub fn wake_the_watch(&self) {
+        let _ = self.wake.lock().unwrap().send(Call::WakeTheWatch);
     }
 
     /// Runs `job` on the keeper's thread as soon as it is free. The keeper's
     /// looks wait while the job runs; afterwards it reads the watch's files
     /// again, then runs what the job gave back.
     pub fn run_job(&self, job: Job) {
-        let _ = self.wake.lock().unwrap().send(Wake::Job(job));
+        let _ = self.wake.lock().unwrap().send(Call::Job(job));
     }
 
     pub fn is_simulated(&self) -> bool {
@@ -108,7 +124,7 @@ fn run(
     watch: Box<dyn Watch>,
     timing: WatchTiming,
     on_open: OnOpen,
-    woken: mpsc::Receiver<Wake>,
+    woken: mpsc::Receiver<Call>,
 ) {
     let set = |seen: Seen| {
         let mut last = shared.seen.lock().unwrap();
@@ -125,11 +141,27 @@ fn run(
     };
     // The watch while this program holds it, and how it last looked.
     let mut held: Option<(Box<dyn Session>, Arc<OnWatch>)> = None;
-    let mut wake: Option<Wake> = None;
+    let mut wake: Option<Call> = None;
+    // Since when the watch has been seen not offering its storage, look
+    // after look.
+    let mut not_offering_since: Option<Instant> = None;
+    // When the watch was last woken, until it is in or something else
+    // happens.
+    let mut woken_at: Option<Instant> = None;
     loop {
         let mut after_job: Option<Box<dyn FnOnce() + Send>> = None;
+        if let Some(Call::WakeTheWatch) = wake {
+            // Only ever when the watch is not offering its storage, so a wake
+            // never touches a watch that is in.
+            let not_offering = matches!(*shared.seen.lock().unwrap(), Seen::NotOffering { .. });
+            if held.is_none() && not_offering {
+                watch.wake();
+                woken_at = Some(Instant::now());
+            }
+            wake = None;
+        }
         let looked = match (held.take(), wake.take()) {
-            (held, Some(Wake::Job(job))) => {
+            (held, Some(Call::Job(job))) => {
                 let session = match held {
                     Some((session, _)) => Ok(session),
                     None => open(),
@@ -149,10 +181,10 @@ fn run(
                 let on_watch = Arc::new(look(session.as_mut())?);
                 Ok((session, on_watch))
             }),
-            (Some((mut session, _)), Some(Wake::Retry)) => {
+            (Some((mut session, _)), Some(Call::Retry)) => {
                 look(session.as_mut()).map(|on_watch| (session, Arc::new(on_watch)))
             }
-            (Some((mut session, before)), None) => {
+            (Some((mut session, before)), None | Some(Call::WakeTheWatch)) => {
                 // Between Retries only the space is read: it is cheap, and
                 // it is how an unplugged watch is noticed.
                 session
@@ -168,16 +200,33 @@ fn run(
                     .map(|on_watch| (session, on_watch))
             }
         };
+        if !matches!(looked, Err(WatchError::NotOffering)) {
+            not_offering_since = None;
+        }
+        if !matches!(looked, Err(WatchError::NotOffering | WatchError::NoWatch)) {
+            woken_at = None;
+        }
+        // A woken watch leaves USB for a while before it comes back: until
+        // it is in, or the wait is over, the app keeps saying it is waking.
+        let waking = woken_at.is_some_and(|at| at.elapsed() < timing.after_wake);
         match looked {
             Ok((session, on_watch)) => {
                 set(Seen::PluggedIn(on_watch.clone()));
                 held = Some((session, on_watch));
             }
+            Err(WatchError::NoWatch) if waking => set(Seen::NotOffering { waking }),
             Err(WatchError::NoWatch) => {
                 // Once unplugged, the watch stays "unplugged" until it is back.
                 let unplugged = matches!(*shared.seen.lock().unwrap(), Seen::Unplugged);
                 if !unplugged {
                     set(Seen::None);
+                }
+            }
+            Err(WatchError::NotOffering) => {
+                let since = *not_offering_since.get_or_insert_with(Instant::now);
+                let shown = matches!(*shared.seen.lock().unwrap(), Seen::NotOffering { .. });
+                if waking || shown || since.elapsed() >= timing.not_offering_grace {
+                    set(Seen::NotOffering { waking });
                 }
             }
             Err(error) => set(lost(error)),
@@ -200,6 +249,7 @@ fn lost(error: WatchError) -> Seen {
         WatchError::Unplugged => Seen::Unplugged,
         WatchError::NotAnswering => Seen::NotAnswering,
         WatchError::NoWatch => Seen::None,
+        WatchError::NotOffering => Seen::NotOffering { waking: false },
         WatchError::Refused(_) | WatchError::Stopped => Seen::Failed(error.to_string()),
     }
 }
@@ -224,6 +274,9 @@ fn log(seen: &Seen) {
     match seen {
         Seen::Looking => {}
         Seen::None => eprintln!("gmm: no watch found"),
+        Seen::NotOffering { .. } => {
+            eprintln!("gmm: a Garmin watch is plugged in but not offering its music storage")
+        }
         Seen::Held => eprintln!("gmm: another program holds the watch"),
         Seen::Unplugged => eprintln!("gmm: the watch was unplugged"),
         Seen::NotAnswering => eprintln!("gmm: the watch stopped answering; let go of it"),
