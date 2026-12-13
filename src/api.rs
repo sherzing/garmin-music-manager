@@ -199,7 +199,7 @@ fn not_offering_status(
         return serde_json::json!({
             "state": "not_offering", "simulated": simulated,
             "waiting": "A Garmin watch is plugged in. Waiting for it to offer its music \
-                        storage; this can take 20 seconds.",
+                        storage; this can take a minute.",
         });
     }
     let mut status = serde_json::json!({
@@ -208,7 +208,7 @@ fn not_offering_status(
         "checks": NOT_OFFERING_CHECKS,
     });
     if waking {
-        status["waking"] = "Asked the watch to start again; this can take 20 seconds.".into();
+        status["waking"] = "Asked the watch to start again; this can take a minute.".into();
     } else {
         status["wake"] = WAKE.into();
     }

@@ -190,8 +190,9 @@ impl Default for WatchTiming {
         WatchTiming {
             poll: Duration::from_secs(2),
             limits: Limits::default(),
-            not_offering_grace: Duration::from_secs(30),
-            after_wake: Duration::from_secs(30),
+            // The real watch took 47 s from plugging in to offering MTP.
+            not_offering_grace: Duration::from_secs(90),
+            after_wake: Duration::from_secs(90),
         }
     }
 }
@@ -382,5 +383,23 @@ pub struct NoWatch;
 impl Watch for NoWatch {
     fn open(&self, _limits: Limits) -> Result<Box<dyn Session>, WatchError> {
         Err(WatchError::NoWatch)
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn the_waits_outlast_the_time_the_real_watch_took_to_offer_its_storage() {
+        // Measured on the real watch from macOS on 2026-12-13: 47 s from
+        // plugging in to offering MTP, with nothing pressed. A wake starts
+        // that time again, so neither wait may end before it, with room.
+        let measured = Duration::from_secs(47);
+        let room = Duration::from_secs(30);
+        let timing = WatchTiming::default();
+
+        assert!(timing.not_offering_grace >= measured + room);
+        assert!(timing.after_wake >= measured + room);
     }
 }

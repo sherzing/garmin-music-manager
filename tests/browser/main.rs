@@ -1046,7 +1046,7 @@ async fn a_watch_not_offering_yet_is_waited_for_calmly_and_shown_once_it_offers(
     ui.wait_for_text(
         "#watch",
         "A Garmin watch is plugged in. Waiting for it to offer its music storage; this can \
-         take 20 seconds.",
+         take a minute.",
     )
     .await;
     let pane = ui.text("#watch").await;
@@ -1095,7 +1095,7 @@ async fn after_a_wake_the_pane_says_the_watch_was_asked_to_start_again_instead_o
 
     ui.wait_for_text(
         "#watch",
-        "Asked the watch to start again; this can take 20 seconds.",
+        "Asked the watch to start again; this can take a minute.",
     )
     .await;
     let pane = ui.text("#watch").await;

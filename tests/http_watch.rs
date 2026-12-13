@@ -269,7 +269,7 @@ async fn a_watch_not_offering_within_the_grace_is_shown_waiting_without_checks_o
         json!({
             "state": "not_offering", "simulated": true,
             "waiting": "A Garmin watch is plugged in. Waiting for it to offer its music \
-                        storage; this can take 20 seconds.",
+                        storage; this can take a minute.",
         })
     );
     // Look after look, it stays so while the grace runs.
@@ -383,7 +383,7 @@ async fn after_a_wake_the_status_says_so_through_the_watchs_absence_until_the_wa
                 "Unlock the watch and answer any question on its screen.",
                 "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
             ],
-            "waking": "Asked the watch to start again; this can take 20 seconds.",
+            "waking": "Asked the watch to start again; this can take a minute.",
         })
     );
     // A reset watch leaves USB for a while before it comes back.
