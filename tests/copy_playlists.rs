@@ -295,7 +295,7 @@ fn entries_not_found_and_left_out_are_named_and_kept_out_of_the_list() {
     assert_eq!(
         planned.line,
         "2 tracks: 2 to copy, 0 on the watch; 1 not found; 1 left out (not music). \
-         The playlist is written."
+         The playlist will be written."
     );
     let playlist = &report.playlists[0];
     assert_eq!(playlist.not_found, [MISSING]);
@@ -393,6 +393,10 @@ fn a_changed_playlist_copies_its_new_track_and_replaces_the_list_this_tool_wrote
     let report = s.copy(&[ROAD_TRIP]);
 
     assert_eq!(plan.playlists[0].list, ListAction::Replace);
+    assert_eq!(
+        plan.playlists[0].line,
+        "2 tracks: 1 to copy, 1 on the watch. The playlist on the watch will be replaced."
+    );
     assert_eq!(plan.files, 1);
     assert_eq!(report.playlists[0].list, ListStep::Written);
     assert_eq!(
@@ -964,4 +968,16 @@ fn a_send_under_way_noted_as_a_list_removes_nothing_but_a_list_directly_in_the_m
         b"0:/MUSIC/A.MP3\r\n"
     );
     assert_eq!(s.store.sending_now(), None);
+}
+
+#[test]
+fn the_reports_line_names_tracks_after_the_total_one_track_or_more() {
+    let s = setup_with(|share| list(share, "Road Trip.m3u8", &[RAIN]));
+
+    let report = s.copy(&[ROAD_TRIP]);
+
+    assert_eq!(
+        report.playlists[0].line,
+        "1 of 1 track. The playlist is on the watch."
+    );
 }

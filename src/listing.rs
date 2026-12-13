@@ -16,6 +16,9 @@ pub(crate) enum KindFilter {
     Music,
     Podcasts,
     Audiobooks,
+    /// Playlists only: no pick unit of a kind.
+    #[serde(alias = "playlist")]
+    Playlists,
 }
 
 impl KindFilter {
@@ -25,7 +28,13 @@ impl KindFilter {
             KindFilter::Music => kind == Kind::Music,
             KindFilter::Podcasts => kind == Kind::Podcast,
             KindFilter::Audiobooks => kind == Kind::Audiobook,
+            KindFilter::Playlists => false,
         }
+    }
+
+    /// Whether playlists are listed.
+    pub fn lists_playlists(self) -> bool {
+        matches!(self, KindFilter::All | KindFilter::Playlists)
     }
 }
 

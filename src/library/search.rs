@@ -1,7 +1,7 @@
 //! Search: every typed word, ignoring case, against title, artist, album,
 //! show and author. The hit is the pick unit that holds the match.
 
-use super::{AudioFile, Library, Unit};
+use super::{AudioFile, Library, Playlist, Unit};
 
 /// The lower-case text of one pick unit and of each file in it, made once
 /// per scan so a search only compares.
@@ -69,6 +69,19 @@ fn files_of(unit: &Unit) -> &[AudioFile] {
 }
 
 impl Library {
+    /// The playlists whose name holds every word of `query`, ignoring case,
+    /// by id. Their entries are not searched.
+    pub fn search_playlists(&self, query: &str) -> Vec<&Playlist> {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        self.playlists()
+            .iter()
+            .filter(|p| {
+                let name = p.name.to_lowercase();
+                words.iter().all(|w| name.contains(w))
+            })
+            .collect()
+    }
+
     /// The pick units that match every word of `query`, in listing order. A
     /// word matches when the unit's own fields or one file's fields hold it;
     /// all words must match the unit, or one file in it.

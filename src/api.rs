@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
 use crate::guard::{self, Guard};
-use crate::library::{AudioFile, Kind, Library, Unit};
+use crate::library::{AudioFile, Entry, Kind, Library, Playlist, Unit};
 use crate::listing::{self, Item, KindFilter, ListeningFilter, PlaceFilter};
-use crate::on_watch::{Matches, Placed};
+use crate::on_watch::{Matches, Placed, PlaylistState, playlist_state};
 use crate::scanner::Scanner;
 use crate::store::{Kept, Listening, Store};
-use crate::watch::WatchFile;
 use crate::watch::keeper::{Keeper, Seen};
+use crate::watch::{WatchFile, WatchPlaylist};
 
 /// The UI: plain files in `ui/`, embedded in the program at build time, so
 /// it runs with no network and no build step.
@@ -55,6 +55,7 @@ pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
         .route("/api/status", get(status))
         .route("/api/library", get(library_units))
         .route("/api/library/album", get(album))
+        .route("/api/library/playlist", get(playlist))
         .route("/api/library/rescan", post(rescan))
         .route("/api/watch/files", get(watch_files))
         .route("/api/watch/retry", post(watch_retry))
@@ -100,6 +101,8 @@ struct LibraryStatus {
     music: Vec<FolderStatus>,
     podcasts: Vec<FolderStatus>,
     audiobooks: Vec<FolderStatus>,
+    /// The playlist folders (spec PL4).
+    playlists: Vec<FolderStatus>,
 }
 
 #[derive(Serialize)]
@@ -145,6 +148,14 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
             music: folders(&library, Kind::Music),
             podcasts: folders(&library, Kind::Podcast),
             audiobooks: folders(&library, Kind::Audiobook),
+            playlists: library
+                .playlist_folders()
+                .iter()
+                .map(|f| FolderStatus {
+                    path: f.path.clone(),
+                    reachable: f.reachable,
+                })
+                .collect(),
         },
         scan: ScanStatus {
             running: progress.running,
@@ -411,6 +422,122 @@ fn unit_view<'a>(unit: &'a Unit, known: &Known) -> UnitView<'a> {
     }
 }
 
+/// A playlist as the listing shows it: its counts and where it stands
+/// against the watch (spec PV1, PV2, PV4).
+#[derive(Serialize)]
+struct PlaylistView<'a> {
+    unit: &'static str,
+    id: &'a str,
+    name: &'a str,
+    readable: bool,
+    /// Every entry.
+    entries: usize,
+    /// The entries that are tracks.
+    tracks: usize,
+    tracks_on_watch: usize,
+    not_found: usize,
+    left_out: usize,
+    on_watch: Placed,
+    list: ListState,
+    warning: Option<String>,
+}
+
+/// Where a playlist's list stands on the watch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ListState {
+    NotOnWatch,
+    OnWatch,
+    Changed,
+    NameTaken,
+}
+
+/// The tracks of `playlists`: the matches must cover those outside the
+/// library too.
+fn playlist_tracks(playlists: &[Playlist]) -> impl Iterator<Item = &AudioFile> {
+    playlists
+        .iter()
+        .flat_map(|p| &p.entries)
+        .filter_map(|entry| match entry {
+            Entry::Track(file) => Some(file),
+            _ => None,
+        })
+}
+
+/// The matches for the library's files and the tracks of its playlists.
+fn playlist_matches(library: &Library, on_watch: &[WatchFile], kept: &Kept) -> Matches {
+    Matches::of(
+        library.files().chain(playlist_tracks(library.playlists())),
+        on_watch,
+        kept.copied(),
+    )
+}
+
+/// The library's playlists whose name matches the search `query`, as the
+/// listing shows them, by id.
+fn playlist_views<'a>(
+    library: &'a Library,
+    query: &str,
+    on_watch: &[WatchFile],
+    watch_lists: &[WatchPlaylist],
+    kept: &Kept,
+) -> Vec<PlaylistView<'a>> {
+    let matches = playlist_matches(library, on_watch, kept);
+    library
+        .search_playlists(query)
+        .into_iter()
+        .map(|playlist| playlist_view(playlist, watch_lists, kept, &matches))
+        .collect()
+}
+
+fn playlist_view<'a>(
+    playlist: &'a Playlist,
+    watch_lists: &[WatchPlaylist],
+    kept: &Kept,
+    matches: &Matches,
+) -> PlaylistView<'a> {
+    let (mut tracks, mut tracks_on_watch, mut not_found, mut left_out) = (0, 0, 0, 0);
+    for entry in &playlist.entries {
+        match entry {
+            Entry::Track(file) => {
+                tracks += 1;
+                if matches.has(file) {
+                    tracks_on_watch += 1;
+                }
+            }
+            Entry::NotFound { .. } => not_found += 1,
+            Entry::LeftOut { .. } => left_out += 1,
+        }
+    }
+    let list = match playlist_state(playlist, watch_lists, kept, matches) {
+        PlaylistState::NotOnWatch => ListState::NotOnWatch,
+        PlaylistState::OnWatch(_) => ListState::OnWatch,
+        PlaylistState::Changed(_) => ListState::Changed,
+        PlaylistState::NameTaken(_) => ListState::NameTaken,
+    };
+    let on_watch = if list == ListState::OnWatch {
+        Placed::Yes
+    } else if list == ListState::Changed || tracks_on_watch > 0 {
+        Placed::Partly
+    } else {
+        Placed::No
+    };
+    PlaylistView {
+        unit: "playlist",
+        id: &playlist.id,
+        name: &playlist.name,
+        readable: playlist.readable,
+        entries: playlist.entries.len(),
+        tracks,
+        tracks_on_watch,
+        not_found,
+        left_out,
+        on_watch,
+        list,
+        warning: crate::copy::playlist_warning(tracks),
+    }
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     /// Search words; empty lists everything.
@@ -434,7 +561,9 @@ async fn library_units(
 ) -> Json<serde_json::Value> {
     let library = state.scanner.library();
     let kept = state.store.kept();
-    let on_watch = files_seen(&state.keeper.seen());
+    // One look at the watch for its files and its lists.
+    let seen = state.keeper.seen();
+    let on_watch = files_seen(&seen);
     let matches = Matches::new(&library, &on_watch, kept.copied());
     let known = Known {
         kept: &kept,
@@ -445,7 +574,17 @@ async fn library_units(
             .listening
             .is_none_or(|filter| filter.lets_through(kept.listening(id)))
     };
-    let mut units = Vec::new();
+    // Playlists first. They have no listening state, as albums have none.
+    let mut units: Vec<serde_json::Value> = Vec::new();
+    if query.kind.lists_playlists() && query.listening.is_none() {
+        let watch_lists = lists_seen(&seen);
+        units.extend(
+            playlist_views(&library, &query.q, &on_watch, &watch_lists, &kept)
+                .into_iter()
+                .filter(|view| query.place.lets_through(view.on_watch))
+                .map(|view| serde_json::to_value(view).expect("serialisable")),
+        );
+    }
     for hit in library.search(&query.q) {
         let unit = hit.unit;
         if !query.kind.lets_through(unit.kind()) {
@@ -583,6 +722,76 @@ async fn album(State(state): State<Arc<AppState>>, Query(query): Query<IdQuery>)
     .into_response()
 }
 
+/// One entry of a playlist as the playlist call shows it.
+#[derive(Serialize)]
+#[serde(tag = "entry", rename_all = "snake_case")]
+enum EntryView<'a> {
+    Track {
+        id: &'a str,
+        title: &'a str,
+        artist: Option<&'a str>,
+        album: Option<&'a str>,
+        size: u64,
+        format: &'a str,
+        needs_converting: bool,
+        on_watch: Placed,
+    },
+    LeftOut {
+        /// The path as written in the playlist file.
+        written: &'a str,
+        kind: Kind,
+    },
+    NotFound {
+        /// The path as written in the playlist file.
+        written: &'a str,
+    },
+}
+
+fn entry_view<'a>(entry: &'a Entry, matches: &Matches) -> EntryView<'a> {
+    match entry {
+        Entry::Track(file) => EntryView::Track {
+            id: &file.id,
+            title: &file.title,
+            artist: file.tags.artist.as_deref(),
+            album: file.tags.album.as_deref(),
+            size: file.size,
+            format: &file.format,
+            needs_converting: file.needs_converting,
+            on_watch: matches.placed_one(file),
+        },
+        Entry::LeftOut { written, kind } => EntryView::LeftOut {
+            written,
+            kind: *kind,
+        },
+        Entry::NotFound { written } => EntryView::NotFound { written },
+    }
+}
+
+/// A playlist with its entries in order, each a track (with whether it is
+/// on the watch), left out or not found (spec PV1).
+async fn playlist(State(state): State<Arc<AppState>>, Query(query): Query<IdQuery>) -> Response {
+    let library = state.scanner.library();
+    let Some(playlist) = library.playlist(&query.id) else {
+        return not_found("playlist", &query.id);
+    };
+    let matches = playlist_matches(
+        &library,
+        &files_seen(&state.keeper.seen()),
+        &state.store.kept(),
+    );
+    Json(serde_json::json!({
+        "id": playlist.id,
+        "name": playlist.name,
+        "readable": playlist.readable,
+        "entries": playlist
+            .entries
+            .iter()
+            .map(|e| entry_view(e, &matches))
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
 /// Scans the library again (also the Retry for an unreachable folder). The
 /// scan runs in the background; `/api/status` follows it.
 async fn rescan(State(state): State<Arc<AppState>>) -> StatusCode {
@@ -599,8 +808,18 @@ fn files_seen(seen: &Seen) -> Arc<Vec<WatchFile>> {
     }
 }
 
+/// The playlists on the watch as last seen; none when no watch is plugged
+/// in.
+fn lists_seen(seen: &Seen) -> Arc<Vec<WatchPlaylist>> {
+    match seen {
+        Seen::PluggedIn(on_watch) => on_watch.playlists.clone(),
+        _ => Arc::new(Vec::new()),
+    }
+}
+
 /// The audio files on the watch by kind, as the watch was last seen, each
-/// with whether it matches a file in the library. Empty lists when no watch
+/// with whether it matches a file in the library, and the playlists on the
+/// watch, each with whether this program wrote it (spec PV3). Empty lists when no watch
 /// is plugged in; `state` says which.
 async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let seen = state.keeper.seen();
@@ -626,9 +845,23 @@ async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
         Seen::PluggedIn(on_watch) => on_watch.unreadable_folders.to_vec(),
         _ => Vec::new(),
     };
+    let kept = state.store.kept();
+    let playlists: Vec<serde_json::Value> = lists_seen(&seen)
+        .iter()
+        .map(|list| {
+            serde_json::json!({
+                "path": list.path,
+                "name": list.name,
+                "tracks": list.content.tracks.len(),
+                "readable": list.content.readable,
+                "ours": kept.wrote_list(&list.path),
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "state": watch_state,
         "unreadable_folders": unreadable_folders,
+        "playlists": playlists,
         "music": of_kind(Kind::Music),
         "podcast": of_kind(Kind::Podcast),
         "audiobook": of_kind(Kind::Audiobook),

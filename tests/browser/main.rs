@@ -1531,3 +1531,420 @@ async fn screenshots_of_part_two_for_the_review_against_the_mockup() {
     ui.screenshot(&folder.join("narrow-600.png")).await;
     ui.close().await;
 }
+
+// ---------- playlists (slice 02) ----------
+
+/// The filter library with the playlist folder `share/Playlists` holding
+/// `Road Trip.m3u8` (Rain Song, a file that is not there, Evening Song, the
+/// episode) and `Evening.m3u` (Evening Song). Gives the dotfile text.
+fn playlist_library(dir: &std::path::Path) -> String {
+    let mut config = common::filter_library(dir);
+    let playlists = dir.join("share/Playlists");
+    common::put_text(
+        &playlists,
+        "Road Trip.m3u8",
+        "../Music/rain.mp3\n../Music/missing.mp3\n../Music/Band/First Light/2.mp3\n\
+         ../Podcasts/Show/ep.mp3\n",
+    );
+    common::put_text(
+        &playlists,
+        "Evening.m3u",
+        "../Music/Band/First Light/2.mp3\n",
+    );
+    config.push_str(&format!(
+        "playlists = [{:?}]\n",
+        playlists.to_str().unwrap()
+    ));
+    config
+}
+
+fn with_playlists() -> Setup {
+    Setup {
+        config: Some(Box::new(playlist_library)),
+        ..Setup::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_playlists_chip_lists_only_playlists_each_with_its_counts() {
+    let ui = Ui::open(with_playlists()).await;
+    wait_listed(&ui, "First Light").await;
+
+    ui.click_button("#filters", "Playlists").await;
+
+    wait_not_listed(&ui, "First Light").await;
+    assert!(chosen(&ui, "kind", "Playlists").await);
+    assert_eq!(list_rows(&ui).await.len(), 2, "{:?}", list_rows(&ui).await);
+    let road_trip = row_text(&ui, "#list", "Road Trip").await;
+    assert!(
+        road_trip.contains("2 tracks · 1 not found · 1 left out"),
+        "{road_trip}"
+    );
+    let evening = row_text(&ui, "#list", "Evening").await;
+    assert!(evening.contains("1 track"), "{evening}");
+    assert!(!evening.contains("not found"), "{evening}");
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playlist_opens_to_its_entries_in_order_each_with_its_state() {
+    let mut setup = with_playlists();
+    setup
+        .on_watch
+        .push(("Music/Band/First Light/evening.mp3".into(), "evening.mp3"));
+    let ui = Ui::open(setup).await;
+    wait_listed(&ui, "Road Trip").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+
+    ui.click(r#"#list [data-act="expand"][data-id="playlist:Road Trip.m3u8"]"#)
+        .await;
+
+    ui.wait_for_text("#list", "missing.mp3").await;
+    let at = position(&ui, "Road Trip").await.unwrap();
+    let rows = list_rows(&ui).await;
+    let entry = |n: usize| rows[at + n].clone();
+    assert!(entry(1).contains("rain song"), "{rows:?}");
+    assert!(entry(1).contains("not on the watch"), "{rows:?}");
+    assert!(entry(2).contains("../music/missing.mp3"), "{rows:?}");
+    assert!(entry(2).contains("not found"), "{rows:?}");
+    assert!(entry(3).contains("evening song"), "{rows:?}");
+    assert!(entry(3).contains("on the watch"), "{rows:?}");
+    assert!(!entry(3).contains("not on the watch"), "{rows:?}");
+    assert!(entry(4).contains("../podcasts/show/ep.mp3"), "{rows:?}");
+    assert!(entry(4).contains("left out"), "{rows:?}");
+    assert!(entry(4).contains("podcast"), "{rows:?}");
+    let label: String = ui
+        .eval(r#"document.querySelector('#list [data-act="expand"][data-id="playlist:Road Trip.m3u8"]').getAttribute('aria-label')"#)
+        .await;
+    assert_eq!(label, "Hide the entries of Road Trip");
+    ui.close().await;
+}
+
+/// Whether the library row of `name` carries the mark `mark` (its text in
+/// the mark column, in lower case).
+async fn mark_of(ui: &Ui, name: &str) -> String {
+    ui.eval::<String>(&format!(
+        "(() => {{ const r = [...document.querySelectorAll('#list .row')]
+             .find(r => r.querySelector('.t') && r.querySelector('.t').innerText === {});
+           return r ? r.querySelector('.where').innerText.toLowerCase() : ''; }})()",
+        harness::js_string(name)
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picked_playlist_shows_the_plan_copies_to_done_and_then_shows_as_on_the_watch() {
+    let ui = Ui::open(with_playlists()).await;
+    wait_listed(&ui, "Road Trip").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    assert_eq!(mark_of(&ui, "Road Trip").await, "");
+
+    pick(&ui, &["playlist:Road Trip.m3u8"]).await;
+
+    ui.wait_for_text(
+        "#tray",
+        "2 tracks: 2 to copy, 0 on the watch; 1 not found; 1 left out (not music). \
+         The playlist will be written.",
+    )
+    .await;
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 1 copied. 1 playlist written.")
+        .await;
+    ui.wait_for_text(
+        "#tray",
+        "Road Trip: 2 of 4 tracks; 1 not found; 1 left out (not music). \
+         The playlist is on the watch.",
+    )
+    .await;
+    ui.wait_until(
+        "Road Trip shows as on the watch",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('Road Trip') && r.querySelector('.where.yes'))",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert_eq!(mark_of(&ui, "Road Trip").await, "on the watch");
+    ui.wait_for_text("#watch", "Road Trip").await;
+    let watch = ui.text("#watch").await.to_lowercase();
+    assert!(watch.contains("playlists · 1"), "{watch}");
+    let listed = row_text(&ui, "#watch", "Road Trip").await;
+    assert!(listed.contains("2 tracks"), "{listed}");
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_playlist_whose_file_changed_says_changed_after_a_rescan() {
+    let mut setup = with_playlists();
+    // A list another tool put on the watch, with the name of Evening.
+    setup.prepare = Some(Box::new(|watch| {
+        common::put_bytes(
+            watch.folder(),
+            "Music/Evening.m3u8",
+            b"0:/MUSIC/SOMEONE/ELSE.MP3\r\n",
+        );
+    }));
+    let ui = Ui::open(setup).await;
+    wait_listed(&ui, "Road Trip").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(&ui, &["playlist:Road Trip.m3u8"]).await;
+    ui.wait_for_text("#tray", "The playlist will be written.")
+        .await;
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 1 copied.").await;
+    ui.wait_until(
+        "Road Trip shows as on the watch",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('Road Trip') && r.querySelector('.where.yes'))",
+        FIVE_SECONDS,
+    )
+    .await;
+
+    common::put_text(
+        &ui.dir.path().join("share/Playlists"),
+        "Road Trip.m3u8",
+        "../Music/Band/First Light/2.mp3\n../Music/rain.mp3\n",
+    );
+    let _: bool = ui
+        .eval("fetch('/api/library/rescan', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}).then(() => true)")
+        .await;
+
+    ui.wait_until(
+        "Road Trip says changed",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('Road Trip') && r.querySelector('.where').innerText === 'changed')",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert_eq!(mark_of(&ui, "Evening").await, "name taken");
+    let title: String = ui
+        .eval("[...document.querySelectorAll('#list .row')].find(r => r.querySelector('.t') && r.querySelector('.t').innerText === 'Evening').querySelector('.where').title")
+        .await;
+    assert_eq!(
+        title,
+        "A playlist of this name is on the watch and was not put there by this tool."
+    );
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playlist_folder_that_is_not_reachable_shows_one_line_with_its_path_and_retry() {
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(|dir: &std::path::Path| {
+            let config = common::filter_library(dir);
+            let gone = dir.join("share/Playlists");
+            format!("{config}playlists = [{:?}]\n", gone.to_str().unwrap())
+        })),
+        ..Setup::default()
+    })
+    .await;
+    let folder = ui.dir.path().join("share/Playlists");
+
+    ui.wait_for_text("#libnotes", "Playlist folder not found")
+        .await;
+
+    let line = ui.text("#libnotes").await;
+    assert!(line.contains(folder.to_str().unwrap()), "{line}");
+    assert!(line.contains("Retry"), "{line}");
+    // The rest still works.
+    wait_listed(&ui, "First Light").await;
+    common::put_text(&folder, "Found.m3u8", "../Music/rain.mp3\n");
+    ui.click_button("#libnotes", "Retry").await;
+    wait_listed(&ui, "Found").await;
+    ui.wait_until(
+        "the line is gone",
+        "document.querySelector('#libnotes').innerText.trim() === ''",
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.close().await;
+}
+
+/// Not a check: saves the page with playlists for the review against the
+/// accepted layout. Run with
+/// `cargo test --test browser -- --ignored --exact screenshots_of_playlists_for_the_review`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the review screenshots under docs/"]
+async fn screenshots_of_playlists_for_the_review() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/sdlc/02-playlists/screenshots");
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(|dir: &std::path::Path| {
+            let config = playlist_library(dir);
+            let playlists = dir.join("share/Playlists");
+            common::put_text(
+                &playlists,
+                "Morning Run.m3u8",
+                "../Music/Band/First Light/1.mp3\n../Music/rain.mp3\n../Music/gone.mp3\n\
+                 ../Podcasts/Show/ep.mp3\n../Books/Book/01.m4b\n",
+            );
+            common::put_text(&playlists, "Mixed.m3u8", "../Music/rain.mp3\n");
+            common::put_text(
+                &playlists,
+                "Long Haul.m3u8",
+                &"../Music/rain.mp3\n".repeat(201),
+            );
+            let locked = common::put_text(&playlists, "Locked.m3u8", "../Music/rain.mp3\n");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            config
+        })),
+        // A list another tool put on the watch, with the name of Mixed.
+        prepare: Some(Box::new(|watch| {
+            common::put_bytes(
+                watch.folder(),
+                "Music/Mixed.m3u8",
+                b"0:/MUSIC/OTHER/MIXTAPE.OGG\r\n",
+            );
+        })),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    wait_listed(&ui, "Road Trip").await;
+    ui.click_button("#filters", "Playlists").await;
+    wait_not_listed(&ui, "First Light").await;
+    ui.wait_for_text("#list", "over 200 tracks").await;
+
+    // One playlist opened to its entries: on the watch, not on the watch,
+    // not found, left out.
+    ui.click(r#"#list [data-act="expand"][data-id="playlist:Morning Run.m3u8"]"#)
+        .await;
+    ui.wait_for_text("#list", "01.m4b").await;
+    ui.screenshot(&folder.join("2-a-playlist-opened.png")).await;
+    ui.click(r#"#list [data-act="expand"][data-id="playlist:Morning Run.m3u8"]"#)
+        .await;
+    wait_not_listed(&ui, "01.m4b").await;
+
+    // A picked playlist with the plan in the tray, and one the plan leaves out.
+    pick(
+        &ui,
+        &[
+            "playlist:Road Trip.m3u8",
+            "playlist:Evening.m3u",
+            "playlist:Mixed.m3u8",
+        ],
+    )
+    .await;
+    ui.wait_for_text("#tray", "The playlist will be written.")
+        .await;
+    ui.screenshot(&folder.join("3-picked-with-the-plan.png"))
+        .await;
+
+    // The result after the copy.
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "copied.").await;
+    ui.wait_for_text("#tray", "The playlist is on the watch.")
+        .await;
+    ui.wait_until(
+        "Evening shows as on the watch",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('Evening') && r.querySelector('.where.yes'))",
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.screenshot(&folder.join("4-after-the-copy.png")).await;
+    ui.click_button("#tray", "Close").await;
+
+    // Road Trip changes: after a rescan it says changed. Rows in each state.
+    common::put_text(
+        &ui.dir.path().join("share/Playlists"),
+        "Road Trip.m3u8",
+        "../Music/Band/First Light/2.mp3\n../Music/rain.mp3\n",
+    );
+    let _: bool = ui
+        .eval("fetch('/api/library/rescan', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}).then(() => true)")
+        .await;
+    ui.wait_until(
+        "Road Trip says changed",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('Road Trip') && r.querySelector('.where').innerText === 'changed')",
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.screenshot(&folder.join("1-playlists-in-each-state.png"))
+        .await;
+    ui.close().await;
+
+    // The watch pane with its playlists, in a window tall enough to show
+    // the whole pane.
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(playlist_library)),
+        prepare: Some(Box::new(|watch| {
+            common::put_bytes(
+                watch.folder(),
+                "Music/Mixed.m3u8",
+                b"0:/MUSIC/OTHER/MIXTAPE.OGG\r\n",
+            );
+        })),
+        height: 1150,
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    wait_listed(&ui, "Road Trip").await;
+    pick(&ui, &["playlist:Road Trip.m3u8"]).await;
+    ui.wait_for_text("#tray", "The playlist will be written.")
+        .await;
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 1 copied.").await;
+    ui.wait_for_text("#watch", "Road Trip").await;
+    ui.screenshot(&folder.join("5-the-watch-pane-with-its-playlists.png"))
+        .await;
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picked_playlist_whose_tracks_came_with_another_is_let_go_after_the_copy() {
+    let ui = Ui::open(with_playlists()).await;
+    wait_listed(&ui, "Road Trip").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    // Evening's one track is in Road Trip too: the copy has no item for it.
+    pick(&ui, &["playlist:Road Trip.m3u8", "playlist:Evening.m3u"]).await;
+    ui.wait_for_text("#tray", "Evening: 1 track: 1 to copy")
+        .await;
+
+    ui.click_button("#tray", "Copy to the watch").await;
+
+    ui.wait_for_text("#tray", "2 playlists written.").await;
+    ui.wait_until(
+        "Evening shows as on the watch",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('Evening') && r.querySelector('.where.yes'))",
+        FIVE_SECONDS,
+    )
+    .await;
+    let pressed: Vec<String> = ui
+        .eval("[...document.querySelectorAll('#list [aria-pressed=\"true\"]')].map(b => b.dataset.id)")
+        .await;
+    assert!(pressed.is_empty(), "still picked: {pressed:?}");
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playlist_whose_list_is_not_on_the_watch_has_no_mark_however_many_tracks_are_there() {
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(|dir: &std::path::Path| {
+            let config = playlist_library(dir);
+            let playlists = dir.join("share/Playlists");
+            // Morning Song is on the watch; Rain Song is not.
+            common::put_text(
+                &playlists,
+                "All There.m3u8",
+                "../Music/Band/First Light/1.mp3\n",
+            );
+            common::put_text(
+                &playlists,
+                "Half There.m3u8",
+                "../Music/Band/First Light/1.mp3\n../Music/rain.mp3\n",
+            );
+            config
+        })),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    ui.wait_until(
+        "All There says 1 on the watch",
+        "[...document.querySelectorAll('#list .row')].some(r => r.innerText.includes('All There') && r.innerText.includes('1 on the watch'))",
+        Duration::from_secs(10),
+    )
+    .await;
+
+    assert_eq!(mark_of(&ui, "All There").await, "");
+    assert_eq!(mark_of(&ui, "Half There").await, "");
+    ui.close().await;
+}

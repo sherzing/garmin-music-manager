@@ -120,7 +120,7 @@ async fn a_missing_dotfile_starts_with_an_empty_library_and_says_where_to_create
     let body = json(&body);
     assert_eq!(
         body["library"],
-        serde_json::json!({ "music": [], "podcasts": [], "audiobooks": [] })
+        serde_json::json!({ "music": [], "podcasts": [], "audiobooks": [], "playlists": [] })
     );
     assert_eq!(body["config"]["found"], false);
     assert_eq!(body["config"]["path"], missing.to_str().unwrap());

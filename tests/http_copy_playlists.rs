@@ -88,7 +88,7 @@ async fn a_playlist_is_planned_copied_with_its_list_and_then_already_on_the_watc
             "list": "write",
             "why": null,
             "warning": null,
-            "line": "3 tracks: 3 to copy, 0 on the watch; 1 not found. The playlist is written."
+            "line": "3 tracks: 3 to copy, 0 on the watch; 1 not found. The playlist will be written."
         })
     );
 

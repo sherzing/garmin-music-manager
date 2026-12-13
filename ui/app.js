@@ -35,6 +35,7 @@ const api = {
   },
   rescan: () => api.post('/api/library/rescan'),
   album: id => api.get(`/api/library/album?id=${encodeURIComponent(id)}`),
+  playlist: id => api.get(`/api/library/playlist?id=${encodeURIComponent(id)}`),
   plan: ids => api.post('/api/copy/plan', {ids}),
   startCopy: ids => api.post('/api/copy', {ids}),
   copyNow: () => api.get('/api/copy'),
@@ -54,6 +55,7 @@ const S = {
   loaded: false,
   expanded: new Set(), // albums opened to their tracks; shows closed (see isOpen)
   albums: new Map(),   // album id -> its tracks, once fetched
+  playlists: new Map(), // playlist id -> its entries, once fetched
   picks: new Set(),    // ids of picked albums, tracks, episodes and books
   plan: null,          // the last /api/copy/plan, for the picks in planFor
   planFor: '',
@@ -64,6 +66,8 @@ const S = {
   folds: new Map(),    // kind -> whether its watch section is open, once the user chose
 };
 const plugged = () => !!(S.status && S.status.watch.state === 'plugged_in');
+/** Whether the kind chosen has a listening state: music and playlists have none. */
+const hasListening = () => S.filters.kind !== 'music' && S.filters.kind !== 'playlists';
 
 // ---------- small pieces ----------
 const $ = id => document.getElementById(id);
@@ -144,6 +148,14 @@ function watchRow(f) {
     <span class="meta">${size(f.size)}</span></div>`;
 }
 
+/** A playlist on the watch: its name and number of tracks, and whether
+ * another tool put it there. */
+function watchListRow(l) {
+  const sub = (l.readable ? [plural(l.tracks, 'track', 'tracks')] : ['cannot be read'])
+    .concat(l.ours ? [] : ['not put there by this tool']).join(' · ');
+  return `<div class="row wlist"><span class="nopick"><span class="t">${esc(l.name)}</span><span class="sub">${esc(sub)}</span></span></div>`;
+}
+
 function watchProblem(w) {
   const tone = (w.state === 'held' || w.state === 'not_offering') ? 'warn' : (w.state === 'failed' || w.state === 'not_answering') ? 'bad' : '';
   // The things to check, each on a line of its own.
@@ -172,6 +184,11 @@ function renderWatch() {
         <summary class="label" data-act="fold" data-value="${kind}">${KIND_LABEL[kind]} <span>· ${list.length}</span></summary>
         <div class="list wl">${list.map(watchRow).join('')}</div></details>`;
     }
+    const lists = files ? files.playlists || [] : [];
+    const open = S.folds.has('playlists') ? S.folds.get('playlists') : lists.length <= FOLD_OVER;
+    html += `<hr class="sep"><details data-kind="playlists"${open ? ' open' : ''}>
+      <summary class="label" data-act="fold" data-value="playlists">Playlists <span>· ${lists.length}</span></summary>
+      <div class="list wl">${lists.map(watchListRow).join('')}</div></details>`;
   } else {
     html += watchProblem(w);
   }
@@ -181,14 +198,14 @@ function renderWatch() {
 // ---------- the filters ----------
 // Each group is a column of options; the current one has a check mark.
 const FILTERS = [
-  {group: 'kind', label: 'Kind', options: {all: 'All', music: 'Music', podcasts: 'Podcasts', audiobooks: 'Audiobooks'}},
+  {group: 'kind', label: 'Kind', options: {all: 'All', music: 'Music', podcasts: 'Podcasts', audiobooks: 'Audiobooks', playlists: 'Playlists'}},
   // Where things are means nothing without a watch.
   {group: 'place', label: 'Place', options: {everything: 'Everything', on_watch: 'On the watch', not_on_watch: 'Not on the watch'},
     off: () => !plugged()},
-  // Music has no listening state: a listening filter hides it (the app
-  // leaves it out), and with only music chosen the group is off.
+  // Music and playlists have no listening state: a listening filter hides
+  // them (the app leaves them out), and with only those chosen the group is off.
   {group: 'listening', label: 'Listening', options: {any: 'Any', new: 'New', not_finished: 'Not finished', finished: 'Finished'},
-    off: () => S.filters.kind === 'music'},
+    off: () => !hasListening()},
 ];
 
 /** Draws the filter groups, each only when its options changed; the focus
@@ -224,7 +241,11 @@ const isOpen = u => u.unit === 'show' ? !S.expanded.has(u.id) : S.expanded.has(u
 function buildRows() {
   const out = [];
   for (const u of S.units) {
-    if (u.unit === 'album') {
+    if (u.unit === 'playlist') {
+      out.push({type: 'playlist', u});
+      const entries = isOpen(u) && S.playlists.get(u.id);
+      if (entries) for (const e of entries) out.push({type: 'entry', u: e, playlist: u, child: true});
+    } else if (u.unit === 'album') {
       out.push({type: 'album', u});
       const tracks = isOpen(u) ? S.albums.get(u.id) : u.matching_tracks;
       if (tracks) for (const t of tracks) out.push({type: 'track', u: t, album: u, child: true});
@@ -253,8 +274,19 @@ const toggle = (r, what) => `<button class="chip" data-act="expand" data-id="${e
 
 function rowHtml(r) {
   const u = r.u;
-  let title, sub, bytes = u.size, third, placed = u.on_watch, why = '';
+  let title, sub, bytes = u.size, third, placed = u.on_watch, why = '', mark = null;
   switch (r.type) {
+    case 'playlist':
+      title = u.name;
+      sub = u.readable ? playlistCounts(u) : '<span class="tag bad">cannot be read</span>';
+      // The warning in full is in its title and in the plan.
+      if (u.warning) sub += ` · <span class="tag" title="${esc(u.warning)}">over 200 tracks</span>`;
+      bytes = null;
+      third = u.readable ? toggle(r, 'entries') : '';
+      mark = playlistMark(u);
+      break;
+    case 'entry':
+      return entryHtml(u);
     case 'album':
       title = u.name;
       sub = [u.artists_mixed ? 'various artists' : u.artist, plural(u.tracks, 'track', 'tracks')].filter(Boolean).map(esc).join(' · ') + converts(u);
@@ -303,7 +335,52 @@ function rowHtml(r) {
   return `<div class="row${r.child ? ' child' : ''}${picked ? ' picked' : ''}${locked ? ' onw' : ''}" role="listitem">
     <button class="pick" data-act="pick" data-id="${esc(u.id || '')}" aria-pressed="${picked}"${locked || r.type === 'foreign' ? ' disabled' : ''}>
     <span class="box"></span><span><span class="t">${esc(title)}</span><span class="sub">${sub || '&nbsp;'}</span></span></button>
-    <span class="meta">${size(bytes)}</span>${third}${where(placed, why)}</div>`;
+    <span class="meta">${bytes == null ? '' : size(bytes)}</span>${third || '<span></span>'}${mark ?? where(placed, why)}</div>`;
+}
+
+/** What the watch's playlist is: its list there as it is now, its list
+ * there but changed since, a list of its name another tool put there, or
+ * nothing. Never `partly`: the row's line says how many tracks are there. */
+function playlistMark(u) {
+  if (!plugged()) return where('no');
+  if (u.list === 'on_watch') return where('yes');
+  if (u.list === 'changed') return '<span class="where" title="The playlist changed since its list was put on the watch.">changed</span>';
+  if (u.list === 'name_taken') return '<span class="where warn" title="A playlist of this name is on the watch and was not put there by this tool.">name taken</span>';
+  // Its line already says how many of its tracks are there.
+  return where('no');
+}
+
+const LEFT_OUT_WHY = {podcast: 'a podcast episode, not music', audiobook: 'an audiobook, not music'};
+
+/** One entry of an opened playlist, in its order: a track (on the watch or
+ * not), left out (with why) or not found (the path as written). Entries are
+ * not picked one by one: the playlist is. */
+function entryHtml(e) {
+  let title, sub, bytes = '', placed = 'no';
+  if (e.entry === 'track') {
+    title = e.title;
+    placed = e.on_watch;
+    sub = [e.artist, e.album].filter(Boolean).map(esc).concat(placed === 'yes' ? [] : ['not on the watch']).join(' · ') + converts(e, e.format);
+    bytes = size(e.size);
+  } else if (e.entry === 'left_out') {
+    title = e.written;
+    sub = `left out: ${esc(LEFT_OUT_WHY[e.kind] || e.kind)}`;
+  } else {
+    title = e.written;
+    sub = 'not found';
+  }
+  return `<div class="row child" role="listitem"><span class="nopick"><span class="t">${esc(title)}</span><span class="sub">${sub}</span></span>
+    <span class="meta">${bytes}</span><span></span>${where(placed)}</div>`;
+}
+
+/** `21 tracks · 18 on the watch · 3 not found · 1 left out`: the parts
+ * that are zero are left out. */
+function playlistCounts(u) {
+  const parts = [plural(u.tracks, 'track', 'tracks')];
+  if (u.tracks_on_watch) parts.push(`${u.tracks_on_watch} on the watch`);
+  if (u.not_found) parts.push(`${u.not_found} not found`);
+  if (u.left_out) parts.push(`${u.left_out} left out`);
+  return parts.join(' · ');
 }
 
 const filtering = () => S.filters.q.trim() || S.filters.kind !== 'all' || S.filters.place !== 'everything' || S.filters.listening !== 'any';
@@ -369,8 +446,12 @@ async function loadLibrary(fresh = false) {
   if (fresh) {
     const open = body.units.filter(u => u.unit === 'album' && S.expanded.has(u.id));
     const tracks = await Promise.all(open.map(u => api.album(u.id).then(a => a.tracks, () => null)));
+    const lists = body.units.filter(u => u.unit === 'playlist' && S.expanded.has(u.id));
+    const entries = await Promise.all(lists.map(u => api.playlist(u.id).then(p => p.entries, () => null)));
     S.albums.clear();
     open.forEach((u, i) => tracks[i] && S.albums.set(u.id, tracks[i]));
+    S.playlists.clear();
+    lists.forEach((u, i) => entries[i] && S.playlists.set(u.id, entries[i]));
   }
   if (mine !== listing) return; // a newer listing is on its way
   S.units = body.units;
@@ -427,7 +508,17 @@ function planNotes(plan) {
     html += `<p class="note">${n} ${s(n, 'file is', 'files are')} already on the watch and will be skipped.</p>`;
   }
   if (plan.warning) html += `<p class="msg warn"><strong>${esc(plan.warning)}</strong></p>`;
-  return html;
+  return html + playlistLines(plan.playlists, p => p.list === 'left_out');
+}
+
+/** One line per picked playlist, as the plan or the copy gives it (the
+ * wording is the app's), and its warning. `off(p)` marks a playlist that
+ * is left out, whose line says why. */
+function playlistLines(lists, off = () => false) {
+  return (lists || []).map(p =>
+    (off(p) ? `<p class="msg warn"><strong>${esc(p.name)}:</strong> ${esc(p.line)}</p>`
+      : `<p class="note playlist"><span class="name">${esc(p.name)}:</span> ${esc(p.line)}</p>`)
+    + (p.warning ? `<p class="msg warn"><strong>${esc(p.warning)}</strong></p>` : '')).join('');
 }
 
 /** The main line before a copy: what is picked, and what Copy would do or why it is off. */
@@ -459,6 +550,8 @@ const STEP_WORDS = {
   failed: 'failed', not_copied: 'not copied', already_on_watch: 'already on the watch', needs_converting: 'needs converting',
 };
 const STEP_TONE = {converting: 'live', copying: 'live', checking: 'live', done: 'done', failed: 'failed', needs_converting: 'failed'};
+/** The steps of a playlist's list after which the playlist is on the watch. */
+const LIST_DONE = new Set(['written', 'not_checked', 'already_on_watch']);
 const COPY_LABEL = {running: 'Copying', done: 'Copy finished', cancelled: 'Copy cancelled', stopped: 'Copy stopped', refused: 'Copy did not start'};
 
 function copyView(c) {
@@ -474,7 +567,7 @@ function copyView(c) {
     <span class="s ${STEP_TONE[i.step] || ''}">${stepText(i)}</span></div>`).join('');
   return `<p class="label">${COPY_LABEL[c.state] || 'Copy'} <span>${c.copied} of ${c.of}</span></p>
     <div class="bar" role="progressbar" aria-label="Copied" aria-valuemin="0" aria-valuemax="${c.of}" aria-valuenow="${c.copied}"><i class="add" style="width:${(100 * share).toFixed(1)}%"></i></div>
-    <div class="steps">${steps}</div>`;
+    <div class="steps">${steps}</div>${playlistLines(c.playlists, p => p.list === 'left_out' || p.list === 'not_written')}`;
 }
 
 /** The result line of a copy that is over. */
@@ -571,6 +664,11 @@ async function copyOver() {
   for (const item of S.copy.items) {
     if (item.step === 'done' || item.step === 'already_on_watch') S.picks.delete(item.id);
   }
+  // A playlist whose tracks all came with another has no item of its own:
+  // its list says whether it is on the watch now.
+  for (const p of S.copy.playlists || []) {
+    if (LIST_DONE.has(p.list)) S.picks.delete(p.id);
+  }
   // The watch as it is now (it may have been unplugged): with the key
   // forgotten, the status reads its files again, lists the library again
   // and asks for the plan of what is still picked.
@@ -625,7 +723,7 @@ function showListening(states) {
 // ---------- the lines above the library ----------
 // The dotfile missing, a folder not reachable, a scan under way, the state
 // kept outside the library: each is one plain line.
-const allFolders = st => ['music', 'podcasts', 'audiobooks'].flatMap(k => st.library[k]);
+const allFolders = st => ['music', 'podcasts', 'audiobooks', 'playlists'].flatMap(k => (st.library[k] || []).map(f => ({...f, kind: k})));
 
 function renderLibNotes() {
   const st = S.status;
@@ -637,7 +735,7 @@ function renderLibNotes() {
   const lost = allFolders(st).filter(f => f.reachable === false);
   if (lost.length) {
     html += `<div class="problem">${lost.map(f =>
-      `<p class="msg bad"><strong>Library folder not found</strong> at ${esc(f.path)}. Is the share mounted?</p>`).join('')}
+      `<p class="msg bad"><strong>${f.kind === 'playlists' ? 'Playlist' : 'Library'} folder not found</strong> at ${esc(f.path)}. Is the share mounted?</p>`).join('')}
       <button class="btn" data-act="rescan">Retry</button></div>`;
   }
   const scan = st.scan;
@@ -733,7 +831,7 @@ const actions = {
   pick: b => togglePick(b.dataset.id),
   filter(b) {
     S.filters[b.dataset.group] = b.dataset.value;
-    if (S.filters.kind === 'music') S.filters.listening = 'any';
+    if (!hasListening()) S.filters.listening = 'any';
     renderFilters();
     return loadLibrary();
   },
@@ -782,6 +880,7 @@ const actions = {
     const id = b.dataset.id, unit = S.units.find(u => u.id === id);
     if (!unit) return;
     if (unit.unit === 'album' && !isOpen(unit) && !S.albums.has(id)) S.albums.set(id, (await api.album(id)).tracks);
+    if (unit.unit === 'playlist' && !isOpen(unit) && !S.playlists.has(id)) S.playlists.set(id, (await api.playlist(id)).entries);
     S.expanded.has(id) ? S.expanded.delete(id) : S.expanded.add(id);
     renderList();
     refocus(`[data-act="expand"][data-id="${CSS.escape(id)}"]`);

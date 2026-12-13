@@ -78,6 +78,17 @@ pub struct Tools {
 /// lists of 250 to 300 entries are reported to freeze some watches.
 pub const PLAYLIST_LIMIT: usize = 200;
 
+/// The warning for a playlist of `tracks` tracks: set when it has more
+/// than [`PLAYLIST_LIMIT`] (spec PV4).
+pub(crate) fn playlist_warning(tracks: usize) -> Option<String> {
+    (tracks > PLAYLIST_LIMIT).then(|| {
+        format!(
+            "This playlist has {tracks} tracks. Some watches are reported to freeze \
+             with more than {PLAYLIST_LIMIT} in one playlist."
+        )
+    })
+}
+
 /// The file name a playlist named `name` gets on the watch, in its music
 /// folder: the name made safe like a file name, ending `.m3u8` (spec PN1).
 pub fn list_file_name(name: &str) -> String {
@@ -195,7 +206,7 @@ pub struct PlannedPlaylist {
     /// Set when it has more than [`PLAYLIST_LIMIT`] tracks.
     pub warning: Option<String>,
     /// One line for the UI, such as `21 tracks: 3 to copy, 18 on the watch;
-    /// 2 not found. The playlist is written.`
+    /// 2 not found. The playlist will be written.`
     pub line: String,
     /// Its track entries in order.
     #[serde(skip)]
@@ -686,12 +697,7 @@ fn planned_playlist(playlist: &Playlist, matches: &Matches) -> PlannedPlaylist {
         left_out,
         list: ListAction::LeftOut,
         why: None,
-        warning: (tracks > PLAYLIST_LIMIT).then(|| {
-            format!(
-                "This playlist has {tracks} tracks. Some watches are reported to freeze \
-                 with more than {PLAYLIST_LIMIT} in one playlist."
-            )
-        }),
+        warning: playlist_warning(tracks),
         line: String::new(),
         list_entries,
         replaces: None,
@@ -706,8 +712,8 @@ impl PlannedPlaylist {
         crate::watch::playlist::list_name(&list_file_name(&self.name))
     }
 
-    /// `21 tracks: 3 to copy, 18 on the watch; 2 not found. The playlist is
-    /// written.`
+    /// `21 tracks: 3 to copy, 18 on the watch; 2 not found. The playlist
+    /// will be written.`
     fn plan_line(&self) -> String {
         if let Some(why) = &self.why {
             return why.clone();
@@ -720,8 +726,8 @@ impl PlannedPlaylist {
         );
         line.push_str(&entries_left(self.not_found.len(), self.left_out.len()));
         line.push_str(match self.list {
-            ListAction::Write => ". The playlist is written.",
-            ListAction::Replace => ". The playlist on the watch is written anew.",
+            ListAction::Write => ". The playlist will be written.",
+            ListAction::Replace => ". The playlist on the watch will be replaced.",
             ListAction::AlreadyOnWatch => ". Already on the watch.",
             ListAction::LeftOut => ".",
         });
@@ -2116,7 +2122,12 @@ fn playlist_line(p: &PlaylistReport) -> String {
     if p.list == ListStep::LeftOut {
         return p.why.clone().unwrap_or_default();
     }
-    let mut line = format!("{} of {} tracks", p.in_list, p.entries);
+    // The noun follows the total: `1 of 1 track`, `2 of 4 tracks`.
+    let mut line = format!(
+        "{} of {}",
+        p.in_list,
+        count_text(p.entries, "track", "tracks")
+    );
     line.push_str(&entries_left(p.not_found.len(), p.left_out.len()));
     if !p.failed.is_empty() {
         line.push_str(&format!("; {} not copied", p.failed.len()));
