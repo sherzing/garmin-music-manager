@@ -999,7 +999,7 @@ async fn a_watch_not_offering_its_storage_shows_its_line_the_checks_and_a_wake_t
     let pane = ui.text("#watch").await;
     let lines: Vec<&str> = pane.lines().map(str::trim).collect();
     for check in [
-        "Wait a few seconds: the watch switches by itself.",
+        "Unplug the watch and plug it in again.",
         "Unlock the watch and answer any question on its screen.",
         "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
     ] {
@@ -1022,6 +1022,52 @@ async fn a_watch_not_offering_its_storage_shows_its_line_the_checks_and_a_wake_t
 
     ui.wait_until(
         "the woken watch is in",
+        "document.querySelector('#watch').innerText.includes('Simulated watch')",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert_eq!(ui.text("#problem").await.trim(), "");
+    ui.close().await;
+}
+
+/// A watch that has just been plugged in and does not offer its music
+/// storage yet: within the grace the pane says calmly that the app waits for
+/// it, with no alarm, no checks and no button, and shows the watch once it
+/// offers its storage.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_not_offering_yet_is_waited_for_calmly_and_shown_once_it_offers() {
+    let ui = Ui::open(Setup {
+        prepare: Some(Box::new(|watch| watch.not_offering_until_woken())),
+        not_offering_grace: Duration::from_secs(3600),
+        ..Setup::default()
+    })
+    .await;
+
+    ui.wait_for_text(
+        "#watch",
+        "A Garmin watch is plugged in. Waiting for it to offer its music storage; this can \
+         take 20 seconds.",
+    )
+    .await;
+    let pane = ui.text("#watch").await;
+    let label: String = ui
+        .eval("document.querySelector('#watch .head p').textContent")
+        .await;
+    assert_eq!(label, "Waiting for the watch");
+    assert!(!pane.contains("not offering its music storage."), "{pane}");
+    assert!(!pane.contains("USB Mode"), "{pane}");
+    let buttons: usize = ui
+        .eval("document.querySelectorAll('#watch button').length")
+        .await;
+    assert_eq!(buttons, 0, "{pane}");
+    let alarming: usize = ui
+        .eval("document.querySelectorAll('#watch .warn, #watch .bad').length")
+        .await;
+    assert_eq!(alarming, 0, "the waiting line is in a neutral tone: {pane}");
+
+    ui.watch.start_offering();
+    ui.wait_until(
+        "the watch is in once it offers its storage",
         "document.querySelector('#watch').innerText.includes('Simulated watch')",
         FIVE_SECONDS,
     )
@@ -1058,6 +1104,46 @@ async fn after_a_wake_the_pane_says_the_watch_was_asked_to_start_again_instead_o
         "{pane}"
     );
     assert!(!pane.contains("Wake the watch"), "{pane}");
+    assert_eq!(ui.text("#problem").await.trim(), "");
+    ui.close().await;
+}
+
+/// A wake that could not be done: the pane says so, as a warning above the
+/// button, which stays for another try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_fails_shows_why_as_a_warning_above_the_button() {
+    let ui = Ui::open(Setup {
+        prepare: Some(Box::new(|watch| {
+            watch.not_offering_until_woken();
+            watch.fail_wakes(true);
+        })),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text(
+        "#watch",
+        "A Garmin watch is plugged in but is not offering its music storage.",
+    )
+    .await;
+
+    ui.click_button("#watch", "Wake the watch").await;
+
+    let failed = "The watch could not be started again: the simulated watch refused the reset. \
+                  Unplug it and plug it in again.";
+    ui.wait_for_text("#watch", failed).await;
+    let pane = ui.text("#watch").await;
+    let warning_above_the_button: bool = ui
+        .eval(&format!(
+            "(() => {{ const w = [...document.querySelectorAll('#watch .msg.warn')]
+                 .find(p => p.innerText.trim() === {failed:?});
+               const b = [...document.querySelectorAll('#watch button')]
+                 .find(b => b.innerText.trim() === 'Wake the watch');
+               return !!w && !!b
+                 && !!(w.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING); }})()"
+        ))
+        .await;
+    assert!(warning_above_the_button, "{pane}");
+    assert!(!pane.contains("Asked the watch to start again"), "{pane}");
     assert_eq!(ui.text("#problem").await.trim(), "");
     ui.close().await;
 }

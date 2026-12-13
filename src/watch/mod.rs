@@ -41,8 +41,11 @@ pub trait Watch: Send + Sync + 'static {
     /// Asks a watch that is plugged in but not offering its music storage to
     /// start again, so that it does. Only ever called because the person
     /// asked for it: on a computer with Garmin's own program a wake could cut
-    /// its sync. Does nothing by default.
-    fn wake(&self) {}
+    /// its sync. Gives why when it could not be done: a short reason that
+    /// names no device path or serial number. Does nothing by default.
+    fn wake(&self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// True for a simulated watch, so the app can label it as such.
     fn is_simulated(&self) -> bool {
@@ -55,7 +58,7 @@ impl<W: Watch + ?Sized> Watch for Box<W> {
         (**self).open(limits)
     }
 
-    fn wake(&self) {
+    fn wake(&self) -> Result<(), String> {
         (**self).wake()
     }
 
@@ -171,10 +174,11 @@ pub struct WatchTiming {
     /// Spec W3 and W5 ask for 5 s at most.
     pub poll: Duration,
     pub limits: Limits,
-    /// How long a watch must be seen not offering its music storage, look
-    /// after look, before the app says so. Until then the app shows what it
-    /// showed before, so the seconds a watch takes to offer its storage after
-    /// it is plugged in (as on macOS) show no alarming message.
+    /// How long a watch may be seen not offering its music storage, look
+    /// after look, before the app says what to do about it. Until then the
+    /// app says calmly that it waits for the watch, so the seconds a watch
+    /// takes to offer its storage after it is plugged in show no alarming
+    /// message.
     pub not_offering_grace: Duration,
     /// How long after a wake the app says it asked the watch to start
     /// again, unless the watch is in before.
@@ -186,7 +190,7 @@ impl Default for WatchTiming {
         WatchTiming {
             poll: Duration::from_secs(2),
             limits: Limits::default(),
-            not_offering_grace: Duration::from_secs(5),
+            not_offering_grace: Duration::from_secs(30),
             after_wake: Duration::from_secs(30),
         }
     }
@@ -215,7 +219,7 @@ impl Stop {
 /// What can go wrong with the watch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchError {
-    /// No watch is plugged in (or it is in Garmin USB mode).
+    /// No watch is plugged in: no Garmin device is on USB.
     NoWatch,
     /// A Garmin watch is plugged in but does not offer its music storage
     /// (it shows no MTP interface).

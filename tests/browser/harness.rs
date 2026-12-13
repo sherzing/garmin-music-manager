@@ -105,6 +105,9 @@ pub struct Setup {
     pub capacity: u64,
     /// Sets the watch's switches before the app starts.
     pub prepare: Option<Prepare>,
+    /// How long the app waits calmly for a watch not offering its music
+    /// storage before it says what to do; none by default.
+    pub not_offering_grace: Duration,
     pub width: u32,
     pub height: u32,
 }
@@ -124,6 +127,7 @@ impl Default for Setup {
             ],
             capacity: 32_000_000_000,
             prepare: None,
+            not_offering_grace: Duration::ZERO,
             width: 1440,
             height: 900,
         }
@@ -215,7 +219,10 @@ impl Ui {
             &config_path,
             watch.clone(),
             common::places(dir.path()),
-            common::fast_watch_timing(),
+            garmin_music_manager::watch::WatchTiming {
+                not_offering_grace: setup.not_offering_grace,
+                ..common::fast_watch_timing()
+            },
         )
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

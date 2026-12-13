@@ -203,7 +203,7 @@ async fn a_watch_not_offering_its_storage_is_reported_with_what_to_do_on_the_wat
             "state": "not_offering", "simulated": true,
             "message": "A Garmin watch is plugged in but is not offering its music storage.",
             "checks": [
-                "Wait a few seconds: the watch switches by itself.",
+                "Unplug the watch and plug it in again.",
                 "Unlock the watch and answer any question on its screen.",
                 "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
             ],
@@ -244,37 +244,47 @@ async fn state_after_many_looks(app: &App) -> serde_json::Value {
     common::get_json(app, "/api/status").await.1["watch"]["state"].clone()
 }
 
-#[tokio::test]
-async fn a_watch_not_offering_for_less_than_the_grace_keeps_the_state_before_and_appears_once_it_offers()
- {
-    let dir = tempfile::tempdir().unwrap();
-    let watch = simulated_watch(dir.path());
-    watch.not_offering_until_woken();
-    let switches = watch.clone();
-    let config = dir.path().join("config.toml");
+/// The app with `watch` and a grace that does not run out within a test.
+fn start_with_a_long_grace(dir: &Path, watch: SimulatedWatch) -> App {
+    let config = dir.join("config.toml");
     std::fs::write(&config, "").unwrap();
     let timing = WatchTiming {
         not_offering_grace: Duration::from_secs(3600),
         ..common::fast_watch_timing()
     };
-    let app = App::with_timing(&config, watch, common::places(dir.path()), timing).unwrap();
+    App::with_timing(&config, watch, common::places(dir), timing).unwrap()
+}
 
-    assert_eq!(state_after_many_looks(&app).await, "looking");
-    switches.unplug();
-    wait_for_watch(&app, "none").await;
-    switches.plug_in();
-    assert_eq!(state_after_many_looks(&app).await, "none");
+#[tokio::test]
+async fn a_watch_not_offering_within_the_grace_is_shown_waiting_without_checks_or_a_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.not_offering_until_woken();
+    let app = start_with_a_long_grace(dir.path(), watch);
 
-    // As on macOS, a few seconds after plugging in: no wake needed.
-    switches.start_offering();
-    wait_for_watch(&app, "plugged_in").await;
+    let status = wait_for_watch(&app, "not_offering").await;
+
+    assert_eq!(
+        status,
+        json!({
+            "state": "not_offering", "simulated": true,
+            "waiting": "A Garmin watch is plugged in. Waiting for it to offer its music \
+                        storage; this can take 20 seconds.",
+        })
+    );
+    // Look after look, it stays so while the grace runs.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        common::get_json(&app, "/api/status").await.1["watch"],
+        status
+    );
 }
 
 /// Waits until the status's `watch` part has `what`, and gives it.
 async fn wait_for_watch_with(
     app: &App,
     what: &str,
-    has: impl Fn(&serde_json::Value) -> bool,
+    mut has: impl FnMut(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
     let mut last = serde_json::Value::Null;
     for _ in 0..250 {
@@ -285,6 +295,64 @@ async fn wait_for_watch_with(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the watch did not get {what} within 5 s; last: {last}");
+}
+
+#[tokio::test]
+async fn a_watch_that_offers_its_storage_while_waited_for_is_shown_plugged_in_without_the_message()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.not_offering_until_woken();
+    let switches = watch.clone();
+    let app = start_with_a_long_grace(dir.path(), watch);
+    wait_for_watch(&app, "not_offering").await;
+
+    // As on macOS, some seconds after plugging in: no wake needed.
+    switches.start_offering();
+    let mut seen = Vec::new();
+    let plugged_in = wait_for_watch_with(&app, "plugged in", |w| {
+        seen.push(w.clone());
+        w["state"] == "plugged_in"
+    })
+    .await;
+
+    assert_eq!(plugged_in["name"], "Simulated watch");
+    for watch in seen {
+        assert!(watch["message"].is_null(), "{watch}");
+        assert!(watch["wake"].is_null(), "{watch}");
+    }
+}
+
+#[tokio::test]
+async fn after_the_grace_a_watch_still_not_offering_is_reported_with_the_checks_and_a_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.not_offering_until_woken();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let timing = WatchTiming {
+        not_offering_grace: Duration::from_millis(600),
+        ..common::fast_watch_timing()
+    };
+    let app = App::with_timing(&config, watch, common::places(dir.path()), timing).unwrap();
+    let waiting = wait_for_watch(&app, "not_offering").await;
+    assert!(waiting["waiting"].is_string(), "{waiting}");
+
+    let after = wait_for_watch_with(&app, "a message", |w| w["message"].is_string()).await;
+
+    assert_eq!(
+        after,
+        json!({
+            "state": "not_offering", "simulated": true,
+            "message": "A Garmin watch is plugged in but is not offering its music storage.",
+            "checks": [
+                "Unplug the watch and plug it in again.",
+                "Unlock the watch and answer any question on its screen.",
+                "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
+            ],
+            "wake": "/api/watch/wake",
+        })
+    );
 }
 
 #[tokio::test]
@@ -311,7 +379,7 @@ async fn after_a_wake_the_status_says_so_through_the_watchs_absence_until_the_wa
             "state": "not_offering", "simulated": true,
             "message": "A Garmin watch is plugged in but is not offering its music storage.",
             "checks": [
-                "Wait a few seconds: the watch switches by itself.",
+                "Unplug the watch and plug it in again.",
                 "Unlock the watch and answer any question on its screen.",
                 "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
             ],
@@ -322,6 +390,47 @@ async fn after_a_wake_the_status_says_so_through_the_watchs_absence_until_the_wa
     switches.unplug();
     assert_eq!(state_after_many_looks(&app).await, "not_offering");
     wait_for_watch(&app, "none").await;
+}
+
+#[tokio::test]
+async fn a_wake_that_fails_says_so_with_the_message_the_checks_and_a_wake_until_the_next_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    watch.not_offering_until_woken();
+    watch.fail_wakes(true);
+    let switches = watch.clone();
+    let app = start_with_watch(dir.path(), "", watch);
+    wait_for_watch(&app, "not_offering").await;
+
+    common::post_json(&app, "/api/watch/wake").await;
+    let failed = wait_for_watch_with(&app, "a failed wake", |w| w["wake_failed"].is_string()).await;
+
+    assert_eq!(
+        failed,
+        json!({
+            "state": "not_offering", "simulated": true,
+            "message": "A Garmin watch is plugged in but is not offering its music storage.",
+            "checks": [
+                "Unplug the watch and plug it in again.",
+                "Unlock the watch and answer any question on its screen.",
+                "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
+            ],
+            "wake": "/api/watch/wake",
+            "wake_failed": "The watch could not be started again: the simulated watch refused \
+                            the reset. Unplug it and plug it in again.",
+        })
+    );
+    // Look after look, the failure stays until the next wake.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        common::get_json(&app, "/api/status").await.1["watch"],
+        failed
+    );
+
+    switches.fail_wakes(false);
+    common::post_json(&app, "/api/watch/wake").await;
+    let woken = wait_for_watch(&app, "plugged_in").await;
+    assert!(woken["wake_failed"].is_null(), "{woken}");
 }
 
 #[tokio::test]

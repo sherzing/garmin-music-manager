@@ -47,6 +47,8 @@ struct Switches {
     not_offering: bool,
     /// A wake leaves the watch not offering its storage.
     stays_not_offering: bool,
+    /// A wake fails: nothing is reset.
+    failing_wakes: bool,
     /// A session of this program holds the watch (under this unplug count).
     held_by_us: Option<u64>,
     /// Pull the cable once this many more bytes have been sent.
@@ -224,6 +226,12 @@ impl SimulatedWatch {
         });
     }
 
+    /// Every wake fails (or works again): it changes nothing and says
+    /// "the simulated watch refused the reset".
+    pub fn fail_wakes(&self, on: bool) {
+        self.switches(|s| s.failing_wakes = on);
+    }
+
     /// The watch offers its music storage by itself, without a wake (as it
     /// does on macOS a few seconds after it is plugged in).
     pub fn start_offering(&self) {
@@ -296,8 +304,13 @@ impl Watch for SimulatedWatch {
         }))
     }
 
-    fn wake(&self) {
-        self.switches(|s| s.not_offering &= s.stays_not_offering);
+    fn wake(&self) -> Result<(), String> {
+        let switches = &mut self.inner.state.lock().unwrap().switches;
+        if switches.failing_wakes {
+            return Err("the simulated watch refused the reset".into());
+        }
+        switches.not_offering &= switches.stays_not_offering;
+        Ok(())
     }
 
     fn is_simulated(&self) -> bool {

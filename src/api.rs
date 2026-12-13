@@ -170,10 +170,10 @@ const CHECKS: [&str; 2] = [
     "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
 ];
 
-/// What to do on the watch when it is plugged in but not offering its
-/// music storage, in the order the cause is likeliest.
+/// What to do when the watch is plugged in but has not offered its music
+/// storage within the grace, in the order the cause is likeliest.
 const NOT_OFFERING_CHECKS: [&str; 3] = [
-    "Wait a few seconds: the watch switches by itself.",
+    "Unplug the watch and plug it in again.",
     "Unlock the watch and answer any question on its screen.",
     "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
 ];
@@ -183,6 +183,42 @@ const WAKE: &str = "/api/watch/wake";
 
 /// Where the UI sends a Retry.
 const RETRY: &str = "/api/watch/retry";
+
+/// The watch part of the status for a watch plugged in but not offering its
+/// music storage: a calm waiting line within the grace; after it, the
+/// message, the checks and a wake; after a wake, a line saying the app waits
+/// for the watch, or, when the wake could not be done, why, with the wake
+/// again.
+fn not_offering_status(
+    waiting: bool,
+    waking: bool,
+    wake_failed: Option<&str>,
+    simulated: bool,
+) -> serde_json::Value {
+    if waiting {
+        return serde_json::json!({
+            "state": "not_offering", "simulated": simulated,
+            "waiting": "A Garmin watch is plugged in. Waiting for it to offer its music \
+                        storage; this can take 20 seconds.",
+        });
+    }
+    let mut status = serde_json::json!({
+        "state": "not_offering", "simulated": simulated,
+        "message": crate::watch::WatchError::NotOffering.to_string(),
+        "checks": NOT_OFFERING_CHECKS,
+    });
+    if waking {
+        status["waking"] = "Asked the watch to start again; this can take 20 seconds.".into();
+    } else {
+        status["wake"] = WAKE.into();
+    }
+    if let (false, Some(why)) = (waking, wake_failed) {
+        status["wake_failed"] =
+            format!("The watch could not be started again: {why}. Unplug it and plug it in again.")
+                .into();
+    }
+    status
+}
 
 /// The watch part of the status, one shape per state.
 fn watch_status(seen: &Seen, simulated: bool) -> serde_json::Value {
@@ -195,17 +231,11 @@ fn watch_status(seen: &Seen, simulated: bool) -> serde_json::Value {
             "state": "none", "simulated": simulated,
             "message": "No watch found.", "checks": CHECKS,
         }),
-        Seen::NotOffering { waking: false } => serde_json::json!({
-            "state": "not_offering", "simulated": simulated,
-            "message": crate::watch::WatchError::NotOffering.to_string(),
-            "checks": NOT_OFFERING_CHECKS, "wake": WAKE,
-        }),
-        Seen::NotOffering { waking: true } => serde_json::json!({
-            "state": "not_offering", "simulated": simulated,
-            "message": crate::watch::WatchError::NotOffering.to_string(),
-            "checks": NOT_OFFERING_CHECKS,
-            "waking": "Asked the watch to start again; this can take 20 seconds.",
-        }),
+        Seen::NotOffering {
+            waiting,
+            waking,
+            wake_failed,
+        } => not_offering_status(*waiting, *waking, wake_failed.as_deref(), simulated),
         Seen::Unplugged => serde_json::json!({
             "state": "unplugged", "simulated": simulated,
             "message": "The watch was unplugged.", "checks": CHECKS,

@@ -17,10 +17,15 @@ pub(crate) enum Seen {
     /// No watch plugged in.
     None,
     /// A Garmin watch is plugged in but does not offer its music storage.
-    /// `waking`: the app asked it to start again a moment ago (a wake), and
-    /// waits for it.
+    /// `waiting`: for less than the grace, look after look, so the app
+    /// waits calmly for it to switch by itself. `waking`: the app asked it
+    /// to start again a moment ago (a wake), and waits for it.
+    /// `wake_failed`: why the last wake could not be done, until the next
+    /// wake or until the state changes.
     NotOffering {
+        waiting: bool,
         waking: bool,
+        wake_failed: Option<String>,
     },
     /// Another program holds the watch.
     Held,
@@ -148,6 +153,9 @@ fn run(
     // When the watch was last woken, until it is in or something else
     // happens.
     let mut woken_at: Option<Instant> = None;
+    // Why the last wake could not be done, until the next wake or until
+    // the state changes.
+    let mut wake_failed: Option<String> = None;
     loop {
         let mut after_job: Option<Box<dyn FnOnce() + Send>> = None;
         if let Some(Call::WakeTheWatch) = wake {
@@ -155,8 +163,17 @@ fn run(
             // never touches a watch that is in.
             let not_offering = matches!(*shared.seen.lock().unwrap(), Seen::NotOffering { .. });
             if held.is_none() && not_offering {
-                watch.wake();
-                woken_at = Some(Instant::now());
+                match watch.wake() {
+                    Ok(()) => {
+                        woken_at = Some(Instant::now());
+                        wake_failed = None;
+                    }
+                    Err(why) => {
+                        eprintln!("gmm: the watch could not be started again: {why}");
+                        woken_at = None;
+                        wake_failed = Some(why);
+                    }
+                }
             }
             wake = None;
         }
@@ -202,6 +219,7 @@ fn run(
         };
         if !matches!(looked, Err(WatchError::NotOffering)) {
             not_offering_since = None;
+            wake_failed = None;
         }
         if !matches!(looked, Err(WatchError::NotOffering | WatchError::NoWatch)) {
             woken_at = None;
@@ -214,7 +232,11 @@ fn run(
                 set(Seen::PluggedIn(on_watch.clone()));
                 held = Some((session, on_watch));
             }
-            Err(WatchError::NoWatch) if waking => set(Seen::NotOffering { waking }),
+            Err(WatchError::NoWatch) if waking => set(Seen::NotOffering {
+                waiting: false,
+                waking,
+                wake_failed: None,
+            }),
             Err(WatchError::NoWatch) => {
                 // Once unplugged, the watch stays "unplugged" until it is back.
                 let unplugged = matches!(*shared.seen.lock().unwrap(), Seen::Unplugged);
@@ -224,10 +246,13 @@ fn run(
             }
             Err(WatchError::NotOffering) => {
                 let since = *not_offering_since.get_or_insert_with(Instant::now);
-                let shown = matches!(*shared.seen.lock().unwrap(), Seen::NotOffering { .. });
-                if waking || shown || since.elapsed() >= timing.not_offering_grace {
-                    set(Seen::NotOffering { waking });
-                }
+                set(Seen::NotOffering {
+                    waiting: !waking
+                        && wake_failed.is_none()
+                        && since.elapsed() < timing.not_offering_grace,
+                    waking,
+                    wake_failed: wake_failed.clone(),
+                });
             }
             Err(error) => set(lost(error)),
         }
@@ -249,7 +274,11 @@ fn lost(error: WatchError) -> Seen {
         WatchError::Unplugged => Seen::Unplugged,
         WatchError::NotAnswering => Seen::NotAnswering,
         WatchError::NoWatch => Seen::None,
-        WatchError::NotOffering => Seen::NotOffering { waking: false },
+        WatchError::NotOffering => Seen::NotOffering {
+            waiting: false,
+            waking: false,
+            wake_failed: None,
+        },
         WatchError::Refused(_) | WatchError::Stopped => Seen::Failed(error.to_string()),
     }
 }

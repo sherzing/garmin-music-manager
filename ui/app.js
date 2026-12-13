@@ -114,7 +114,8 @@ const FOLD_OVER = 30;
 
 function watchHead(w) {
   const plugged = w.state === 'plugged_in';
-  const sub = plugged ? `on the cable${w.simulated ? ' · simulated' : ''}` : WATCH_STATE_LABEL[w.state] || w.state;
+  const sub = plugged ? `on the cable${w.simulated ? ' · simulated' : ''}`
+    : w.waiting ? 'Waiting for the watch' : WATCH_STATE_LABEL[w.state] || w.state;
   return `<div class="head">${WATCH_SVG}<div><h1>${plugged ? esc(w.name) : 'Watch'}</h1><p>${esc(sub)}</p></div></div><hr class="sep">`;
 }
 
@@ -147,7 +148,11 @@ function watchProblem(w) {
   const tone = (w.state === 'held' || w.state === 'not_offering') ? 'warn' : (w.state === 'failed' || w.state === 'not_answering') ? 'bad' : '';
   // The things to check, each on a line of its own.
   const checks = (w.checks || []).map(c => `<li>${esc(c)}</li>`).join('');
+  // A watch just plugged in that has not offered its storage yet: one calm
+  // line, nothing to do.
+  if (w.waiting) return `<div class="problem"><p class="msg"><strong>${esc(w.waiting)}</strong></p></div>`;
   return `<div class="problem"><p class="msg ${tone}"><strong>${esc(w.message)}</strong></p>${checks ? `<ul class="checks">${checks}</ul>` : ''}
+    ${w.wake_failed ? `<p class="msg warn"><strong>${esc(w.wake_failed)}</strong></p>` : ''}
     ${w.retry ? `<button class="btn" data-act="retry-watch" data-path="${esc(w.retry)}">Retry</button>` : ''}
     ${w.wake ? `<button class="btn" data-act="wake-watch" data-path="${esc(w.wake)}">Wake the watch</button>` : ''}
     ${w.waking ? `<p class="note">${esc(w.waking)}</p>` : ''}</div>`;

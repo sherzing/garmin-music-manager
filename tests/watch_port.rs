@@ -503,7 +503,24 @@ mod simulated_watch {
         assert_eq!(w.watch.open(w.limits).err(), Some(WatchError::NotOffering));
         assert_eq!(w.watch.open(w.limits).err(), Some(WatchError::NotOffering));
 
-        w.watch.wake();
+        assert_eq!(w.watch.wake(), Ok(()));
+        assert!(w.watch.open(w.limits).is_ok());
+    }
+
+    #[test]
+    fn a_wake_that_fails_says_why_and_leaves_the_watch_not_offering() {
+        let w = simulated();
+        w.sim().not_offering_until_woken();
+        w.sim().fail_wakes(true);
+
+        assert_eq!(
+            w.watch.wake(),
+            Err("the simulated watch refused the reset".to_string())
+        );
+        assert_eq!(w.watch.open(w.limits).err(), Some(WatchError::NotOffering));
+
+        w.sim().fail_wakes(false);
+        assert_eq!(w.watch.wake(), Ok(()));
         assert!(w.watch.open(w.limits).is_ok());
     }
 
@@ -512,7 +529,7 @@ mod simulated_watch {
         let w = simulated();
         w.sim().not_offering_even_when_woken();
 
-        w.watch.wake();
+        assert_eq!(w.watch.wake(), Ok(()));
         assert_eq!(w.watch.open(w.limits).err(), Some(WatchError::NotOffering));
 
         // As on macOS, a few seconds after plugging in.
