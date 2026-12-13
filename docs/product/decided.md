@@ -2,6 +2,13 @@
 
 _Every decision, newest first. Format: `D-<n> <date> [me|data:src|assumed|inferred] <decision> — <why> (bead <id>)`_
 
+- D-76 2026-12-13 [assumed] The intent for slice 02 as drafted in `docs/sdlc/02-playlists/intent.md` is taken as accepted — it is built from my own round-1 answers; round 2, Q15, was put to me and not answered yet (epic garmin-music-manager-qk8)
+- D-75 2026-12-13 [assumed] A playlist with more than 200 tracks gets a warning and can still be copied — public reports of watches freezing at 250 to 300 entries; this watch's limit is not known (round 2, Q14, not answered yet; epic garmin-music-manager-qk8)
+- D-74 2026-12-13 [assumed] Playlists are a fourth kind in the app beside music, podcasts and audiobooks; a row shows name, tracks, how many are on the watch and how many were not found, and "changed"; the watch pane lists the playlists on the watch (round 2, Q13, not answered yet; epic garmin-music-manager-qk8)
+- D-73 2026-12-13 [assumed] A playlist's name on the watch is its file name without the ending; a list of that name that the app did not write is left alone and the app says so (round 2, Q12, not answered yet; epic garmin-music-manager-qk8)
+- D-72 2026-12-13 [assumed] A playlist carries music only; entries that are podcast episodes or audiobooks in the library are left out and named (round 2, Q11, not answered yet; epic garmin-music-manager-qk8)
+- D-71 2026-12-13 [assumed] A playlist entry counts whenever its file exists and is audio, also outside the music folders; there it is taken by its tags like a loose track (round 2, Q10, not answered yet; epic garmin-music-manager-qk8)
+- D-70 2026-12-13 [assumed] My addition to Q5 means: at every later copy the app goes through the original playlist file again, copies entries that were not found before once they are there, and updates the list on the watch; the row shows the number not found all the time (round 2, Q9, not answered yet; epic garmin-music-manager-qk8)
 - D-69 2026-12-13 [me] Slice 02 stops if the probe shows the watch takes no playlist over the cable in any form: stop and rethink rather than build something the watch ignores (grill round 1, Q8; epic garmin-music-manager-qk8)
 - D-68 2026-12-13 [me] Slice 02 is checked like this: a three-track playlist copied from the Mac; I unplug and confirm the watch's playlist menu shows its name and the tracks in order, and one plays. Before that I look once at the probe's test lists on the watch (Q7; epic garmin-music-manager-qk8)
 - D-67 2026-12-13 [me] The app stays away from my streaming account; my own helper fetches, the app reads what is in the folders. Confirms D-46 (Q6; epic garmin-music-manager-qk8)

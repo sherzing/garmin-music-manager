@@ -58,6 +58,14 @@ _Avoid_: cast, file
 One audiobook as a whole, however many files it has; the unit I copy for audiobooks.
 _Avoid_: title, audiobook file, chapter
 
+**Playlist**:
+A named list of tracks in an order I chose, kept as a file in a playlist folder. On the watch it shows in the playlist menu.
+_Avoid_: mix, queue, list file, track list
+
+**Entry**:
+One line of a playlist: it names one file. An entry is a track, left out (not music), or not found.
+_Avoid_: item, row, reference
+
 ## Listening
 
 **New**:
