@@ -8,11 +8,15 @@ workspace, outside `make check`, not part of the product.
 ## Safety, enforced in code
 
 - **Creates only `gmm-probe-<YYYYMMDD>-<HHMMSS>-<tag>.<ext>` files**, and only inside folders that
-  already exist (`Music/`, `Podcasts/`, `Audiobooks/`). It never creates folders and never sends to
-  a name that is already on the watch.
+  already exist (`Music/`, `Podcasts/`, `Audiobooks/`). It never sends to a name that is already on
+  the watch. One exception: `playlist-test` makes one folder `Music/gmm-probe-<stamp>-pl/` and puts
+  three generated MP3s (`one.mp3`, `two.mp3`, `three.mp3`) into it.
 - **Deletes only names that start with `gmm-probe-<timestamp>-`.** `delete-test` checks the name you
   type before it connects, and again on the name the watch reports for the object right before
-  `DeleteObject`. Anything else is refused with exit code 2. Folders are never deleted.
+  `DeleteObject`. Anything else is refused with exit code 2. `--all-probe-files` also removes a
+  `gmm-probe-<timestamp>-*` folder directly in an audio folder: each file in it (checked again on
+  the name and parent the watch reports), then the folder, only when the watch lists it empty.
+  A folder inside it, or any other folder, is never deleted.
 - **One exception, `stuck-test-folders --delete`:** it removes what the app's own test suite
   left behind and the watch can no longer list: folders named `gmm-test-*` directly in `Music/`,
   `Podcasts/` or `Audiobooks/` with what is in them, and objects in those folders that the watch
@@ -64,7 +68,16 @@ audio name whose bytes are not audio became an object without a description that
 refuses to delete, and a folder holding one could no longer be listed; `DeleteObject` on the
 folder itself worked.
 
-Not covered by the probe: check 6 (playlists), 12 on a second distro, 13 fully (watch the screen
+**Playlists (slice 02):** `gmm-probe playlist-test` writes the three tracks and four lists, each
+naming the tracks in its own order: A `.m3u8` LF full paths (one, two, three), B `.m3u8` CRLF
+paths from `Music/` (three, two, one), C `.m3u` with `#EXTINF` (two, one, three), D a playlist
+object, format 0xBA05, with `SetObjectReferences` (three, one, two). It prints every step with the
+watch's answer, goes on past a refusal, and ends with a read-back table and what is now on the
+watch. `--only A,D` writes some forms only; `--d-without-send-object` makes D without the
+zero-length `SendObject`. Unplug, look at the playlist menu, replug, then
+`gmm-probe delete-test --all-probe-files`.
+
+Not covered by the probe: 12 on a second distro, 13 fully (watch the screen
 yourself), 15 (libmtp's device table; this probe does not use libmtp), 16 (limits), 17 (macOS).
 
 ## Without a watch
@@ -76,7 +89,10 @@ yourself), 15 (libmtp's device table; this probe does not use libmtp), 16 (limit
   to a fixed list from the MTP spec, of which it answers only StorageID, ObjectSize, ObjectFileName
   and ParentObject.
 - `cargo test` runs the guard tests (name guard, identity-file extraction, delete and read-back
-  refusals against the virtual watch).
+  refusals against the virtual watch), the bytes of the test playlists, and `playlist-test` plus
+  `delete-test --all-probe-files` against the virtual watch. The virtual watch has no
+  `SetObjectReferences` / `GetObjectReferences` and reports every file as format 0x3000, so
+  playlist objects and references are tested only as far as "refused, and the run goes on".
 
 ## Exit codes
 

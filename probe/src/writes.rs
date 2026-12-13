@@ -6,8 +6,8 @@ use crate::audio::{self, Kind, Tags};
 use crate::look::space_now;
 use crate::names::{leaf, stamp_now, ProbeName};
 use crate::transfer::{
-    check_deletable_name, delete_probe_object, drain_events, find_in_folder, read_back_and_compare,
-    refuse, send_probe_file,
+    check_deletable_name, delete_probe_folder, delete_probe_object, drain_events, find_in_folder,
+    read_back_and_compare, refuse, send_probe_file,
 };
 use crate::watch::{first_storage, human_bytes, open_mtp, resolve_folder, step, Opts};
 use anyhow::{bail, Result};
@@ -128,6 +128,8 @@ pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()>
             (d.to_string(), l.to_string())
         })
         .collect();
+    // Probe folders (playlist-test's track folder), found only by --all-probe-files.
+    let mut folders: Vec<(String, String)> = Vec::new();
     if all {
         for folder in ["Music", "Podcasts", "Audiobooks"] {
             let Ok(dir) = resolve_folder(&storage, folder, opts).await else {
@@ -141,12 +143,20 @@ pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()>
             .await?;
             for o in list
                 .into_iter()
-                .filter(|o| o.is_file() && crate::names::is_probe_name(&o.filename))
+                .filter(|o| crate::names::is_probe_name(&o.filename))
             {
-                targets.push((folder.to_string(), o.filename));
+                if o.is_folder() {
+                    folders.push((folder.to_string(), o.filename));
+                } else {
+                    targets.push((folder.to_string(), o.filename));
+                }
             }
         }
-        println!("  probe files found: {}", targets.len());
+        println!(
+            "  probe files found: {}, probe folders: {}",
+            targets.len(),
+            folders.len()
+        );
     }
 
     let mut deleted = 0;
@@ -177,6 +187,31 @@ pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()>
             }
         );
     }
+    for (folder, name) in &folders {
+        let dir = resolve_folder(&storage, folder, opts).await?;
+        let list = step(
+            &format!("list {folder}/"),
+            opts.timeout * 4,
+            storage.list_objects(Some(dir.handle)),
+        )
+        .await?;
+        for o in list
+            .into_iter()
+            .filter(|o| o.is_folder() && o.filename == *name)
+        {
+            // The guards run inside, on what the watch reports for the folder and each file.
+            deleted += delete_probe_folder(&storage, o.handle, opts).await?;
+        }
+        let left = list_has(&storage, dir.handle, name, opts).await?;
+        println!(
+            "  {folder}/{name}/: {}",
+            if left {
+                "STILL LISTED"
+            } else {
+                "gone from the listing"
+            }
+        );
+    }
     let after = space_now(&dev, "after", opts).await?;
     println!(
         "  free space change: +{} bytes after {} delete(s)",
@@ -189,6 +224,22 @@ pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()>
     println!();
     println!("next: unplug and check the track is gone from the watch menus (no ghost entry).");
     Ok(())
+}
+
+/// Whether `folder` lists an object named `name` (file or folder).
+async fn list_has(
+    storage: &mtp_rs::mtp::Storage,
+    folder: mtp_rs::mtp::ObjectHandle,
+    name: &str,
+    opts: &Opts,
+) -> Result<bool> {
+    let list = step(
+        "list folder",
+        opts.timeout * 4,
+        storage.list_objects(Some(folder)),
+    )
+    .await?;
+    Ok(list.iter().any(|o| o.filename == name))
 }
 
 struct Case {
@@ -410,4 +461,51 @@ pub async fn overwrite_test(
         folder, name
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn opts_for(dir: &Path) -> Opts {
+        Opts {
+            timeout: Duration::from_secs(10),
+            virtual_dir: Some(dir.into()),
+            use_prop_list: true,
+        }
+    }
+
+    fn probe_names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("gmm-probe-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn all_probe_files_removes_a_probe_folder_with_its_tracks_and_the_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::watch::seed_virtual(dir.path()).unwrap();
+        let music = dir.path().join("Music");
+        let pl = music.join("gmm-probe-20261213-220000-pl");
+        std::fs::create_dir_all(&pl).unwrap();
+        for f in ["one.mp3", "two.mp3", "three.mp3"] {
+            std::fs::write(pl.join(f), b"virtual only").unwrap();
+        }
+        std::fs::write(music.join("gmm-probe-20261213-220000-pl-A.m3u8"), b"x\n").unwrap();
+        std::fs::write(music.join("gmm-probe-20261213-220000-pl-D.pla"), b"").unwrap();
+        std::fs::create_dir_all(music.join("Album")).unwrap();
+        std::fs::write(music.join("Album/one.mp3"), b"not ours").unwrap();
+        std::fs::write(music.join("song.mp3"), b"not ours").unwrap();
+
+        delete_test(&opts_for(dir.path()), &[], true).await.unwrap();
+
+        assert_eq!(probe_names_in(&music), Vec::<String>::new());
+        assert!(music.join("Album/one.mp3").exists());
+        assert!(music.join("song.mp3").exists());
+    }
 }

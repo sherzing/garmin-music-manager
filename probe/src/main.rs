@@ -8,6 +8,7 @@ mod identity;
 mod info;
 mod look;
 mod names;
+mod playlist;
 mod props;
 mod snapshot;
 mod stuck;
@@ -65,11 +66,13 @@ enum Cmd {
         #[arg(long)]
         size_mb: Option<u64>,
     },
-    /// Delete gmm-probe-* files. Refuses any other name.
+    /// Delete gmm-probe-* files (and, with --all-probe-files, gmm-probe-* folders with the files
+    /// in them). Refuses any other name.
     DeleteTest {
         /// Paths like Music/gmm-probe-20261207-101500-write.mp3
         paths: Vec<String>,
-        /// Delete every gmm-probe-* file in Music/, Podcasts/ and Audiobooks/.
+        /// Delete every gmm-probe-* file in Music/, Podcasts/ and Audiobooks/, and every
+        /// gmm-probe-* folder there with the files in it (playlist-test's track folder).
         #[arg(long)]
         all_probe_files: bool,
     },
@@ -103,6 +106,17 @@ enum Cmd {
     },
     /// Compare two snapshots.
     Diff { before: PathBuf, after: PathBuf },
+    /// Write three test tracks into Music/gmm-probe-<stamp>-pl/ and four test playlists
+    /// (A .m3u8 LF full paths, B .m3u8 CRLF paths from Music/, C .m3u with #EXTINF, D a
+    /// playlist object with references), then read back what the watch made of each.
+    PlaylistTest {
+        /// Write only these forms, comma separated, e.g. A,D (default: all four).
+        #[arg(long)]
+        only: Option<String>,
+        /// Make D with SendObjectInfo alone (no zero-length SendObject before SetObjectReferences).
+        #[arg(long)]
+        d_without_send_object: bool,
+    },
     /// Look at what the app's test suite left in the audio folders and the watch cannot list:
     /// gmm-test-* folders and objects without a description. With --delete remove exactly those.
     StuckTestFolders {
@@ -162,6 +176,10 @@ async fn main() -> ExitCode {
             .await
             .map(|_| ()),
         Cmd::Diff { before, after } => snapshot::diff(before, after),
+        Cmd::PlaylistTest {
+            only,
+            d_without_send_object,
+        } => playlist::run(&opts, only.as_deref(), *d_without_send_object).await,
         Cmd::StuckTestFolders { delete, made_after } => {
             stuck::run(&opts, *delete, *made_after).await
         }

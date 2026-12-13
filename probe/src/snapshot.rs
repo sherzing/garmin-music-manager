@@ -75,7 +75,7 @@ fn date(d: &Option<mtp_rs::ptp::DateTime>) -> Option<String> {
 
 /// What is directly in `parent`. A handle the watch lists but cannot describe is left out and
 /// noted in `nameless`: one such object must not end the whole walk.
-async fn children(
+pub(crate) async fn children(
     s: &PtpSession,
     sid: StorageId,
     parent: Option<ObjectHandle>,
@@ -181,7 +181,7 @@ pub async fn snapshot(opts: &Opts, label: Option<&str>, roots: &[String]) -> Res
     let mut out = Vec::new();
     for (i, (path, o)) in files.iter().enumerate() {
         let fmt = u16::from(o.format);
-        if !per_format.contains_key(&fmt) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = per_format.entry(fmt) {
             let list = match supported_props(&s, fmt).await {
                 Ok(codes) => {
                     let mut v = Vec::new();
@@ -204,7 +204,7 @@ pub async fn snapshot(opts: &Opts, label: Option<&str>, roots: &[String]) -> Res
                 "  format {fmt:#06x}: {} properties to read ({props_source})",
                 list.len()
             );
-            per_format.insert(fmt, list);
+            slot.insert(list);
         }
         let mut props = BTreeMap::new();
         for &(code, dt) in &per_format[&fmt] {

@@ -42,6 +42,27 @@ pub fn check_deletable_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check a file inside a folder before deleting it: the folder must be a probe folder
+/// (`gmm-probe-<stamp>-...`, as `playlist-test` makes), and the name a plain file name.
+pub fn check_deletable_in_probe_folder(folder: &str, name: &str) -> Result<()> {
+    if !is_probe_name(folder) || is_identity_file(folder) {
+        return Err(refuse(format!(
+            "{folder:?} is not a probe folder; the probe deletes files only in its own folders"
+        )));
+    }
+    if is_identity_file(name) {
+        return Err(refuse(format!(
+            "{name:?} is the watch identity file; the probe never touches it"
+        )));
+    }
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(refuse(format!(
+            "{name:?} in {folder:?} is not a plain file name"
+        )));
+    }
+    Ok(())
+}
+
 pub struct SendReport {
     pub handle: ObjectHandle,
     pub size: u64,
@@ -241,6 +262,83 @@ pub async fn delete_probe_object(
     .await
 }
 
+/// Delete a probe folder (`gmm-probe-<stamp>-...`, as `playlist-test` makes): first each file
+/// in it, each checked again on the name and parent the watch reports, then the folder, and only
+/// when the watch lists it empty. A folder inside is never deleted. Returns the objects deleted.
+pub async fn delete_probe_folder(
+    storage: &Storage,
+    handle: ObjectHandle,
+    opts: &Opts,
+) -> Result<usize> {
+    let info = step(
+        "GetObjectInfo (check folder name before delete)",
+        opts.timeout,
+        storage.get_object_info(handle),
+    )
+    .await?;
+    if !info.is_folder() || !is_probe_name(&info.filename) {
+        return Err(refuse(format!(
+            "{:?} is not a probe folder; the probe deletes only its own folders",
+            info.filename
+        )));
+    }
+    let folder = info.filename;
+    let inside = step(
+        &format!("list {folder}/"),
+        opts.timeout * 4,
+        storage.list_objects(Some(handle)),
+    )
+    .await?;
+    let mut deleted = 0;
+    for o in inside {
+        if o.is_folder() {
+            println!("  {folder}/{}: a folder; left alone", o.filename);
+            continue;
+        }
+        check_deletable_in_probe_folder(&folder, &o.filename)?;
+        let now = step(
+            "GetObjectInfo (check name before delete)",
+            opts.timeout,
+            storage.get_object_info(o.handle),
+        )
+        .await?;
+        if now.is_folder() || now.parent != handle {
+            return Err(refuse(format!(
+                "handle {:#x} is no longer a file in {folder:?}",
+                o.handle.0
+            )));
+        }
+        check_deletable_in_probe_folder(&folder, &now.filename)?;
+        step(
+            &format!("DeleteObject {folder}/{}", now.filename),
+            opts.timeout * 2,
+            storage.delete(o.handle),
+        )
+        .await?;
+        deleted += 1;
+    }
+    let left = step(
+        &format!("list {folder}/ again"),
+        opts.timeout * 4,
+        storage.list_objects(Some(handle)),
+    )
+    .await?;
+    if !left.is_empty() {
+        println!(
+            "  {folder}/: still holds {} object(s); the folder is left",
+            left.len()
+        );
+        return Ok(deleted);
+    }
+    step(
+        &format!("DeleteObject {folder}/ (empty folder)"),
+        opts.timeout * 2,
+        storage.delete(handle),
+    )
+    .await?;
+    Ok(deleted + 1)
+}
+
 /// Print every event the watch sends within `wait`.
 pub async fn drain_events(dev: &MtpDevice, wait: Duration) {
     let deadline = Instant::now() + wait;
@@ -369,6 +467,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(is_guard(&err), "{err}");
+    }
+
+    #[test]
+    fn files_in_a_probe_folder_may_go_and_nothing_else() {
+        let pl = "gmm-probe-20261213-220000-pl";
+        assert!(check_deletable_in_probe_folder(pl, "one.mp3").is_ok());
+        for (folder, name) in [
+            ("Linkin Park", "one.mp3"),
+            ("gmm-probe-x", "one.mp3"),
+            ("gmm-test-1-1.folder", "one.mp3"),
+            (pl, ""),
+            (pl, "."),
+            (pl, ".."),
+            (pl, "../one.mp3"),
+            (pl, "a\\b.mp3"),
+            (pl, "GarminDevice.xml"),
+        ] {
+            let err = check_deletable_in_probe_folder(folder, name).unwrap_err();
+            assert!(is_guard(&err), "{folder:?}/{name:?}: {err}");
+        }
     }
 
     #[test]

@@ -93,7 +93,7 @@ pub fn prop_name(code: u16) -> &'static str {
 
 /// The properties that could carry a "listened" signal.
 pub fn is_play_state(code: u16) -> bool {
-    matches!(code, 0xDC91 | 0xDC92 | 0xDC93)
+    matches!(code, 0xDC91..=0xDC93)
 }
 
 /// Data types from the MTP specification for the properties tried when the watch cannot
@@ -168,8 +168,10 @@ pub fn parse_u16_array(d: &[u8]) -> Option<Vec<u16>> {
     let n = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize;
     let body = d.get(4..4 + n * 2)?;
     Some(
-        body.chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        body.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect(),
     )
 }
@@ -236,9 +238,11 @@ pub fn decode(t: u16, d: &[u8]) -> Value {
         }
         let n = d[0] as usize;
         let units: Vec<u16> = d[1..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(n)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .map(|c| u16::from_le_bytes(*c))
             .take_while(|&u| u != 0)
             .collect();
         return json!(String::from_utf16_lossy(&units));

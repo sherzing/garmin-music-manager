@@ -1,5 +1,6 @@
 //! The name guard. The probe only ever creates files named
-//! `gmm-probe-<YYYYMMDD>-<HHMMSS>-<tag>.<ext>` and only ever deletes objects whose name passes
+//! `gmm-probe-<YYYYMMDD>-<HHMMSS>-<tag>.<ext>` (and one folder kind, `gmm-probe-<stamp>-<tag>`,
+//! for `playlist-test`) and only ever deletes objects whose name passes
 //! [`is_probe_name`]. Uploads take a [`ProbeName`], which can only be built here, so no other
 //! name can reach the watch.
 
@@ -12,16 +13,9 @@ pub const PREFIX: &str = "gmm-probe-";
 pub struct ProbeName(String);
 
 impl ProbeName {
-    /// `tag` is restricted to `[a-z0-9-]` and `ext` to `[a-z0-9]`, so the name stays plain ASCII.
+    /// `tag` is restricted to `[A-Za-z0-9-]` and `ext` to `[a-z0-9]`, so the name stays plain ASCII.
     pub fn new(stamp: &str, tag: &str, ext: &str) -> Self {
-        assert!(is_stamp(stamp), "stamp must be YYYYMMDD-HHMMSS");
-        assert!(
-            !tag.is_empty()
-                && tag
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-            "tag must be [a-z0-9-]+"
-        );
+        check_stamp_and_tag(stamp, tag);
         assert!(
             !ext.is_empty()
                 && ext
@@ -34,9 +28,25 @@ impl ProbeName {
         ProbeName(name)
     }
 
+    /// A folder name: `gmm-probe-<stamp>-<tag>`, same rules, no extension.
+    pub fn folder(stamp: &str, tag: &str) -> Self {
+        check_stamp_and_tag(stamp, tag);
+        let name = format!("{PREFIX}{stamp}-{tag}");
+        debug_assert!(is_probe_name(&name));
+        ProbeName(name)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn check_stamp_and_tag(stamp: &str, tag: &str) {
+    assert!(is_stamp(stamp), "stamp must be YYYYMMDD-HHMMSS");
+    assert!(
+        !tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "tag must be [A-Za-z0-9-]+"
+    );
 }
 
 impl fmt::Display for ProbeName {
@@ -119,6 +129,25 @@ mod tests {
     fn leaf_takes_the_last_component() {
         assert_eq!(leaf("Music/gmm-probe-x.mp3"), "gmm-probe-x.mp3");
         assert_eq!(leaf("a.mp3"), "a.mp3");
+    }
+
+    #[test]
+    fn a_folder_name_has_no_extension_and_passes_the_guard() {
+        let n = ProbeName::folder("20261213-220000", "pl");
+        assert_eq!(n.as_str(), "gmm-probe-20261213-220000-pl");
+        assert!(is_probe_name(n.as_str()));
+    }
+
+    #[test]
+    fn tags_may_carry_capital_letters() {
+        let n = ProbeName::new("20261213-220000", "pl-A", "m3u8");
+        assert_eq!(n.as_str(), "gmm-probe-20261213-220000-pl-A.m3u8");
+    }
+
+    #[test]
+    #[should_panic]
+    fn odd_folder_tags_cannot_be_built() {
+        let _ = ProbeName::folder("20261213-220000", "pl/../x");
     }
 
     #[test]
