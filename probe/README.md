@@ -85,8 +85,11 @@ zero-length `SendObject`. Unplug, look at the playlist menu, replug, then
 `& ( ) , ' #`, non-ASCII, one of 120 characters) into `Music/gmm-probe-<stamp>-pl2/`, list N
 (form A, with one entry whose file is not on the watch) and list R (sent, read, deleted, and sent
 again under the same name in the other order, only once the watch no longer lists it). Each list
-is read up to five times, 2 s apart, until two reads agree. `gmm-probe playlist-test --look
-<stamp>` writes nothing and shows, for a stamp of either run, the track folder with handles
+is read up to five times, 2 s apart, until two reads agree. `gmm-probe playlist-test --round3` writes three tracks into
+`Music/gmm-probe-<stamp>-pl3/`, list T (one, two, one, three, one) and list U (two, two), and
+reads both back the same way, every reference in order with repeats: does a repeated track
+survive the watch's rewrite? `gmm-probe playlist-test --look
+<stamp>` writes nothing and shows, for a stamp of any run (first, round 2, round 3), the track folder with handles
 and duplicates, each list's bytes (escaped) and its references by name.
 
 Not covered by the probe: 12 on a second distro, 13 fully (watch the screen

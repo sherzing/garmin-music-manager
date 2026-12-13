@@ -240,6 +240,227 @@ pub fn list_r_bytes(stamp: &str, version: u8) -> Vec<u8> {
     }
 }
 
+/// Round 3: the folder for its three tracks.
+pub fn round3_folder(stamp: &str) -> ProbeName {
+    ProbeName::folder(stamp, "pl3")
+}
+
+/// Round 3: the track file names and titles.
+pub const ROUND3_TRACKS: [(&str, &str); 3] = [
+    ("one.mp3", "R3 one"),
+    ("two.mp3", "R3 two"),
+    ("three.mp3", "R3 three"),
+];
+
+/// Round 3 list names: T (one track three times) and U (one track twice in a row).
+pub fn round3_list_name(list: char, stamp: &str) -> ProbeName {
+    ProbeName::new(stamp, &format!("pl3-{list}"), "m3u8")
+}
+
+/// Form A lines (`Music/<folder>/<file>`, LF) for files in the round-3 folder.
+fn round3_form_a(stamp: &str, picks: &[usize]) -> Vec<u8> {
+    let folder = round3_folder(stamp);
+    picks
+        .iter()
+        .map(|&i| format!("Music/{folder}/{}\n", ROUND3_TRACKS[i].0))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// List T, form A: one, two, one, three, one.
+pub fn list_t_bytes(stamp: &str) -> Vec<u8> {
+    round3_form_a(stamp, &[0, 1, 0, 2, 0])
+}
+
+/// List U, form A: two, two.
+pub fn list_u_bytes(stamp: &str) -> Vec<u8> {
+    round3_form_a(stamp, &[1, 1])
+}
+
+/// What round 3 did and what the read-back found.
+#[derive(Debug, Default)]
+pub struct Round3 {
+    pub steps: Outcome,
+    pub look: Look,
+}
+
+/// Make round 3's three tracks with ffmpeg in `dir`.
+pub fn make_round3_tracks(dir: &Path, stamp: &str) -> Result<[PathBuf; 3]> {
+    let album = format!("gmm-probe {stamp} pl3");
+    let make = |i: usize| -> Result<PathBuf> {
+        audio::generate(
+            dir,
+            &format!("r3-{}.mp3", i + 1),
+            Kind::Mp3,
+            TRACK_SECONDS,
+            128,
+            &Tags {
+                title: ROUND3_TRACKS[i].1,
+                album: &album,
+                genre: None,
+                track: Some(i as u32 + 1),
+            },
+        )
+    };
+    Ok([make(0)?, make(1)?, make(2)?])
+}
+
+/// Round 3 after opening the session. Fails only before the first write.
+pub async fn round3_on(
+    s: &Arc<PtpSession>,
+    stamp: &str,
+    tracks: &[PathBuf; 3],
+    timeout: Duration,
+    pause: Duration,
+) -> Result<Round3> {
+    check_look_stamp(stamp)?;
+    let limit = timeout * 2 + Duration::from_secs(30);
+    let (sid, music) = storage_and_music(s).await?;
+    let folder = round3_folder(stamp);
+    let t_name = round3_list_name('T', stamp);
+    let u_name = round3_list_name('U', stamp);
+    let names = [folder.as_str(), t_name.as_str(), u_name.as_str()];
+    let mut nameless = Vec::new();
+    let in_music = children(s, sid, Some(music.handle), &mut nameless).await?;
+    if let Some(taken) = in_music
+        .iter()
+        .find(|o| names.contains(&o.filename.as_str()))
+    {
+        return Err(refuse(format!(
+            "Music/{} already exists; the probe never sends to a used name",
+            taken.filename
+        )));
+    }
+    let track_bytes: Vec<Vec<u8>> = tracks
+        .iter()
+        .map(std::fs::read)
+        .collect::<std::io::Result<_>>()?;
+    let mut r3 = Round3::default();
+    let out = &mut r3.steps;
+
+    println!();
+    println!("round 3, writing, stamp {stamp}:");
+    let folder_path = format!("Music/{folder}");
+    let (folder_handle, _) = send(
+        s,
+        out,
+        sid,
+        music.handle,
+        &folder_path,
+        FORMAT_ASSOCIATION,
+        &[],
+        false,
+        limit,
+    )
+    .await;
+    for (i, (file, _)) in ROUND3_TRACKS.iter().enumerate() {
+        let path = format!("{folder_path}/{file}");
+        let Some(parent) = folder_handle else {
+            skip(out, format!("send {path}"), "the folder was not made");
+            continue;
+        };
+        send(
+            s,
+            out,
+            sid,
+            parent,
+            &path,
+            FORMAT_MP3,
+            &track_bytes[i],
+            true,
+            limit,
+        )
+        .await;
+    }
+    let t = list_t_bytes(stamp);
+    let u = list_u_bytes(stamp);
+    for (label, name, bytes) in [("T", &t_name, &t), ("U", &u_name, &u)] {
+        println!("  list {label} content: {}", escaped_lines(bytes).concat());
+        let path = format!("Music/{name}");
+        send(
+            s,
+            out,
+            sid,
+            music.handle,
+            &path,
+            FORMAT_M3U_PLAYLIST,
+            bytes,
+            true,
+            limit,
+        )
+        .await;
+    }
+
+    println!();
+    println!("round 3, reading back:");
+    let mut nameless = Vec::new();
+    let in_music = children(s, sid, Some(music.handle), &mut nameless)
+        .await
+        .unwrap_or_else(|e| {
+            println!("  listing Music/ failed: {e:#}");
+            Vec::new()
+        });
+    if let Some(f) = look_folder(s, sid, &in_music, folder.as_str())
+        .await
+        .unwrap_or_else(|e| {
+            println!("  listing {folder}/ failed: {e:#}");
+            None
+        })
+    {
+        r3.look.folders.push(f);
+    }
+    for (label, name, sent) in [("T", &t_name, &t), ("U", &u_name, &u)] {
+        let found = look_list(
+            s,
+            &in_music,
+            label,
+            name.as_str(),
+            Some(sent),
+            &r3.look.folders,
+            limit,
+            pause,
+        )
+        .await;
+        r3.look.lists.extend(found);
+    }
+    let refused: Vec<&StepRecord> = r3
+        .steps
+        .steps
+        .iter()
+        .filter(|s| s.answer != Answer::Ok)
+        .collect();
+    println!();
+    println!("steps not answered OK: {}", refused.len());
+    for st in refused {
+        println!("  {} -> {}", st.what, st.answer);
+    }
+    Ok(r3)
+}
+
+/// `gmm-probe playlist-test --round3`.
+pub async fn round3(opts: &Opts) -> Result<()> {
+    let stamp = stamp_now();
+    let tmp = tempfile::tempdir()?;
+    let tracks = timed("generate three 5 s MP3s with ffmpeg", || {
+        make_round3_tracks(tmp.path(), &stamp)
+    })?;
+    let (s, _info) = open_ptp(opts).await?;
+    let s = Arc::new(s);
+    let result = round3_on(&s, &stamp, &tracks, opts.timeout, READ_PAUSE).await;
+    if let Ok(s) = Arc::try_unwrap(s) {
+        let _ = s.close().await;
+    }
+    let r3 = result?;
+    print_summary(&stamp, &r3.look);
+    println!();
+    println!("next: unplug, let the watch index, look at the playlist menu for");
+    println!("      gmm-probe-{stamp}-pl3-T (one, two, one, three, one) and -U (two, two):");
+    println!("      are the repeats there? Plug in again, then");
+    println!("      `gmm-probe playlist-test --look {stamp}`, and finally");
+    println!("      `gmm-probe delete-test --stamp {stamp}`.");
+    Ok(())
+}
+
 /// One read of a list: what GetObjectInfo said, and the bytes (or how far the read got and why
 /// it stopped).
 #[derive(Debug, Clone)]
@@ -1234,7 +1455,8 @@ async fn look_list(
     out
 }
 
-/// The lists of the first run (`-pl`) and of round 2 (`-pl2`): label, name, bytes sent.
+/// The lists of the first run (`-pl`), round 2 (`-pl2`) and round 3 (`-pl3`): label, name,
+/// bytes sent.
 fn lists_of(stamp: &str) -> Vec<(String, ProbeName, Option<Vec<u8>>)> {
     let mut lists: Vec<(String, ProbeName, Option<Vec<u8>>)> = [Form::A, Form::B, Form::C, Form::D]
         .into_iter()
@@ -1256,6 +1478,16 @@ fn lists_of(stamp: &str) -> Vec<(String, ProbeName, Option<Vec<u8>>)> {
         round2_list_name('R', stamp),
         Some(list_r_bytes(stamp, 2)),
     ));
+    lists.push((
+        "T".into(),
+        round3_list_name('T', stamp),
+        Some(list_t_bytes(stamp)),
+    ));
+    lists.push((
+        "U".into(),
+        round3_list_name('U', stamp),
+        Some(list_u_bytes(stamp)),
+    ));
     lists
 }
 
@@ -1271,7 +1503,7 @@ async fn storage_and_music(s: &PtpSession) -> Result<(StorageId, ObjectInfo)> {
     Ok((sid, music))
 }
 
-/// `--look`: read what is on the watch for `stamp` (first run and round 2), write nothing.
+/// `--look`: read what is on the watch for `stamp` (first run, round 2, round 3), write nothing.
 /// Only objects named with this stamp's probe names are read (GetObject); other objects are
 /// only named.
 pub async fn look_on(
@@ -1287,7 +1519,11 @@ pub async fn look_on(
     let in_music = children(s, sid, Some(music.handle), &mut nameless).await?;
     let mut look = Look::default();
     println!();
-    for folder in [folder_name(stamp), round2_folder(stamp)] {
+    for folder in [
+        folder_name(stamp),
+        round2_folder(stamp),
+        round3_folder(stamp),
+    ] {
         if let Some(f) = look_folder(s, sid, &in_music, folder.as_str()).await? {
             look.folders.push(f);
         }
@@ -1360,7 +1596,9 @@ pub async fn look(opts: &Opts, stamp: &str) -> Result<()> {
     let look = result?;
     print_summary(stamp, &look);
     println!();
-    println!("nothing was written. Remove the test files with `gmm-probe delete-test --all-probe-files`.");
+    println!(
+        "nothing was written. Remove this run's files with `gmm-probe delete-test --stamp {stamp}`."
+    );
     Ok(())
 }
 
@@ -1649,7 +1887,7 @@ pub async fn round2(opts: &Opts) -> Result<()> {
     println!("      gmm-probe-{stamp}-pl2-N and -R: which tracks show, in which order, and what");
     println!("      happens at the missing entry. Plug in again, then");
     println!("      `gmm-probe playlist-test --look {stamp}`, and finally");
-    println!("      `gmm-probe delete-test --all-probe-files`.");
+    println!("      `gmm-probe delete-test --stamp {stamp}`.");
     Ok(())
 }
 
@@ -1677,7 +1915,7 @@ pub async fn run(opts: &Opts, only: Option<&str>, d_without_send_object: bool) -
     println!("next: unplug the watch, let it index, then look at its playlist menu: which of");
     println!("      gmm-probe-{stamp}-pl-A/B/C/D shows, and in which order are PL one/two/three?");
     println!("      Plug in again, run `gmm-probe tree` to see what the watch kept or changed,");
-    println!("      then remove it all with `gmm-probe delete-test --all-probe-files`.");
+    println!("      then remove it all with `gmm-probe delete-test --stamp {stamp}`.");
     Ok(())
 }
 
@@ -2252,6 +2490,114 @@ mod tests {
             use_prop_list: true,
         };
         crate::writes::delete_test(&opts, &[], true, &[])
+            .await
+            .unwrap();
+        let left: Vec<String> = std::fs::read_dir(&music)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("gmm-probe-"))
+            .collect();
+        assert_eq!(left, Vec::<String>::new());
+    }
+
+    #[test]
+    fn round3_names_are_probe_names_of_the_stamp() {
+        let names = [
+            round3_folder(STAMP).to_string(),
+            round3_list_name('T', STAMP).to_string(),
+            round3_list_name('U', STAMP).to_string(),
+        ];
+        assert_eq!(
+            names,
+            [
+                "gmm-probe-20261213-220000-pl3",
+                "gmm-probe-20261213-220000-pl3-T.m3u8",
+                "gmm-probe-20261213-220000-pl3-U.m3u8",
+            ]
+        );
+        for n in &names {
+            assert!(crate::names::is_probe_name(n), "{n}");
+            assert!(crate::names::matches_stamp(n, STAMP), "{n}");
+        }
+    }
+
+    #[test]
+    fn list_t_names_one_three_times_never_twice_in_a_row() {
+        assert_eq!(
+            String::from_utf8(list_t_bytes(STAMP)).unwrap(),
+            "Music/gmm-probe-20261213-220000-pl3/one.mp3\n\
+             Music/gmm-probe-20261213-220000-pl3/two.mp3\n\
+             Music/gmm-probe-20261213-220000-pl3/one.mp3\n\
+             Music/gmm-probe-20261213-220000-pl3/three.mp3\n\
+             Music/gmm-probe-20261213-220000-pl3/one.mp3\n"
+        );
+    }
+
+    #[test]
+    fn list_u_names_two_twice_in_a_row() {
+        assert_eq!(
+            String::from_utf8(list_u_bytes(STAMP)).unwrap(),
+            "Music/gmm-probe-20261213-220000-pl3/two.mp3\n\
+             Music/gmm-probe-20261213-220000-pl3/two.mp3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn round3_writes_repeats_and_look_and_stamp_delete_handle_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = virtual_session(dir.path()).await;
+        let audio = tempfile::tempdir().unwrap();
+        let tracks = make_round3_tracks(audio.path(), STAMP).unwrap();
+        let timeout = Duration::from_secs(10);
+
+        let r3 = round3_on(&s, STAMP, &tracks, timeout, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let music = dir.path().join("Music");
+        let folder = music.join("gmm-probe-20261213-220000-pl3");
+        for (file, _) in ROUND3_TRACKS {
+            let bytes = std::fs::read(folder.join(file)).unwrap();
+            assert!(bytes.starts_with(b"ID3"), "{file:?}");
+        }
+        assert_eq!(
+            std::fs::read(music.join("gmm-probe-20261213-220000-pl3-T.m3u8")).unwrap(),
+            list_t_bytes(STAMP)
+        );
+        assert_eq!(
+            std::fs::read(music.join("gmm-probe-20261213-220000-pl3-U.m3u8")).unwrap(),
+            list_u_bytes(STAMP)
+        );
+        assert!(r3.steps.steps.iter().all(|st| st.answer == Answer::Ok));
+        assert_eq!(r3.look.folders.len(), 1);
+        assert_eq!(r3.look.folders[0].entries.len(), 3);
+        let labels: Vec<&str> = r3.look.lists.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(labels, ["T", "U"]);
+        assert_eq!(r3.look.lists[0].bytes, Some(list_t_bytes(STAMP)));
+        assert_eq!(r3.look.lists[1].bytes, Some(list_u_bytes(STAMP)));
+        assert!(r3.look.lists.iter().all(|l| l.settled));
+
+        // --look on a round-3 stamp finds the -pl3 folder and T and U only.
+        let look = look_on(&s, STAMP, timeout, Duration::ZERO).await.unwrap();
+        let folders: Vec<&str> = look.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(folders, ["gmm-probe-20261213-220000-pl3"]);
+        let labels: Vec<&str> = look.lists.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(labels, ["T", "U"]);
+
+        // The same stamp again is refused before anything is written.
+        let again = round3_on(&s, STAMP, &tracks, timeout, Duration::ZERO).await;
+        assert!(again
+            .unwrap_err()
+            .downcast_ref::<crate::transfer::GuardRefusal>()
+            .is_some());
+
+        // delete-test --stamp removes all of it.
+        let opts = Opts {
+            timeout,
+            virtual_dir: Some(dir.path().into()),
+            use_prop_list: true,
+        };
+        crate::writes::delete_test(&opts, &[], false, &[STAMP.to_string()])
             .await
             .unwrap();
         let left: Vec<String> = std::fs::read_dir(&music)
