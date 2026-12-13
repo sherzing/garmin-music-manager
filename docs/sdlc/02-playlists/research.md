@@ -55,6 +55,25 @@ each naming the tracks in its own order.
   handles. So a listing in the same session shows such a track twice.
 - **A playlist object is not the way.** The watch declares the format but refuses to make one.
 
+### Second round: real names, a missing entry, a replaced list (`playlist-test --round2`)
+
+Five test tracks named the way real music is, and two lists in form A.
+
+- **Names are no problem.** Spaces, `&`, `'`, `#`, brackets and commas, non-ASCII letters
+  (`ö`, `Ç`) and a name of 120 characters: every track was found, in order. In its own form
+  the watch puts ASCII letters in capitals and leaves other letters as they were sent
+  (UTF-8).
+- **An entry whose file is not on the watch is dropped.** The list was sent with six lines,
+  one of them for a file that is not there; the watch's form has the five others, in order,
+  and five references. No error.
+- **Replacing a list works.** Delete, then send again under the same name with another
+  order: accepted at once, and the new order is the one the watch keeps.
+- **The rewrite takes about two seconds.** A read right after sending gives the bytes that
+  were sent; two seconds later the watch's form, with a new size. In between a read can
+  break off. Two reads in a row that agree were reached on the third try each time.
+- **Every track of a list gets its second handle**, also tracks that are in one list only:
+  ten handles for five tracks.
+
 Not known yet: what the watch's playlist menu shows (the owner's look, bead `qk8.2`), and
 what the lists and the doubled handles look like after unplugging and plugging in again.
 
@@ -72,4 +91,4 @@ non-ASCII characters and `%20` in paths have broken entries.
 | Which of the test lists the watch's playlist menu shows | The owner's look (bead `qk8.2`) |
 | Whether the order is kept | The same test: each test list has its own order |
 | What the watch does to the list after unplugging (keeps, rewrites, removes) | Snapshot before and after |
-| Limits (entries per list, name length, non-ASCII names) | After the form is known |
+| How many entries a list can have before the watch struggles | Not planned for this slice; the app warns above 200 (D-75) |

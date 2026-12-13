@@ -38,7 +38,7 @@ Words as in `docs/product/glossary.md`. Facts about the watch: `research.md` in 
 ### Names and limits
 
 - **PN1** The list's name on the watch is the playlist's name made safe for the watch like a file name, ending in `.m3u8`. Two playlists whose safe names are the same: the second is left out of the plan with one line.
-- **PN2** ⟨probe⟩ File names with spaces, `&`, `'`, `#`, brackets, commas, non-ASCII letters, and 120 characters in a list: whatever the watch drops is named by PC4.
+- **PN2** File names with spaces, `&`, `'`, `#`, brackets, commas, non-ASCII letters, and 120 characters work in a list (probe, second round). The watch drops an entry whose file is not on it without an error; PC4 names any such entry.
 
 ### Platform and proof
 
