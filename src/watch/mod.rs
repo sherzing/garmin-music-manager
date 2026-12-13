@@ -184,6 +184,35 @@ pub struct WatchTiming {
     /// How long after a wake the app says it asked the watch to start
     /// again, unless the watch is in before.
     pub after_wake: Duration,
+    /// How the copy reads back a list it sent.
+    pub list_check: ListCheck,
+}
+
+/// How the copy reads back a list it sent (spec PC4). The watch rewrites a
+/// list about two seconds after it gets it (once more than four), and a read
+/// in that time can give the bytes as sent or break off. So the copy reads it
+/// with `pause` between readings until two readings in a row agree and differ
+/// from the bytes sent. Readings still as sent settle it only once the list
+/// has been read `as_sent_after` times: a watch that does not rewrite. It
+/// gives up once `limit` has passed since the send, whatever the readings.
+/// Tests set the pause to zero: the simulated watch counts reads, not
+/// seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListCheck {
+    pub pause: Duration,
+    pub limit: Duration,
+    pub as_sent_after: u32,
+}
+
+impl Default for ListCheck {
+    fn default() -> Self {
+        ListCheck {
+            pause: Duration::from_secs(1),
+            limit: Duration::from_secs(20),
+            // About five seconds with the pause above.
+            as_sent_after: 6,
+        }
+    }
 }
 
 impl Default for WatchTiming {
@@ -194,6 +223,7 @@ impl Default for WatchTiming {
             // The real watch took 47 s from plugging in to offering MTP.
             not_offering_grace: Duration::from_secs(90),
             after_wake: Duration::from_secs(90),
+            list_check: ListCheck::default(),
         }
     }
 }

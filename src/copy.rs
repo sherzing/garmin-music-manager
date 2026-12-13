@@ -16,23 +16,30 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::convert::{Converter, TempFile};
-use crate::library::{AudioFile, Kind, Library, Unit};
-use crate::on_watch::Matches;
-use crate::store::{Copied, SendEnd, Sending};
-use crate::watch::{Handle, Object, Session, Space, Stop, WatchError, WatchFile, audio_files};
+use crate::library::{AudioFile, Entry, Kind, Library, Playlist, Unit};
+use crate::on_watch::{Matches, PlaylistState, playlist_state};
+use crate::store::{Copied, Kept, SendEnd, Sending};
+use crate::watch::{
+    Handle, ListCheck, Object, Session, Space, Stop, WatchError, WatchFile, WatchPlaylist,
+    audio_files,
+};
 
-/// The watch as it is now: its space and its audio files.
+/// The watch as it is now: its space, its audio files and its playlists.
 #[derive(Clone, Debug)]
 pub struct WatchNow {
     pub space: Space,
     pub files: Vec<WatchFile>,
+    pub playlists: Vec<WatchPlaylist>,
 }
 
-/// Reads the watch's space and audio files.
+/// Reads the watch's space, audio files and playlists.
 pub fn look(session: &mut dyn Session, stop: &Stop) -> Result<WatchNow, WatchError> {
+    let space = session.space(stop)?;
+    let walked = audio_files(session, stop)?;
     Ok(WatchNow {
-        space: session.space(stop)?,
-        files: audio_files(session, stop)?.files,
+        space,
+        files: walked.files,
+        playlists: walked.playlists,
     })
 }
 
@@ -63,6 +70,18 @@ pub struct Tools {
     /// Where the files the copy sends from, other than library files, are
     /// made. Each is removed after its send.
     pub temp_folder: PathBuf,
+    /// How a list sent is read back.
+    pub list_check: ListCheck,
+}
+
+/// The number of tracks above which a playlist gets a warning (spec PV4):
+/// lists of 250 to 300 entries are reported to freeze some watches.
+pub const PLAYLIST_LIMIT: usize = 200;
+
+/// The file name a playlist named `name` gets on the watch, in its music
+/// folder: the name made safe like a file name, ending `.m3u8` (spec PN1).
+pub fn list_file_name(name: &str) -> String {
+    safe_file_name(&format!("{name}.m3u8"))
 }
 
 /// The number of audio files above which the watch may not list them all
@@ -75,7 +94,7 @@ pub const FILE_LIMIT: usize = 500;
 pub const WATCH_STEP: u64 = 32 * 1024;
 
 /// The space a file of `size` bytes takes on the watch.
-fn on_watch_size(size: u64) -> u64 {
+pub(crate) fn on_watch_size(size: u64) -> u64 {
     size.div_ceil(WATCH_STEP) * WATCH_STEP
 }
 
@@ -125,16 +144,88 @@ pub struct PlannedItem {
     pub files: Vec<PlannedFile>,
 }
 
+/// What the copy does with a picked playlist's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListAction {
+    /// No list of its name is on the watch: it is written after the tracks.
+    Write,
+    /// The list of its name that this program wrote differs: it is deleted
+    /// and written anew after the tracks.
+    Replace,
+    /// A list of its name with its tracks in order is on the watch, and so
+    /// are its tracks: nothing is planned for it.
+    AlreadyOnWatch,
+    /// The playlist is left out of the copy, tracks and all: `why` says why.
+    LeftOut,
+}
+
+/// One track entry of a planned playlist, for writing its list.
+#[derive(Clone, Debug)]
+pub(crate) struct ListEntry {
+    pub id: String,
+    pub title: String,
+    /// The watch file it is before the copy, if it is on the watch.
+    pub before: Option<String>,
+}
+
+/// A picked playlist in a plan.
+#[derive(Clone, Debug, Serialize)]
+pub struct PlannedPlaylist {
+    pub id: String,
+    pub name: String,
+    /// The list's path on the watch, such as `Music/Road Trip.m3u8`: the
+    /// list found there when it is already on the watch.
+    pub watch_path: String,
+    /// All its entries: tracks, not found and left out.
+    pub entries: usize,
+    /// Its track entries (an entry there twice counts twice).
+    pub tracks: usize,
+    /// Of those, the ones on the watch already.
+    pub on_watch: usize,
+    /// Of those, the ones this copy copies.
+    pub to_copy: usize,
+    /// The entries whose file is not there or is not audio, as written.
+    pub not_found: Vec<String>,
+    /// The entries that are podcast episodes or audiobook files, as written.
+    pub left_out: Vec<String>,
+    pub list: ListAction,
+    /// Why it is left out, when it is.
+    pub why: Option<String>,
+    /// Set when it has more than [`PLAYLIST_LIMIT`] tracks.
+    pub warning: Option<String>,
+    /// One line for the UI, such as `21 tracks: 3 to copy, 18 on the watch;
+    /// 2 not found. The playlist is written.`
+    pub line: String,
+    /// Its track entries in order.
+    #[serde(skip)]
+    pub(crate) list_entries: Vec<ListEntry>,
+    /// The list this program wrote that is replaced.
+    #[serde(skip)]
+    pub(crate) replaces: Option<String>,
+    /// A list found on the watch with exactly its tracks that the record of
+    /// lists does not know yet: the copy records it (spec PC8).
+    #[serde(skip)]
+    pub(crate) adopt: bool,
+    #[serde(skip)]
+    why_kind: LeftOutBy,
+}
+
 /// What a copy of the picks would do.
 #[derive(Clone, Debug, Serialize)]
 pub struct Plan {
     pub items: Vec<PlannedItem>,
+    /// The picked playlists, in the order picked.
+    pub playlists: Vec<PlannedPlaylist>,
     /// Files to copy, converted or as they are.
     pub files: usize,
     /// Of those, the files converted first.
     pub converting: usize,
+    /// Lists to write (or write anew) after the files.
+    pub lists: usize,
     /// Bytes the copy takes on the watch: each file rounded up to
-    /// [`WATCH_STEP`]. The sizes of the files themselves are in `items`.
+    /// [`WATCH_STEP`], and one step for each list to write. The sizes of the
+    /// files themselves are in `items`.
     pub bytes: u64,
     /// Whether `bytes` holds estimates: the sizes of files to convert.
     pub estimated: bool,
@@ -263,53 +354,174 @@ fn resolve<'a>(library: &'a Library, id: &'a str) -> Result<Resolved<'a>, PlanEr
     Err(PlanError::Unknown(id.to_string()))
 }
 
-/// Plans a copy of `picks` (ids of albums, tracks, shows, episodes, books or
-/// book files) onto the watch as it is `now`. `copied` is the copy record.
-/// A file picked twice is planned once.
+/// Plans a copy of `picks` (ids of albums, tracks, shows, episodes, books,
+/// book files or playlists) onto the watch as it is `now`. `kept` holds the
+/// copy record and the record of lists this program wrote. A file picked
+/// twice is planned once.
+///
+/// A playlist's track entries are planned like picked tracks, each into the
+/// folder it would get if picked by itself; its list is written after them
+/// (spec PC1, PC2). See [`PlannedPlaylist`] for what the plan says about it.
 pub fn plan(
     library: &Library,
     picks: &[String],
     now: &WatchNow,
-    copied: &[Copied],
+    kept: &Kept,
     tools: &Tools,
 ) -> Result<Plan, PlanError> {
     let can_convert = tools.converter.ffmpeg().is_some();
-    let matches = Matches::new(library, &now.files, copied);
+    let picked_playlists: Vec<&Playlist> =
+        picks.iter().filter_map(|id| library.playlist(id)).collect();
+    let playlist_tracks = picked_playlists
+        .iter()
+        .flat_map(|p| &p.entries)
+        .filter_map(|entry| match entry {
+            Entry::Track(file) => Some(file),
+            _ => None,
+        });
+    let matches = Matches::of(
+        library.files().chain(playlist_tracks),
+        &now.files,
+        kept.copied(),
+    );
+    let folders = if picked_playlists.is_empty() {
+        HashMap::new()
+    } else {
+        track_folders(library)
+    };
     let mut seen = std::collections::HashSet::new();
+    let mut actions: HashMap<String, Action> = HashMap::new();
     let mut items = Vec::new();
+    let mut playlists: Vec<PlannedPlaylist> = Vec::new();
+    let planned_file = |file: &AudioFile, folders: Vec<String>| {
+        let action = if matches.has(file) {
+            Action::AlreadyOnWatch
+        } else if file.needs_converting && can_convert {
+            Action::Convert
+        } else if file.needs_converting {
+            Action::NeedsConverting
+        } else {
+            Action::Copy
+        };
+        let estimated = action == Action::Convert;
+        PlannedFile {
+            id: file.id.clone(),
+            title: file.title.clone(),
+            size: if estimated {
+                converted_size(file)
+            } else {
+                file.size
+            },
+            estimated,
+            action,
+            path: file.path.clone(),
+            format: file.format.clone(),
+            folders,
+        }
+    };
     for id in picks {
+        if let Some(playlist) = library.playlist(id) {
+            if playlists.iter().any(|p| &p.id == id) {
+                continue;
+            }
+            let mut planned = planned_playlist(playlist, &matches);
+            let state = playlist_state(playlist, &now.playlists, kept, &matches);
+            let name_taken_by = playlists
+                .iter()
+                .filter(|p| !matches!(p.why_kind, LeftOutBy::Reading | LeftOutBy::NoTracks))
+                .find(|p| p.watch_name().eq_ignore_ascii_case(&planned.watch_name()))
+                .map(|p| p.name.clone());
+            let left_out = if !playlist.readable {
+                Some((
+                    LeftOutBy::Reading,
+                    "Left out: the playlist file could not be read.".to_string(),
+                ))
+            } else if planned.tracks == 0 {
+                Some((
+                    LeftOutBy::NoTracks,
+                    "Left out: it has no tracks to copy.".to_string(),
+                ))
+            } else if let Some(other) = name_taken_by {
+                Some((
+                    LeftOutBy::SameName,
+                    format!(
+                        "Left out: the playlist {other} has the same name on the watch, \
+                         and only one of them can be there."
+                    ),
+                ))
+            } else if let PlaylistState::NameTaken(path) = &state {
+                planned.watch_path = path.clone();
+                Some((
+                    LeftOutBy::NameTaken,
+                    format!(
+                        "Left out: a playlist named {} is on the watch and was not put \
+                         there by this tool, so it is left as it is.",
+                        planned.name
+                    ),
+                ))
+            } else {
+                None
+            };
+            if let Some((by, why)) = left_out {
+                planned.list = ListAction::LeftOut;
+                planned.why_kind = by;
+                planned.why = Some(why);
+            } else {
+                match state {
+                    PlaylistState::OnWatch(path) => {
+                        planned.adopt = !kept.wrote_list(&path);
+                        planned.watch_path = path;
+                        planned.list = ListAction::AlreadyOnWatch;
+                    }
+                    PlaylistState::Changed(path) => {
+                        planned.replaces = Some(path);
+                        planned.list = ListAction::Replace;
+                    }
+                    _ => planned.list = ListAction::Write,
+                }
+            }
+            if matches!(planned.list, ListAction::Write | ListAction::Replace) {
+                let files: Vec<PlannedFile> = playlist
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::Track(file) => Some(file),
+                        _ => None,
+                    })
+                    .filter(|file| seen.insert(file.id.clone()))
+                    .map(|file| {
+                        let folders = folders
+                            .get(file.id.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| loose_folders(file));
+                        planned_file(file, folders)
+                    })
+                    .collect();
+                for file in &files {
+                    actions.insert(file.id.clone(), file.action);
+                }
+                if !files.is_empty() {
+                    items.push(PlannedItem {
+                        id: playlist.id.clone(),
+                        kind: Kind::Music,
+                        name: playlist.name.clone(),
+                        files,
+                    });
+                }
+            }
+            playlists.push(planned);
+            continue;
+        }
         let resolved = resolve(library, id)?;
         let files: Vec<PlannedFile> = resolved
             .files
             .into_iter()
             .filter(|(file, _)| seen.insert(file.id.clone()))
-            .map(|(file, folders)| {
-                let action = if matches.has(file) {
-                    Action::AlreadyOnWatch
-                } else if file.needs_converting && can_convert {
-                    Action::Convert
-                } else if file.needs_converting {
-                    Action::NeedsConverting
-                } else {
-                    Action::Copy
-                };
-                let estimated = action == Action::Convert;
-                PlannedFile {
-                    id: file.id.clone(),
-                    title: file.title.clone(),
-                    size: if estimated {
-                        converted_size(file)
-                    } else {
-                        file.size
-                    },
-                    estimated,
-                    action,
-                    path: file.path.clone(),
-                    format: file.format.clone(),
-                    folders,
-                }
-            })
+            .map(|(file, folders)| planned_file(file, folders))
             .collect();
+        for file in &files {
+            actions.insert(file.id.clone(), file.action);
+        }
         if files.is_empty() {
             continue;
         }
@@ -320,6 +532,23 @@ pub fn plan(
             files,
         });
     }
+    for playlist in &mut playlists {
+        if matches!(playlist.list, ListAction::Write | ListAction::Replace) {
+            playlist.to_copy = playlist
+                .list_entries
+                .iter()
+                .filter(|e| {
+                    e.before.is_none()
+                        && matches!(actions.get(&e.id), Some(Action::Copy | Action::Convert))
+                })
+                .count();
+        }
+        playlist.line = playlist.plan_line();
+    }
+    let lists = playlists
+        .iter()
+        .filter(|p| matches!(p.list, ListAction::Write | ListAction::Replace))
+        .count();
     let all_files = || items.iter().flat_map(|i| &i.files);
     let count = |action: Action| all_files().filter(|f| f.action == action).count();
     let sent = |f: &&PlannedFile| matches!(f.action, Action::Copy | Action::Convert);
@@ -327,7 +556,8 @@ pub fn plan(
     let bytes: u64 = all_files()
         .filter(sent)
         .map(|f| on_watch_size(f.size))
-        .sum();
+        .sum::<u64>()
+        + lists as u64 * WATCH_STEP;
     let free = now.space.free;
     let fits = bytes <= free;
     let short_by = bytes.saturating_sub(free);
@@ -348,6 +578,12 @@ pub fn plan(
             size_text(bytes),
             size_text(free)
         )
+    } else if files == 0 && lists > 0 {
+        format!(
+            "Only {} to write. {} free after the copy.",
+            count_text(lists, "playlist", "playlists"),
+            size_text(free - bytes)
+        )
     } else if files == 0 {
         "Nothing to copy.".to_string()
     } else if estimated {
@@ -361,6 +597,7 @@ pub fn plan(
     let plan = Plan {
         files,
         converting,
+        lists,
         bytes,
         estimated,
         free,
@@ -376,8 +613,132 @@ pub fn plan(
         warning,
         message,
         items,
+        playlists,
     };
     Ok(plan)
+}
+
+/// `1 playlist`, `2 playlists`.
+fn count_text(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The folders below `Music` each music file of the library gets when it is
+/// picked by itself: an album's track its album's, a loose track by its
+/// tags.
+fn track_folders(library: &Library) -> HashMap<&str, Vec<String>> {
+    let mut folders = HashMap::new();
+    for unit in library.units() {
+        match unit {
+            Unit::Album(album) => {
+                let of_album =
+                    album_folders(album.artist.as_deref(), album.artists_mixed, &album.name);
+                for track in &album.tracks {
+                    folders.insert(track.id.as_str(), of_album.clone());
+                }
+            }
+            Unit::Track(track) => {
+                folders.insert(track.id.as_str(), loose_folders(track));
+            }
+            Unit::Show(_) | Unit::Book(_) => {}
+        }
+    }
+    folders
+}
+
+/// Why a playlist is left out of a plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LeftOutBy {
+    #[default]
+    Not,
+    Reading,
+    NoTracks,
+    SameName,
+    NameTaken,
+}
+
+/// A picked playlist with its entries counted, before its state is known.
+fn planned_playlist(playlist: &Playlist, matches: &Matches) -> PlannedPlaylist {
+    let mut not_found = Vec::new();
+    let mut left_out = Vec::new();
+    let mut list_entries = Vec::new();
+    for entry in &playlist.entries {
+        match entry {
+            Entry::Track(file) => list_entries.push(ListEntry {
+                id: file.id.clone(),
+                title: file.title.clone(),
+                before: matches.watch_path(&file.id).map(str::to_string),
+            }),
+            Entry::NotFound { written } => not_found.push(written.clone()),
+            Entry::LeftOut { written, .. } => left_out.push(written.clone()),
+        }
+    }
+    let tracks = list_entries.len();
+    PlannedPlaylist {
+        id: playlist.id.clone(),
+        name: playlist.name.clone(),
+        watch_path: format!("Music/{}", list_file_name(&playlist.name)),
+        entries: playlist.entries.len(),
+        tracks,
+        on_watch: list_entries.iter().filter(|e| e.before.is_some()).count(),
+        to_copy: 0,
+        not_found,
+        left_out,
+        list: ListAction::LeftOut,
+        why: None,
+        warning: (tracks > PLAYLIST_LIMIT).then(|| {
+            format!(
+                "This playlist has {tracks} tracks. Some watches are reported to freeze \
+                 with more than {PLAYLIST_LIMIT} in one playlist."
+            )
+        }),
+        line: String::new(),
+        list_entries,
+        replaces: None,
+        adopt: false,
+        why_kind: LeftOutBy::Not,
+    }
+}
+
+impl PlannedPlaylist {
+    /// The name its list has on the watch, without its ending.
+    fn watch_name(&self) -> String {
+        crate::watch::playlist::list_name(&list_file_name(&self.name))
+    }
+
+    /// `21 tracks: 3 to copy, 18 on the watch; 2 not found. The playlist is
+    /// written.`
+    fn plan_line(&self) -> String {
+        if let Some(why) = &self.why {
+            return why.clone();
+        }
+        let mut line = format!(
+            "{}: {} to copy, {} on the watch",
+            count_text(self.tracks, "track", "tracks"),
+            self.to_copy,
+            self.on_watch
+        );
+        line.push_str(&entries_left(self.not_found.len(), self.left_out.len()));
+        line.push_str(match self.list {
+            ListAction::Write => ". The playlist is written.",
+            ListAction::Replace => ". The playlist on the watch is written anew.",
+            ListAction::AlreadyOnWatch => ". Already on the watch.",
+            ListAction::LeftOut => ".",
+        });
+        line
+    }
+}
+
+/// `; 3 not found; 1 left out (not music)`, or nothing.
+fn entries_left(not_found: usize, left_out: usize) -> String {
+    let mut text = String::new();
+    if not_found > 0 {
+        text.push_str(&format!("; {not_found} not found"));
+    }
+    if left_out > 0 {
+        text.push_str(&format!("; {left_out} left out (not music)"));
+    }
+    text
 }
 
 /// The estimated size of `file` converted to MP3 (VBR quality 2, about
@@ -472,6 +833,62 @@ pub struct ItemReport {
     pub files: Vec<FileReport>,
 }
 
+/// Where a picked playlist's list is in the copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListStep {
+    /// Waits for the tracks.
+    Waiting,
+    Writing,
+    /// Read back until the watch has rewritten it.
+    Checking,
+    /// Written and checked: the watch kept it (`dropped` names any track it
+    /// left out).
+    Written,
+    /// Written, but it could not be read back within the limit.
+    NotChecked,
+    /// Its tracks in order are on the watch already: nothing written.
+    AlreadyOnWatch,
+    /// Not written: `why` says why.
+    NotWritten,
+    /// Left out of the copy, tracks and all: `why` says why.
+    LeftOut,
+}
+
+/// A picked playlist in a copy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlaylistReport {
+    pub id: String,
+    pub name: String,
+    /// The list's path on the watch.
+    pub watch_path: String,
+    /// All its entries, and of those its track entries.
+    pub entries: usize,
+    pub tracks: usize,
+    /// The tracks the list on the watch holds (or would have held).
+    pub in_list: usize,
+    pub list: ListStep,
+    /// The entries not found and left out, as written.
+    pub not_found: Vec<String>,
+    pub left_out: Vec<String>,
+    /// The titles of its tracks that failed to copy, or need converting and
+    /// could not be: not in the list.
+    pub failed: Vec<String>,
+    /// The titles of the tracks the watch dropped from the list.
+    pub dropped: Vec<String>,
+    /// Why it was not written, left out, or not checked.
+    pub why: Option<String>,
+    /// Set when it has more than [`PLAYLIST_LIMIT`] tracks.
+    pub warning: Option<String>,
+    /// One line, such as `18 of 21 tracks; 3 not found. The playlist is on
+    /// the watch.`
+    pub line: String,
+    /// Whether Retry takes it up again: a track failed, or the list could
+    /// not be written for a reason other than Cancel.
+    #[serde(skip)]
+    pub(crate) retry: bool,
+}
+
 /// Files and bytes, to copy and done.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Totals {
@@ -489,6 +906,8 @@ pub struct Totals {
 pub struct Report {
     pub state: RunState,
     pub items: Vec<ItemReport>,
+    /// The picked playlists, in the order picked.
+    pub playlists: Vec<PlaylistReport>,
     pub totals: Totals,
     /// Picks with something to copy, and how many of them are done.
     pub copied: usize,
@@ -503,13 +922,22 @@ pub struct Report {
 }
 
 impl Report {
-    /// The ids of the picks that failed: what Retry copies again.
+    /// The ids of the picks that failed: what Retry copies again. A
+    /// playlist is among them when one of its tracks failed or its list
+    /// could not be written (other than after Cancel).
     pub fn failed_ids(&self) -> Vec<String> {
-        self.items
+        let mut ids: Vec<String> = self
+            .items
             .iter()
             .filter(|i| i.step == Step::Failed)
             .map(|i| i.id.clone())
-            .collect()
+            .collect();
+        for playlist in self.playlists.iter().filter(|p| p.retry) {
+            if !ids.contains(&playlist.id) {
+                ids.push(playlist.id.clone());
+            }
+        }
+        ids
     }
 }
 
@@ -591,7 +1019,7 @@ pub fn run(
     let planned = look(session, &stop)
         .map_err(|e| e.to_string())
         .and_then(|now| {
-            plan(library, picks, &now, store.kept().copied(), tools).map_err(|e| e.to_string())
+            plan(library, picks, &now, &store.kept(), tools).map_err(|e| e.to_string())
         });
     let plan = match planned {
         Ok(plan) => plan,
@@ -605,6 +1033,18 @@ pub fn run(
         return progress.report();
     }
     progress.update(|r| start(r, &plan));
+    // A list found on the watch with exactly a playlist's tracks becomes
+    // this program's own, so a later change can replace it (spec PC8).
+    for playlist in plan.playlists.iter().filter(|p| p.adopt) {
+        let list = crate::store::WrittenList {
+            watch_path: playlist.watch_path.clone(),
+            playlist_id: playlist.id.clone(),
+            written_at: now_secs(),
+        };
+        if let Err(error) = store.add_list(&list) {
+            eprintln!("gmm: cannot keep the record of lists: {error}");
+        }
+    }
     let mut copier = Copier {
         session,
         store,
@@ -647,11 +1087,41 @@ pub fn run(
             }
         }
     }
+    if end == RunState::Done {
+        end = copier.write_lists(&plan);
+    } else {
+        let why = if end == RunState::Cancelled {
+            "the copy was cancelled before the playlist"
+        } else {
+            "the copy broke off before the playlist"
+        };
+        progress.update(|r| not_written(r, why, end != RunState::Cancelled));
+    }
     progress.update(|r| {
         r.state = end;
         settle(r);
     });
     progress.report()
+}
+
+/// Marks every list still waiting as not written because of `why`.
+fn not_written(report: &mut Report, why: &str, retry: bool) {
+    for playlist in &mut report.playlists {
+        if matches!(playlist.list, ListStep::Waiting | ListStep::Writing) {
+            playlist.list = ListStep::NotWritten;
+            playlist.why = Some(why.to_string());
+            playlist.retry = retry;
+        }
+    }
+}
+
+/// How writing one list ended.
+enum ListEnd {
+    Written,
+    /// The titles of the tracks the watch dropped, and how many lines.
+    Dropped(Vec<String>, usize),
+    NotChecked,
+    NotWritten(String),
 }
 
 /// Settles a send that was under way when the program last let go of the
@@ -674,8 +1144,29 @@ pub fn clean_up(
     let Some(sending) = store.sending_now() else {
         return Ok(());
     };
+    if sending.list {
+        // A list this program was sending: whatever is at its path is its
+        // own, since it is sent only under a free name. Its size says
+        // nothing, as the watch rewrites a list. It is removed, and the next
+        // copy of its playlist writes it again under the same name. Only
+        // ever a list name directly in the music folder, where this program
+        // writes lists: a damaged state file must not remove anything else.
+        if is_list_path(&sending.watch_path)
+            && let Some(object) = find(session, &sending.watch_path, stop)?
+            && !object.is_folder
+        {
+            session.delete(object.handle, stop)?;
+        }
+        if let Err(error) = store.end_send(&sending.watch_path, SendEnd::LeftAlone) {
+            eprintln!("gmm: cannot keep the copy record: {error}");
+        }
+        return Ok(());
+    }
     let end = match find(session, &sending.watch_path, stop)? {
         None => SendEnd::Gone,
+        // Never a list by the rule for audio: a list's size changes when
+        // the watch rewrites it.
+        Some(_) if crate::watch::playlist::is_list_name(&sending.watch_path) => SendEnd::LeftAlone,
         Some(object) if object.is_folder => SendEnd::LeftAlone,
         Some(object) => match (sending.size, &sending.library_id) {
             (Some(size), Some(library_id)) if object.size == size => SendEnd::Copied(Copied {
@@ -695,6 +1186,19 @@ pub fn clean_up(
         eprintln!("gmm: cannot keep the copy record: {error}");
     }
     Ok(())
+}
+
+/// Whether `path` (from the top of the watch) is a list name directly in
+/// the watch's music folder, such as `Music/Road Trip.m3u8`.
+fn is_list_path(path: &str) -> bool {
+    match path.split_once('/') {
+        Some((top, name)) => {
+            top.eq_ignore_ascii_case("music")
+                && !name.contains('/')
+                && crate::watch::playlist::is_list_name(name)
+        }
+        None => false,
+    }
 }
 
 /// The file or folder at `path` (folders by `/`) on the watch, names
@@ -825,6 +1329,7 @@ impl Copier<'_> {
             watch_path: watch_path.clone(),
             library_id: Some(planned.id.clone()),
             size: Some(size),
+            list: false,
         };
         if let Err(error) = self.store.begin_send(&sending) {
             return Err(Failure::file(format!(
@@ -979,6 +1484,272 @@ impl Copier<'_> {
         }
     }
 
+    fn set_list(&self, at: usize, change: impl FnOnce(&mut PlaylistReport)) {
+        self.progress.update(|r| {
+            change(&mut r.playlists[at]);
+            settle(r);
+        });
+    }
+
+    /// Writes the lists of the planned playlists, after their tracks
+    /// (spec PC2 to PC4). Gives how the copy ends: done, cancelled, or
+    /// stopped when the watch went away.
+    fn write_lists(&mut self, plan: &Plan) -> RunState {
+        for (at, planned) in plan.playlists.iter().enumerate() {
+            if !matches!(planned.list, ListAction::Write | ListAction::Replace) {
+                continue;
+            }
+            if self.progress.is_cancelled() {
+                self.progress.update(|r| {
+                    not_written(r, "the copy was cancelled before the playlist", false)
+                });
+                return RunState::Cancelled;
+            }
+            // Each track entry that is on the watch now, in order, as the
+            // file it is there.
+            let report = self.progress.report();
+            let files: HashMap<&str, &FileReport> = report
+                .items
+                .iter()
+                .flat_map(|i| &i.files)
+                .map(|f| (f.id.as_str(), f))
+                .collect();
+            let mut lines: Vec<(String, String)> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
+            // Retry can help a track that failed, not one that needs
+            // converting while there is no ffmpeg.
+            let mut retry = false;
+            for entry in &planned.list_entries {
+                let file = files.get(entry.id.as_str());
+                let copied = file
+                    .filter(|f| f.step == Step::Done)
+                    .and_then(|f| f.watch_path.clone());
+                match entry.before.clone().or(copied) {
+                    Some(path) => lines.push((path, entry.title.clone())),
+                    None => {
+                        retry |= file.is_some_and(|f| f.step == Step::Failed);
+                        if !failed.contains(&entry.title) {
+                            failed.push(entry.title.clone());
+                        }
+                    }
+                }
+            }
+            let in_list = lines.len();
+            self.set_list(at, |p| {
+                p.failed = failed;
+                p.in_list = in_list;
+                p.retry = retry;
+            });
+            if lines.is_empty() {
+                self.set_list(at, |p| {
+                    p.list = ListStep::NotWritten;
+                    p.why = Some("none of its tracks is on the watch".to_string());
+                });
+                continue;
+            }
+            self.set_list(at, |p| p.list = ListStep::Writing);
+            let (end, broke) = match self.write_list(at, planned, &lines) {
+                Ok(end) => (end, None),
+                Err((end, error)) => (end, Some(error)),
+            };
+            self.set_list(at, |p| match end {
+                ListEnd::Written => p.list = ListStep::Written,
+                ListEnd::Dropped(dropped, dropped_lines) => {
+                    p.list = ListStep::Written;
+                    p.in_list = p.in_list.saturating_sub(dropped_lines);
+                    p.dropped = dropped;
+                }
+                ListEnd::NotChecked => {
+                    p.list = ListStep::NotChecked;
+                    p.why = Some("it could not be read back to check it".to_string());
+                }
+                ListEnd::NotWritten(why) => {
+                    p.list = ListStep::NotWritten;
+                    p.why = Some(why);
+                    p.retry = true;
+                }
+            });
+            if let Some(error) = broke {
+                self.progress.update(|r| {
+                    not_written(r, "the copy broke off before the playlist", true);
+                    r.reason = Some(error.to_string());
+                });
+                return RunState::Stopped;
+            }
+        }
+        RunState::Done
+    }
+
+    /// Writes one list: deletes the one this program wrote before when it
+    /// is replaced, sends the new one under its free name, and reads it
+    /// back. `lines` are the watch paths of its tracks in order, each with
+    /// its title. Fails with how it ended and the watch's error when the
+    /// copy cannot go on.
+    fn write_list(
+        &mut self,
+        at: usize,
+        planned: &PlannedPlaylist,
+        lines: &[(String, String)],
+    ) -> Result<ListEnd, (ListEnd, WatchError)> {
+        let broken = |error: WatchError| (ListEnd::NotWritten(reason(&error)), error);
+        let not_written = |why: String| Ok(ListEnd::NotWritten(why));
+        if let Some(old) = &planned.replaces {
+            // Only ever a list the record says this program wrote.
+            if !self.store.kept().wrote_list(old) {
+                return not_written(
+                    "a playlist of that name on the watch was not put there by this tool"
+                        .to_string(),
+                );
+            }
+            match find(self.session, old, &self.stop) {
+                Ok(Some(object)) if !object.is_folder => {
+                    if let Err(error) = self.session.delete(object.handle, &self.stop) {
+                        if breaks(&error) {
+                            return Err(broken(error));
+                        }
+                        return not_written(format!(
+                            "the old playlist could not be removed: {}",
+                            reason(&error)
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if breaks(&error) => return Err(broken(error)),
+                Err(error) => return not_written(reason(&error)),
+            }
+            if let Err(error) = self.store.remove_list(old) {
+                eprintln!("gmm: cannot keep the record of lists: {error}");
+            }
+        }
+        let (folder, folder_path) = self.folder(Kind::Music, &[]).map_err(broken)?;
+        let name = list_file_name(&planned.name);
+        let listed = self.session.list(folder, &self.stop).map_err(broken)?;
+        if listed.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
+            return not_written(format!(
+                "something named {name} is on the watch already, and it is left as it is"
+            ));
+        }
+        let bytes: Vec<u8> = lines
+            .iter()
+            .map(|(path, _)| format!("{path}\n"))
+            .collect::<String>()
+            .into_bytes();
+        let watch_path = format!("{folder_path}/{name}");
+        let sending = Sending {
+            watch_path: watch_path.clone(),
+            library_id: Some(planned.id.clone()),
+            size: Some(bytes.len() as u64),
+            list: true,
+        };
+        if let Err(error) = self.store.begin_send(&sending) {
+            return not_written(format!(
+                "cannot keep the copy record, so nothing was sent: {error}"
+            ));
+        }
+        let sent = self.session.send(
+            folder,
+            &name,
+            bytes.len() as u64,
+            &mut bytes.as_slice(),
+            &self.stop,
+        );
+        let handle = match sent {
+            Ok(handle) => handle,
+            Err(WatchError::Refused(crate::watch::Refusal::AlreadyThere)) => {
+                self.note(&watch_path, SendEnd::LeftAlone);
+                return not_written(format!(
+                    "something named {name} is on the watch already, and it is left as it is"
+                ));
+            }
+            Err(error @ (WatchError::Unplugged | WatchError::NoWatch)) => {
+                // The send under way stays noted for `clean_up`.
+                return Err(broken(error));
+            }
+            Err(error) => {
+                // Removes what the send may have left: its own.
+                let _ = clean_up(self.session, self.store, &self.stop);
+                if breaks(&error) {
+                    return Err(broken(error));
+                }
+                return not_written(reason(&error));
+            }
+        };
+        self.note(
+            &watch_path,
+            SendEnd::ListWritten(crate::store::WrittenList {
+                watch_path: watch_path.clone(),
+                playlist_id: planned.id.clone(),
+                written_at: now_secs(),
+            }),
+        );
+        self.set_list(at, |p| {
+            p.list = ListStep::Checking;
+            p.watch_path = watch_path.clone();
+        });
+        let agreed = match self.read_back(handle, &bytes) {
+            Ok(Some(agreed)) => agreed,
+            Ok(None) => return Ok(ListEnd::NotChecked),
+            Err(error) => return Err((ListEnd::NotChecked, error)),
+        };
+        // What the watch kept, matched to what was sent: lines it left out
+        // are the tracks it dropped.
+        let matcher =
+            crate::watch::playlist::Matcher::new(lines.iter().map(|(path, _)| path.as_str()));
+        let (kept, _) = matcher.content(&watch_path, &agreed);
+        let mut kept = kept.iter().peekable();
+        let mut dropped = Vec::new();
+        let mut dropped_lines = 0;
+        for (path, title) in lines {
+            if kept.peek().is_some_and(|k| k.eq_ignore_ascii_case(path)) {
+                kept.next();
+                continue;
+            }
+            dropped_lines += 1;
+            if !dropped.contains(title) {
+                dropped.push(title.clone());
+            }
+        }
+        if dropped.is_empty() {
+            Ok(ListEnd::Written)
+        } else {
+            Ok(ListEnd::Dropped(dropped, dropped_lines))
+        }
+    }
+
+    /// Reads the list at `handle` until two readings in a row agree and
+    /// differ from `sent`, the bytes that were sent: the watch has rewritten
+    /// it. Readings still as sent settle it only from the reading
+    /// [`ListCheck::as_sent_after`] on. The pause of [`Tools::list_check`]
+    /// goes between readings. `None` when it did not settle within its
+    /// limit; the watch's error when it went away or stopped answering.
+    fn read_back(&mut self, handle: Handle, sent: &[u8]) -> Result<Option<Vec<u8>>, WatchError> {
+        let check = self.tools.list_check;
+        let start = std::time::Instant::now();
+        let mut last: Option<Vec<u8>> = None;
+        let mut readings: u32 = 0;
+        loop {
+            let mut bytes = Vec::new();
+            let read = self.session.read(handle, &mut bytes, &self.stop);
+            readings = readings.saturating_add(1);
+            match read {
+                Ok(())
+                    if last.as_ref() == Some(&bytes)
+                        && (bytes != sent || readings >= check.as_sent_after) =>
+                {
+                    return Ok(Some(bytes));
+                }
+                Ok(()) => last = Some(bytes),
+                // Refused, or broke off while the watch rewrites it.
+                Err(WatchError::Refused(_)) => last = None,
+                Err(error) => return Err(error),
+            }
+            if start.elapsed() >= check.limit {
+                return Ok(None);
+            }
+            std::thread::sleep(check.pause);
+        }
+    }
+
     /// Keeps how a send ended. A state file that cannot be written does not
     /// stop the copy: the file on the watch still matches by its tags.
     fn note(&self, watch_path: &str, end: SendEnd) {
@@ -1086,7 +1857,7 @@ fn safe_folder_name(raw: &str) -> String {
 
 /// A file name made safe for the watch, keeping its extension (in lower
 /// case) within the length limit.
-fn safe_file_name(raw: &str) -> String {
+pub(crate) fn safe_file_name(raw: &str) -> String {
     let (stem, extension) = split_extension(raw);
     if extension.is_empty() {
         return safe(stem, NAME_LIMIT);
@@ -1232,6 +2003,35 @@ fn start(report: &mut Report, plan: &Plan) {
                 .sum(),
             bytes_done: 0,
         },
+        playlists: plan
+            .playlists
+            .iter()
+            .map(|p| PlaylistReport {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                watch_path: p.watch_path.clone(),
+                entries: p.entries,
+                tracks: p.tracks,
+                in_list: if p.list == ListAction::AlreadyOnWatch {
+                    p.tracks
+                } else {
+                    0
+                },
+                list: match p.list {
+                    ListAction::Write | ListAction::Replace => ListStep::Waiting,
+                    ListAction::AlreadyOnWatch => ListStep::AlreadyOnWatch,
+                    ListAction::LeftOut => ListStep::LeftOut,
+                },
+                not_found: p.not_found.clone(),
+                left_out: p.left_out.clone(),
+                failed: Vec::new(),
+                dropped: Vec::new(),
+                why: p.why.clone(),
+                warning: p.warning.clone(),
+                line: String::new(),
+                retry: false,
+            })
+            .collect(),
         ..Report::default()
     };
     settle(report);
@@ -1300,8 +2100,71 @@ fn settle(report: &mut Report) {
         .items
         .iter()
         .any(|i| i.files.iter().any(|f| f.step == Step::Done));
-    report.unplug = any_done.then(|| UNPLUG.to_string());
+    let any_list = report
+        .playlists
+        .iter()
+        .any(|p| matches!(p.list, ListStep::Written | ListStep::NotChecked));
+    report.unplug = (any_done || any_list).then(|| UNPLUG.to_string());
+    for playlist in &mut report.playlists {
+        playlist.line = playlist_line(playlist);
+    }
     report.line = line(report);
+}
+
+/// `18 of 21 tracks; 3 not found. The playlist is on the watch.`
+fn playlist_line(p: &PlaylistReport) -> String {
+    if p.list == ListStep::LeftOut {
+        return p.why.clone().unwrap_or_default();
+    }
+    let mut line = format!("{} of {} tracks", p.in_list, p.entries);
+    line.push_str(&entries_left(p.not_found.len(), p.left_out.len()));
+    if !p.failed.is_empty() {
+        line.push_str(&format!("; {} not copied", p.failed.len()));
+    }
+    if !p.dropped.is_empty() {
+        line.push_str(&format!("; {} dropped by the watch", p.dropped.len()));
+    }
+    let why = p.why.as_deref().unwrap_or_default();
+    let end = match p.list {
+        ListStep::Waiting => "Waiting for its tracks.".to_string(),
+        ListStep::Writing => "Writing the playlist.".to_string(),
+        ListStep::Checking => "Checking the playlist on the watch.".to_string(),
+        ListStep::Written => "The playlist is on the watch.".to_string(),
+        ListStep::NotChecked => {
+            "The playlist was written, but it could not be checked.".to_string()
+        }
+        ListStep::AlreadyOnWatch => "Already on the watch.".to_string(),
+        ListStep::NotWritten => format!("The playlist was not written: {why}."),
+        ListStep::LeftOut => String::new(),
+    };
+    format!("{line}. {end}")
+}
+
+/// ` 1 playlist written.`, and so on for each outcome, or nothing.
+fn playlists_line(report: &Report) -> String {
+    let count = |steps: &[ListStep]| {
+        report
+            .playlists
+            .iter()
+            .filter(|p| steps.contains(&p.list))
+            .count()
+    };
+    let mut line = String::new();
+    for (steps, what) in [
+        (&[ListStep::Written, ListStep::NotChecked][..], "written"),
+        (&[ListStep::AlreadyOnWatch][..], "already on the watch"),
+        (&[ListStep::NotWritten][..], "not written"),
+        (&[ListStep::LeftOut][..], "left out"),
+    ] {
+        let n = count(steps);
+        if n > 0 {
+            line.push_str(&format!(
+                " {} {what}.",
+                count_text(n, "playlist", "playlists")
+            ));
+        }
+    }
+    line
 }
 
 /// `7 of 9 copied.`, with what was skipped and why.
@@ -1317,7 +2180,15 @@ fn line(report: &Report) -> String {
     if report.state == RunState::Running {
         return format!("Copying: {} of {} copied.", report.copied, report.of);
     }
-    if report.of == 0 && converting == 0 && already > 0 {
+    let playlists_already = report
+        .playlists
+        .iter()
+        .all(|p| p.list == ListStep::AlreadyOnWatch);
+    if report.of == 0
+        && converting == 0
+        && (already > 0 || !report.playlists.is_empty())
+        && playlists_already
+    {
         return "Nothing copied: everything picked is already on the watch.".to_string();
     }
     let mut line = if report.of == 0 {
@@ -1338,6 +2209,7 @@ fn line(report: &Report) -> String {
             " {converting} {files} not copied: ffmpeg was not found."
         ));
     }
+    line.push_str(&playlists_line(report));
     line
 }
 

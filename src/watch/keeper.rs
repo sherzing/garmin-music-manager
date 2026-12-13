@@ -49,7 +49,8 @@ pub(crate) struct OnWatch {
     /// The folders the watch refused to list, by path from the top.
     pub unreadable_folders: Arc<Vec<String>>,
     /// The playlists in the watch's music folder, with their tracks, by
-    /// path. Not shown by the API yet.
+    /// path. The copy's preview plan uses them; the API does not show them
+    /// yet.
     pub playlists: Arc<Vec<WatchPlaylist>>,
 }
 

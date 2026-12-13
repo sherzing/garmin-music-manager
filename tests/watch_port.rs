@@ -1020,6 +1020,39 @@ mod simulated_watch {
     }
 
     #[test]
+    fn a_rewrite_put_off_by_three_reads_gives_the_bytes_as_sent_four_times_then_the_watchs_form() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/a.mp3", "morning.mp3");
+        w.sim().put_off_list_rewrites(3);
+        let mut session = w.open();
+        send_text(session.as_mut(), "One.m3u8", "Music/Band/a.mp3\n");
+        let music = top_folder(session.as_mut(), "Music");
+        let list = listed(session.as_mut(), music, "One.m3u8");
+
+        let reads: Vec<Vec<u8>> = (0..6)
+            .map(|_| {
+                let mut back = Vec::new();
+                session.read(list.handle, &mut back, &Stop::new()).unwrap();
+                back
+            })
+            .collect();
+
+        let sent = b"Music/Band/a.mp3\n".to_vec();
+        let rewritten = b"0:/MUSIC/BAND/A.MP3\r\n".to_vec();
+        assert_eq!(
+            reads,
+            [
+                sent.clone(),
+                sent.clone(),
+                sent.clone(),
+                sent,
+                rewritten.clone(),
+                rewritten
+            ]
+        );
+    }
+
+    #[test]
     fn a_list_that_is_never_readable_is_listed_as_such_and_the_rest_is_read() {
         let w = simulated();
         w.put_foreign_fixture("Music/Band/a.mp3", "morning.mp3");

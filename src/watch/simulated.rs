@@ -47,12 +47,16 @@ struct State {
 }
 
 /// A list the watch will rewrite in its own form. The real watch does it
-/// about two seconds after the send; the simulated one counts reads instead,
-/// so tests never wait: the first read gives the bytes as sent, and from the
-/// next read on the file holds the watch's form.
+/// about two seconds after the send, sometimes more than four; the simulated
+/// one counts reads instead, so tests never wait: the first read gives the
+/// bytes as sent, and from the next read on the file holds the watch's form,
+/// unless the rewrite was put off by more reads
+/// ([`SimulatedWatch::put_off_list_rewrites`]).
 struct Rewrite {
-    /// Whether the first read (the bytes as sent) has been given.
-    read_once: bool,
+    /// How many reads gave the bytes as sent so far.
+    reads: u32,
+    /// How many more reads than one give the bytes as sent.
+    put_off: u32,
     /// The list in the watch's own form.
     watch_form: Vec<u8>,
 }
@@ -92,6 +96,9 @@ struct Switches {
     break_off_rewrite_read: bool,
     /// Every read of a list file is refused.
     lists_unreadable: bool,
+    /// Lists sent from now on are rewritten this many reads later than at
+    /// their second read.
+    list_rewrites_put_off: u32,
 }
 
 impl Switches {
@@ -227,6 +234,16 @@ impl SimulatedWatch {
     /// gives the watch's form. Once.
     pub fn break_off_a_read_during_the_rewrite(&self) {
         self.switches(|s| s.break_off_rewrite_read = true);
+    }
+
+    /// Puts off the rewrite of every list sent from now on by `reads` more
+    /// reads of that list: the first `reads + 1` reads give the bytes as
+    /// sent, the next the watch's form. As the real watch can take more than
+    /// four seconds to rewrite a list. `0` is the default: rewritten at the
+    /// second read. A number beyond the reads a test makes stands for a
+    /// watch that does not rewrite at all.
+    pub fn put_off_list_rewrites(&self, reads: u32) {
+        self.switches(|s| s.list_rewrites_put_off = reads);
     }
 
     /// Every read of a list file (`.m3u`, `.m3u8`) is refused with a general
@@ -625,10 +642,12 @@ impl Session for SimulatedSession {
                 state.handles.insert(second, track.clone());
                 state.second_handles.insert(track, (second, plugged_in_as));
             }
+            let put_off = state.switches.list_rewrites_put_off;
             state.rewrites.insert(
                 rel.clone(),
                 Rewrite {
-                    read_once: false,
+                    reads: 0,
+                    put_off,
                     watch_form: watch_form(tracks.iter().map(String::as_str)),
                 },
             );
@@ -680,7 +699,7 @@ impl Session for SimulatedSession {
             }
             let break_off = state.switches.break_off_rewrite_read;
             if let Some(rewrite) = state.rewrites.get_mut(&rel) {
-                if rewrite.read_once && break_off {
+                if rewrite.reads > 0 && break_off {
                     // Part of the bytes, then the watch gives up on the read.
                     state.switches.break_off_rewrite_read = false;
                     let sent = std::fs::read(&path).unwrap_or_default();
@@ -688,12 +707,12 @@ impl Session for SimulatedSession {
                     return Err(WatchError::Refused(Refusal::Other(
                         "the read broke off".into(),
                     )));
-                } else if rewrite.read_once {
+                } else if rewrite.reads > rewrite.put_off {
                     std::fs::write(&path, &rewrite.watch_form)
                         .map_err(|e| WatchError::Refused(Refusal::Other(e.to_string())))?;
                     state.rewrites.remove(&rel);
                 } else {
-                    rewrite.read_once = true;
+                    rewrite.reads += 1;
                 }
             }
         }

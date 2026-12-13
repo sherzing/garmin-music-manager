@@ -316,6 +316,13 @@ pub fn fast_watch_timing() -> WatchTiming {
         },
         not_offering_grace: std::time::Duration::ZERO,
         after_wake: std::time::Duration::from_secs(30),
+        // The simulated watch counts reads, not seconds: no pause between
+        // the readings of a list sent.
+        list_check: garmin_music_manager::watch::ListCheck {
+            pause: std::time::Duration::ZERO,
+            limit: std::time::Duration::from_secs(20),
+            as_sent_after: 3,
+        },
     }
 }
 

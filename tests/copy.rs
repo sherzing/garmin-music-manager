@@ -48,6 +48,7 @@ fn setup_with(capacity: u64, more: impl FnOnce(&std::path::Path)) -> Setup {
     let tools = Tools {
         converter: common::ffmpeg(),
         temp_folder: temp.path().to_path_buf(),
+        list_check: Default::default(),
     };
     Setup {
         dir,
@@ -75,7 +76,7 @@ impl Setup {
             &self.library,
             &Self::ids(ids),
             &now,
-            self.store.kept().copied(),
+            &self.store.kept(),
             &self.tools,
         )
         .unwrap()

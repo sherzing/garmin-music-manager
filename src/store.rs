@@ -57,6 +57,18 @@ pub struct Copied {
     pub copied_at: i64,
 }
 
+/// One list this program wrote onto the watch (spec PC8): only such a list
+/// is ever replaced or removed by it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenList {
+    /// From the top of the watch, such as `Music/Road Trip.m3u8`.
+    pub watch_path: String,
+    /// The playlist's id, such as `playlist:Road Trip.m3u8`.
+    pub playlist_id: String,
+    /// When, in seconds since the Unix epoch.
+    pub written_at: i64,
+}
+
 /// What is kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
@@ -76,6 +88,10 @@ pub struct Kept {
     /// file can be removed when the watch is next seen.
     #[serde(default)]
     sending: Option<Sending>,
+    /// The lists this program wrote onto the watch, oldest first. Missing
+    /// in a state file written before playlists.
+    #[serde(default)]
+    lists: Vec<WrittenList>,
 }
 
 /// A send under way: where it goes, what it is and how big it is whole.
@@ -90,6 +106,10 @@ pub struct Sending {
     /// The size of the whole file, in bytes. `None` in a state file written
     /// before the size was noted.
     pub size: Option<u64>,
+    /// Whether it is a list (a playlist's file) rather than audio. The watch
+    /// rewrites a list soon after it gets it, so its size on the watch
+    /// says nothing about whether it arrived whole.
+    pub list: bool,
 }
 
 /// A send under way as stored: the full note, or only the watch path, as
@@ -101,6 +121,8 @@ enum StoredSending {
         watch_path: String,
         library_id: Option<String>,
         size: Option<u64>,
+        #[serde(default)]
+        list: bool,
     },
     PathOnly(String),
 }
@@ -112,15 +134,18 @@ impl From<StoredSending> for Sending {
                 watch_path,
                 library_id,
                 size,
+                list,
             } => Sending {
                 watch_path,
                 library_id,
                 size,
+                list,
             },
             StoredSending::PathOnly(watch_path) => Sending {
                 watch_path,
                 library_id: None,
                 size: None,
+                list: false,
             },
         }
     }
@@ -136,6 +161,9 @@ pub enum SendEnd {
     Gone,
     /// Whatever is at the path was left alone: only the note is dropped.
     LeftAlone,
+    /// A list arrived: it goes into the record of lists this program
+    /// wrote, in place of an entry for the same path.
+    ListWritten(WrittenList),
 }
 
 impl Kept {
@@ -157,6 +185,30 @@ impl Kept {
     /// The send that was under way and did not end.
     pub fn sending(&self) -> Option<&Sending> {
         self.sending.as_ref()
+    }
+
+    /// The lists this program wrote onto the watch.
+    pub fn lists(&self) -> &[WrittenList] {
+        &self.lists
+    }
+
+    /// Whether this program wrote the list at `watch_path`, compared without
+    /// regard to case.
+    pub fn wrote_list(&self, watch_path: &str) -> bool {
+        let path = watch_path.to_lowercase();
+        self.lists
+            .iter()
+            .any(|l| l.watch_path.to_lowercase() == path)
+    }
+
+    fn add_list(&mut self, list: &WrittenList) {
+        self.remove_list(&list.watch_path);
+        self.lists.push(list.clone());
+    }
+
+    fn remove_list(&mut self, watch_path: &str) {
+        let path = watch_path.to_lowercase();
+        self.lists.retain(|l| l.watch_path.to_lowercase() != path);
     }
 
     fn add_deleted(&mut self, watch_path: &str) {
@@ -537,8 +589,24 @@ impl Store {
                 }
                 SendEnd::Gone => kept.add_deleted(watch_path),
                 SendEnd::LeftAlone => {}
+                SendEnd::ListWritten(list) => kept.add_list(list),
             }
         })?;
+        Ok(())
+    }
+
+    /// Adds a list to the record of lists this program wrote, in place of
+    /// an entry for the same path: one found on the watch with exactly a
+    /// playlist's tracks (spec PC8).
+    pub fn add_list(&self, list: &WrittenList) -> std::io::Result<()> {
+        self.change(|kept| kept.add_list(list))?;
+        Ok(())
+    }
+
+    /// Drops the list at `watch_path` from the record, once this program
+    /// deleted it from the watch.
+    pub fn remove_list(&self, watch_path: &str) -> std::io::Result<()> {
+        self.change(|kept| kept.remove_list(watch_path))?;
         Ok(())
     }
 

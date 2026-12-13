@@ -156,6 +156,7 @@ impl App {
         let tools = copy::Tools {
             converter: convert::Converter::find(&config.config.convert),
             temp_folder: places.temp_folder.clone(),
+            list_check: timing.list_check,
         };
         Ok(App {
             state: Arc::new(AppState {

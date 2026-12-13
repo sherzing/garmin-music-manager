@@ -6,6 +6,9 @@
 //! - `GET /api/copy`: the copy now.
 //! - `POST /api/copy/cancel`: stops after the file being copied.
 //! - `POST /api/copy/retry`: copies the failed picks of the last copy again.
+//!
+//! The ids may name playlists (`playlist:...`): the plan and the copy then
+//! carry `playlists`, one entry per picked playlist, beside `items`.
 
 use std::sync::{Arc, Mutex};
 
@@ -72,6 +75,7 @@ fn watch_now(seen: &Seen) -> Option<WatchNow> {
         Seen::PluggedIn(on_watch) => Some(WatchNow {
             space: on_watch.space,
             files: on_watch.files.as_ref().clone(),
+            playlists: on_watch.playlists.as_ref().clone(),
         }),
         _ => None,
     }
@@ -83,14 +87,8 @@ fn plan_for(state: &AppState, ids: &[String]) -> Result<copy::Plan, Response> {
         return Err(refused(StatusCode::CONFLICT, NO_WATCH));
     };
     let library = state.scanner.library();
-    copy::plan(
-        &library,
-        ids,
-        &now,
-        state.store.kept().copied(),
-        &state.tools,
-    )
-    .map_err(|e| refused(StatusCode::NOT_FOUND, e.to_string()))
+    copy::plan(&library, ids, &now, &state.store.kept(), &state.tools)
+        .map_err(|e| refused(StatusCode::NOT_FOUND, e.to_string()))
 }
 
 /// What a copy of the picks would do. Never touches the watch: it plans
