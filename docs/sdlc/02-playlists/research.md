@@ -74,6 +74,16 @@ Five test tracks named the way real music is, and two lists in form A.
 - **Every track of a list gets its second handle**, also tracks that are in one list only:
   ten handles for five tracks.
 
+### Third round: a track named more than once (`playlist-test --round3`)
+
+- **Repeats are kept.** A list naming one track three times (one, two, one, three, one) and
+  a list naming one track twice in a row both came back from the watch's rewrite with every
+  line, and with one reference per line, in order.
+- A track named several times still gets one second handle, not one per mention.
+
+So what the watch keeps is what was sent, line for line, minus entries whose file is not on
+the watch.
+
 Not known yet: what the watch's playlist menu shows (the owner's look, bead `qk8.2`), and
 what the lists and the doubled handles look like after unplugging and plugging in again.
 
