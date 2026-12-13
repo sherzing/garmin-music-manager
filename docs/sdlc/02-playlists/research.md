@@ -84,6 +84,19 @@ Five test tracks named the way real music is, and two lists in form A.
 So what the watch keeps is what was sent, line for line, minus entries whose file is not on
 the watch.
 
+### When the rewrite happens (from the three rounds' read-backs)
+
+Not at a fixed time after sending. A list read right after it was sent came back as sent,
+and so did a list first read more than four seconds after it was sent; in each case the
+next read, two seconds later, gave the watch's form. A list that was not read for about
+eight seconds (the watch was sent and listed other things meanwhile) had been rewritten by
+then: its first read broke off, because the watch still announced the old size. The handle
+stays the same through the rewrite.
+
+So two readings that agree are not proof: both can still be the bytes as sent. A check
+after writing a list has to wait for the watch's form, or for the list to stay as sent for
+several seconds.
+
 Not known yet: what the watch's playlist menu shows (the owner's look, bead `qk8.2`), and
 what the lists and the doubled handles look like after unplugging and plugging in again.
 
