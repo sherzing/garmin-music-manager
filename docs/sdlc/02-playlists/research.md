@@ -26,6 +26,38 @@ Facts gathered before the intent. Counts only; no names from the library.
 So there are two ways a playlist could go onto the watch: a playlist file, or a playlist
 object that points at the tracks. Which one the watch shows in its menus is not known.
 
+## What the watch did with test playlists (probe `playlist-test`, 2026-12-13, from macOS)
+
+Three short test tracks in `Music/gmm-probe-<stamp>-pl/` and four test lists in `Music/`,
+each naming the tracks in its own order.
+
+| List | Sent as | The watch's answer |
+|---|---|---|
+| A | `.m3u8`, LF, full paths from the top (`Music/...`) | Accepted. Three references, in the list's order. |
+| B | `.m3u8`, CRLF, paths relative to `Music/` | Accepted. Three references, in the list's order. |
+| C | `.m3u`, `#EXTM3U` and `#EXTINF` lines, LF, paths relative to the list | Accepted. Three references, in the list's order. |
+| D | A playlist object (format `0xBA05`, size 0) with references | Refused at `SendObjectInfo` with GeneralError. |
+
+- **The watch reads a playlist file itself.** Right after the file is sent,
+  `GetObjectReferences` on it gives the tracks in the list's order. All three path forms
+  and both line ends work. Format sent: `0xBA11`.
+- **The watch rewrites the file in its own form** within seconds, while still plugged in.
+  All three lists then read back the same way: one line per track,
+  `0:/MUSIC/GMM-PROBE-<STAMP>-PL/ONE.MP3`, in capitals, with CRLF line ends, no header and no
+  `#EXTINF` lines. The size the watch reports changes with it (sent 131, 116 and 210 bytes;
+  143 each afterwards). So the bytes on the watch are never the bytes that were sent: a
+  check after sending has to compare the tracks and their order, not the bytes.
+- **A read in the first seconds can fail or mix old and new**: one list read back with the
+  new content at the old length, one could not be read at the announced length.
+- **Each track of a list gets a second handle** in its folder while the watch stays plugged
+  in: same name, same size, a new handle. They are not copies: free space went down by the
+  three tracks once (294,912 bytes, three times 96 KiB). The references point at the first
+  handles. So a listing in the same session shows such a track twice.
+- **A playlist object is not the way.** The watch declares the format but refuses to make one.
+
+Not known yet: what the watch's playlist menu shows (the owner's look, bead `qk8.2`), and
+what the lists and the doubled handles look like after unplugging and plugging in again.
+
 ## From public sources (slice 01 research, not checked on this watch)
 
 See `../01-copy-to-watch/research.md`: two other tools write UTF-8 `.m3u8` files into
@@ -37,7 +69,7 @@ non-ASCII characters and `%20` in paths have broken entries.
 
 | What | How |
 |---|---|
-| Which form the watch shows as a playlist, and with which path form | `gmm-probe playlist-test`, then a look at the watch's playlist menu |
+| Which of the test lists the watch's playlist menu shows | The owner's look (bead `qk8.2`) |
 | Whether the order is kept | The same test: each test list has its own order |
 | What the watch does to the list after unplugging (keeps, rewrites, removes) | Snapshot before and after |
 | Limits (entries per list, name length, non-ASCII names) | After the form is known |
