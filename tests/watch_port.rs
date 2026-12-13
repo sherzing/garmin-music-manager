@@ -6,9 +6,16 @@
 
 mod common;
 
-use common::watch::{WatchUnderTest, data, m4b, mp3, top_folder, unique_name};
+use std::collections::HashSet;
+
+use common::watch::{
+    TestTracks, WatchUnderTest, data, m4b, mp3, send_list, top_folder, unique_name,
+};
 use garmin_music_manager::watch::simulated::SimulatedWatch;
-use garmin_music_manager::watch::{Handle, ObjectTags, Refusal, Stop, WatchError, audio_files};
+use garmin_music_manager::watch::{
+    AudioFiles, Handle, Object, ObjectTags, Refusal, Session, Stop, WatchError, WatchPlaylist,
+    audio_files,
+};
 
 /// The contract every watch keeps. Each test uses only files and folders it
 /// makes itself, under names no run has used before, and removes them again,
@@ -231,6 +238,76 @@ mod contract {
         assert_eq!(same.len(), 1, "{same:?}");
         assert_eq!((same[0].handle, same[0].size), (handle, audio.len() as u64));
         session.delete(handle, &Stop::new()).unwrap();
+    }
+
+    /// The list on the watch at `path`, from a listing.
+    fn playlist_at<'a>(listing: &'a AudioFiles, path: &str) -> &'a WatchPlaylist {
+        listing
+            .playlists
+            .iter()
+            .find(|p| p.path == path)
+            .unwrap_or_else(|| panic!("no playlist {path} in {:?}", listing.playlists))
+    }
+
+    /// The paths of the audio files listed in `folder` (from the top).
+    fn files_in<'a>(listing: &'a AudioFiles, folder: &str) -> Vec<&'a str> {
+        listing
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .filter(|p| p.starts_with(&format!("{folder}/")))
+            .collect()
+    }
+
+    pub fn a_list_naming_three_tracks_is_a_playlist_of_them_in_its_order_and_each_track_once(
+        w: &WatchUnderTest,
+    ) {
+        let mut session = w.open();
+        let tracks = TestTracks::send(session.as_mut(), 3);
+        let list = unique_name("m3u8");
+        let order = [tracks.path(2), tracks.path(0), tracks.path(1)];
+        let sent = send_list(session.as_mut(), tracks.music, &list, &order, "\n");
+
+        let listing = w.steady_listing(session.as_mut());
+        let again = audio_files(session.as_mut(), &Stop::new()).unwrap();
+
+        let mut each_once = [tracks.path(0), tracks.path(1), tracks.path(2)];
+        each_once.sort();
+        assert_eq!(
+            files_in(&listing, &format!("Music/{}", tracks.folder_name)),
+            each_once
+        );
+        let playlist = playlist_at(&listing, &format!("Music/{list}"));
+        assert_eq!(playlist.name, list.trim_end_matches(".m3u8"));
+        assert!(playlist.content.readable, "{playlist:?}");
+        assert_eq!(playlist.content.tracks, order);
+        assert_eq!(playlist.content.not_found, Vec::<String>::new());
+        assert_eq!(
+            playlist_at(&again, &format!("Music/{list}")).content.tracks,
+            order,
+            "read again"
+        );
+        session.delete(sent, &Stop::new()).unwrap();
+        tracks.remove(session.as_mut());
+    }
+
+    pub fn a_list_deleted_and_sent_again_under_its_name_has_the_new_order(w: &WatchUnderTest) {
+        let mut session = w.open();
+        let tracks = TestTracks::send(session.as_mut(), 3);
+        let list = unique_name("m3u8");
+        let first = [tracks.path(0), tracks.path(1), tracks.path(2)];
+        let sent = send_list(session.as_mut(), tracks.music, &list, &first, "\n");
+        w.steady_listing(session.as_mut());
+        session.delete(sent, &Stop::new()).unwrap();
+
+        let new_order = [tracks.path(1), tracks.path(2), tracks.path(0)];
+        let sent = send_list(session.as_mut(), tracks.music, &list, &new_order, "\r\n");
+        let listing = w.steady_listing(session.as_mut());
+
+        let playlist = playlist_at(&listing, &format!("Music/{list}"));
+        assert_eq!(playlist.content.tracks, new_order);
+        session.delete(sent, &Stop::new()).unwrap();
+        tracks.remove(session.as_mut());
     }
 }
 
@@ -743,6 +820,366 @@ mod simulated_watch {
         );
     }
 
+    /// Reads the file at `handle` as text.
+    fn read_text(session: &mut dyn Session, handle: Handle) -> String {
+        let mut bytes = Vec::new();
+        session.read(handle, &mut bytes, &Stop::new()).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// The listing of `folder` entry named `name`.
+    fn listed(session: &mut dyn Session, folder: Handle, name: &str) -> Object {
+        session
+            .list(folder, &Stop::new())
+            .unwrap()
+            .into_iter()
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("{name} not listed"))
+    }
+
+    #[test]
+    fn a_sent_list_reads_as_sent_once_then_in_the_watchs_own_form_with_its_new_size() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/Album/01 Intro.mp3", "morning.mp3");
+        w.put_foreign_fixture("Music/Band/Album/02 Rain.mp3", "rain.mp3");
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        let sent = "#EXTM3U\nBand/Album/02 Rain.mp3\nMusic/Band/Album/01 Intro.mp3\n";
+        let list = session
+            .send(
+                music,
+                "Run.m3u8",
+                sent.len() as u64,
+                &mut sent.as_bytes(),
+                &Stop::new(),
+            )
+            .unwrap();
+
+        let first = read_text(session.as_mut(), list);
+        let size_after_first = listed(session.as_mut(), music, "Run.m3u8").size;
+        let second = read_text(session.as_mut(), list);
+        let third = read_text(session.as_mut(), list);
+
+        assert_eq!(first, sent);
+        assert_eq!(size_after_first, sent.len() as u64);
+        let watch_form = "0:/MUSIC/BAND/ALBUM/02 RAIN.MP3\r\n0:/MUSIC/BAND/ALBUM/01 INTRO.MP3\r\n";
+        assert_eq!(second, watch_form);
+        assert_eq!(third, watch_form);
+        assert_eq!(
+            listed(session.as_mut(), music, "Run.m3u8").size,
+            watch_form.len() as u64
+        );
+    }
+
+    /// Sends `text` as the file `name` into the music folder.
+    fn send_text(session: &mut dyn Session, name: &str, text: &str) -> Handle {
+        let music = top_folder(session, "Music");
+        session
+            .send(
+                music,
+                name,
+                text.len() as u64,
+                &mut text.as_bytes(),
+                &Stop::new(),
+            )
+            .unwrap()
+    }
+
+    /// The only playlist in a listing of the watch.
+    fn the_playlist(session: &mut dyn Session) -> WatchPlaylist {
+        let listing = audio_files(session, &Stop::new()).unwrap();
+        assert_eq!(listing.playlists.len(), 1, "{:?}", listing.playlists);
+        listing.playlists[0].clone()
+    }
+
+    #[test]
+    fn an_entry_whose_file_is_not_on_the_watch_is_kept_apart_and_gone_after_the_rewrite() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/one.mp3", "morning.mp3");
+        w.put_foreign_fixture("Music/Band/two.mp3", "rain.mp3");
+        let mut session = w.open();
+        send_text(
+            session.as_mut(),
+            "Mix.m3u",
+            "Music/Band/two.mp3\nMusic/Band/missing.mp3\nMusic/Band/one.mp3\n",
+        );
+
+        let before = the_playlist(session.as_mut());
+        let after = the_playlist(session.as_mut());
+
+        assert_eq!(
+            before.content.tracks,
+            ["Music/Band/two.mp3", "Music/Band/one.mp3"]
+        );
+        assert_eq!(before.content.not_found, ["Music/Band/missing.mp3"]);
+        assert_eq!(
+            after.content.tracks,
+            ["Music/Band/two.mp3", "Music/Band/one.mp3"]
+        );
+        assert_eq!(after.content.not_found, Vec::<String>::new());
+        assert!(after.content.readable);
+        assert_eq!(after.name, "Mix");
+    }
+
+    /// How many times each name is listed in the folder at `path` (from the
+    /// top), and under how many handles in all.
+    fn listed_names(session: &mut dyn Session, path: &str) -> (Vec<(String, usize)>, usize) {
+        let mut folder = Handle::TOP;
+        for part in path.split('/') {
+            folder = session
+                .list(folder, &Stop::new())
+                .unwrap()
+                .into_iter()
+                .find(|o| o.name == part)
+                .unwrap()
+                .handle;
+        }
+        let listed = session.list(folder, &Stop::new()).unwrap();
+        let handles: HashSet<Handle> = listed.iter().map(|o| o.handle).collect();
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for object in &listed {
+            match counts.iter_mut().find(|(n, _)| *n == object.name) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((object.name.clone(), 1)),
+            }
+        }
+        (counts, handles.len())
+    }
+
+    #[test]
+    fn a_track_a_list_names_gets_a_second_handle_and_is_still_one_audio_file() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/a.mp3", "morning.mp3");
+        w.put_foreign_fixture("Music/Band/b.mp3", "rain.mp3");
+        w.put_foreign_fixture("Music/Band/c.mp3", "evening.mp3");
+        let mut session = w.open();
+        let free_before = session.space(&Stop::new()).unwrap().free;
+
+        send_text(
+            session.as_mut(),
+            "One.m3u8",
+            "Music/Band/a.mp3\nMusic/Band/b.mp3\n",
+        );
+        send_text(session.as_mut(), "Two.m3u8", "Music/Band/b.mp3\n");
+
+        let (names, handles) = listed_names(session.as_mut(), "Music/Band");
+        assert_eq!(
+            names,
+            [
+                ("a.mp3".to_string(), 2),
+                ("b.mp3".to_string(), 2),
+                ("c.mp3".to_string(), 1)
+            ],
+            "a and b under a second handle each, c once"
+        );
+        assert_eq!(handles, 5);
+        let walked = audio_files(session.as_mut(), &Stop::new()).unwrap();
+        let files: Vec<(&str, u64)> = walked
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.size))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("Music/Band/a.mp3", 1472),
+                ("Music/Band/b.mp3", 1467),
+                ("Music/Band/c.mp3", 1472)
+            ]
+        );
+        // One file under two handles takes its space once.
+        let lists = (walked.playlists.iter()).map(|p| p.size).sum::<u64>();
+        assert_eq!(
+            free_before - session.space(&Stop::new()).unwrap().free,
+            lists
+        );
+    }
+
+    #[test]
+    fn a_read_that_breaks_off_during_the_rewrite_lists_the_list_as_not_readable_once() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/a.mp3", "morning.mp3");
+        let mut session = w.open();
+        send_text(session.as_mut(), "One.m3u8", "Music/Band/a.mp3\n");
+        w.sim().break_off_a_read_during_the_rewrite();
+
+        let listings: Vec<(bool, Vec<String>)> = (0..3)
+            .map(|_| {
+                let p = the_playlist(session.as_mut());
+                (p.content.readable, p.content.tracks)
+            })
+            .collect();
+
+        let a = || vec!["Music/Band/a.mp3".to_string()];
+        assert_eq!(listings, [(true, a()), (false, vec![]), (true, a())]);
+        let mut back = Vec::new();
+        let music = top_folder(session.as_mut(), "Music");
+        let list = listed(session.as_mut(), music, "One.m3u8");
+        session.read(list.handle, &mut back, &Stop::new()).unwrap();
+        assert_eq!(back, b"0:/MUSIC/BAND/A.MP3\r\n", "the session went on");
+    }
+
+    #[test]
+    fn a_list_that_is_never_readable_is_listed_as_such_and_the_rest_is_read() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/a.mp3", "morning.mp3");
+        w.sim().refuse_to_read_lists(true);
+        let mut session = w.open();
+        send_text(session.as_mut(), "One.m3u8", "Music/Band/a.mp3\n");
+
+        let listings: Vec<AudioFiles> = (0..3)
+            .map(|_| audio_files(session.as_mut(), &Stop::new()).unwrap())
+            .collect();
+
+        for listing in &listings {
+            assert_eq!(listing.files.len(), 1);
+            let list = &listing.playlists[0];
+            assert_eq!(
+                (list.path.as_str(), &list.content),
+                ("Music/One.m3u8", &Default::default()),
+                "listed, not readable, no tracks"
+            );
+        }
+        w.sim().refuse_to_read_lists(false);
+        assert_eq!(
+            the_playlist(session.as_mut()).content.tracks,
+            ["Music/Band/a.mp3"]
+        );
+    }
+
+    #[test]
+    fn a_list_below_the_music_folder_matches_paths_relative_to_its_folder_in_any_form() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/Album/a.mp3", "morning.mp3");
+        w.put_foreign_fixture("Music/Lists/near.mp3", "rain.mp3");
+        w.put_foreign_fixture("Podcasts/Show/episode.mp3", "episode.mp3");
+        let mut session = w.open();
+        let music = top_folder(session.as_mut(), "Music");
+        let lists = session
+            .list(music, &Stop::new())
+            .unwrap()
+            .into_iter()
+            .find(|o| o.name == "Lists")
+            .unwrap()
+            .handle;
+        let sent = "\u{FEFF}#EXTM3U\r\n#EXTINF:1,Near\r\nNEAR.MP3\r\n\r\n\
+                    ..\\Band\\Album\\A.mp3\r\n./near.mp3\r\n/music/band/album/a.mp3\r\n";
+        session
+            .send(
+                lists,
+                "Mixed.M3U",
+                sent.len() as u64,
+                &mut sent.as_bytes(),
+                &Stop::new(),
+            )
+            .unwrap();
+        w.put_foreign("Podcasts/Show/ignored.m3u8", b"episode.mp3\n");
+
+        let before = audio_files(session.as_mut(), &Stop::new()).unwrap();
+        let after = w.steady_listing(session.as_mut());
+
+        let expected = [
+            "Music/Lists/near.mp3",
+            "Music/Band/Album/a.mp3",
+            "Music/Lists/near.mp3",
+            "Music/Band/Album/a.mp3",
+        ];
+        for listing in [before, after] {
+            assert_eq!(listing.playlists.len(), 1, "only lists in Music count");
+            let list = &listing.playlists[0];
+            assert_eq!(
+                (list.path.as_str(), list.name.as_str()),
+                ("Music/Lists/Mixed.M3U", "Mixed")
+            );
+            assert_eq!(list.content.tracks, expected);
+            assert_eq!(list.content.not_found, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn names_with_spaces_signs_brackets_commas_non_ascii_letters_and_120_characters_still_match_after_the_rewrite()
+     {
+        let long = format!("{}.mp3", &"Long name ".repeat(12)[..116]);
+        assert_eq!(long.chars().count(), 120);
+        let names = [
+            "Rock & Roll.mp3".to_string(),
+            "Don't Stop.mp3".to_string(),
+            "No. #1 (Live) [Remastered], Pt. 2.mp3".to_string(),
+            "Björk – Çava.mp3".to_string(),
+            long,
+        ];
+        let w = simulated();
+        for name in &names {
+            w.put_foreign_fixture(&format!("Music/Sœur & Frère/{name}"), "morning.mp3");
+        }
+        let mut session = w.open();
+        let paths: Vec<String> = names
+            .iter()
+            .rev()
+            .map(|n| format!("Music/Sœur & Frère/{n}"))
+            .collect();
+        let list = send_text(session.as_mut(), "Names.m3u8", &(paths.join("\n") + "\n"));
+
+        let after = w.steady_listing(session.as_mut());
+
+        assert_eq!(after.playlists[0].content.tracks, paths);
+        assert_eq!(after.playlists[0].content.not_found, Vec::<String>::new());
+        let mut back = Vec::new();
+        session.read(list, &mut back, &Stop::new()).unwrap();
+        let back = String::from_utf8(back).unwrap();
+        assert!(
+            back.contains("0:/MUSIC/SœUR & FRèRE/BJöRK – ÇAVA.MP3\r\n"),
+            "ASCII letters in capitals, others as sent: {back}"
+        );
+    }
+
+    #[test]
+    fn a_list_bigger_than_a_mebibyte_is_listed_as_not_readable() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/a.mp3", "morning.mp3");
+        let line = "Music/Band/a.mp3\n";
+        let fits = line.repeat(1024 * 1024 / line.len());
+        let mut too_big = fits.clone();
+        too_big.push_str(&"#".repeat(1024 * 1024 - fits.len()));
+        too_big.push('\n');
+        assert_eq!(too_big.len(), 1024 * 1024 + 1);
+        w.put_foreign("Music/Big.m3u8", too_big.as_bytes());
+        w.put_foreign("Music/Fits.m3u8", fits.as_bytes());
+        let mut session = w.open();
+
+        let walked = audio_files(session.as_mut(), &Stop::new()).unwrap();
+
+        let lists: Vec<(&str, bool, usize)> = walked
+            .playlists
+            .iter()
+            .map(|p| (p.name.as_str(), p.content.readable, p.content.tracks.len()))
+            .collect();
+        assert_eq!(lists, [("Big", false, 0), ("Fits", true, 61680)]);
+        assert_eq!(walked.files.len(), 1);
+    }
+
+    #[test]
+    fn the_second_handles_are_gone_once_the_watch_is_plugged_in_anew() {
+        let w = simulated();
+        w.put_foreign_fixture("Music/Band/a.mp3", "morning.mp3");
+        let mut session = w.open();
+        send_text(session.as_mut(), "One.m3u8", "Music/Band/a.mp3\n");
+        drop(session);
+        let mut reopened = w.open();
+        let while_plugged_in = listed_names(reopened.as_mut(), "Music/Band").0;
+        drop(reopened);
+
+        w.sim().unplug();
+        w.sim().plug_in();
+        let mut session = w.open();
+
+        assert_eq!(while_plugged_in, [("a.mp3".to_string(), 2)]);
+        assert_eq!(
+            listed_names(session.as_mut(), "Music/Band").0,
+            [("a.mp3".to_string(), 1)]
+        );
+    }
+
     #[test]
     fn the_garmin_folder_holds_an_identity_file_with_fake_sentinel_text() {
         let w = simulated();
@@ -837,6 +1274,30 @@ mod mtp_virtual_only {
         assert_eq!(deleted, Err(WatchError::Refused(Refusal::NotFound)));
     }
 
+    /// On the real watch a read of a list in the two seconds the watch
+    /// rewrites it can break off; the session goes on afterwards.
+    #[test]
+    fn a_list_whose_read_breaks_off_is_not_readable_and_the_session_goes_on() {
+        let serial = format!("{}-broken-read", common::watch::VIRTUAL_SERIAL);
+        let w = virtual_mtp_with(|c| c.serial = serial.clone());
+        let mut session = w.open();
+        let tracks = TestTracks::send(session.as_mut(), 1);
+        let lines = [tracks.path(0)];
+        common::watch::send_list(session.as_mut(), tracks.music, "Run.m3u8", &lines, "\n");
+        assert!(mtp_rs::virtual_device::force_partial_read_caps(
+            &serial,
+            vec![0]
+        ));
+
+        let broken = audio_files(session.as_mut(), &Stop::new());
+        let next = audio_files(session.as_mut(), &Stop::new()).unwrap();
+
+        let broken = broken.expect("the listing goes on");
+        assert_eq!(broken.playlists[0].content, Default::default());
+        assert_eq!(broken.files.len(), 1);
+        assert_eq!(next.playlists[0].content.tracks, lines);
+    }
+
     #[test]
     fn a_watch_that_takes_every_byte_but_never_answers_is_not_answering() {
         let mut w = virtual_mtp_with(|c| c.send_object_answer_delay = Duration::from_secs(10));
@@ -928,6 +1389,8 @@ contract_suites!([
     a_name_that_is_a_path_or_empty_is_refused,
     a_send_bigger_than_the_free_space_is_refused_and_leaves_nothing,
     a_name_in_another_case_is_the_same_name,
+    a_list_naming_three_tracks_is_a_playlist_of_them_in_its_order_and_each_track_once,
+    a_list_deleted_and_sent_again_under_its_name_has_the_new_order,
 ]);
 
 mtp_suites!([

@@ -7,11 +7,11 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use garmin_music_manager::watch::mtp::MtpWatch;
 use garmin_music_manager::watch::simulated::SimulatedWatch;
-use garmin_music_manager::watch::{Handle, Limits, Session, Stop, Watch};
+use garmin_music_manager::watch::{AudioFiles, Handle, Limits, Session, Stop, Watch, audio_files};
 use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
 
 /// A watch to run the contract suite against.
@@ -184,6 +184,115 @@ impl WatchUnderTest {
         let bytes = std::fs::read(super::fixture(fixture)).unwrap();
         self.put_foreign(rel, &bytes);
     }
+
+    /// The watch's audio files and playlists once two listings in a row
+    /// agree. The real watch rewrites a list it was sent about two seconds
+    /// later, and a read in that time can break off, so on the real watch
+    /// this waits half a second between listings, for 20 s at most. The
+    /// simulated watch counts reads instead of seconds, so it never waits.
+    pub fn steady_listing(&self, session: &mut dyn Session) -> AudioFiles {
+        let pause = if self.real {
+            Duration::from_millis(500)
+        } else {
+            Duration::ZERO
+        };
+        let give_up = Instant::now() + Duration::from_secs(20);
+        let mut last = audio_files(session, &Stop::new()).unwrap();
+        loop {
+            std::thread::sleep(pause);
+            let now = audio_files(session, &Stop::new()).unwrap();
+            if now == last {
+                return now;
+            }
+            assert!(
+                Instant::now() < give_up,
+                "two listings in a row never agreed; the last: {now:?}"
+            );
+            last = now;
+        }
+    }
+}
+
+/// Test tracks sent into a new folder in `Music`, all under names from
+/// [`unique_name`], so the suite can make and remove them on the real watch.
+pub struct TestTracks {
+    pub music: Handle,
+    pub folder: Handle,
+    pub folder_name: String,
+    /// The tracks' names, in the order they were sent.
+    pub names: Vec<String>,
+}
+
+impl TestTracks {
+    /// Sends `n` short MP3s into a new folder in `Music`.
+    pub fn send(session: &mut dyn Session, n: usize) -> TestTracks {
+        let music = top_folder(session, "Music");
+        let folder_name = unique_name("folder");
+        let folder = session
+            .create_folder(music, &folder_name, &Stop::new())
+            .unwrap();
+        let names: Vec<String> = (0..n).map(|_| unique_name("mp3")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let audio = mp3(2000 + 500 * i);
+            session
+                .send(
+                    folder,
+                    name,
+                    audio.len() as u64,
+                    &mut &audio[..],
+                    &Stop::new(),
+                )
+                .unwrap();
+        }
+        TestTracks {
+            music,
+            folder,
+            folder_name,
+            names,
+        }
+    }
+
+    /// The path from the top of track `i`, as the listing gives it.
+    pub fn path(&self, i: usize) -> String {
+        format!("Music/{}/{}", self.folder_name, self.names[i])
+    }
+
+    /// Removes the tracks and their folder. The watch may list a track a
+    /// second time after a list named it, so this deletes what is listed
+    /// until the folder is empty.
+    pub fn remove(self, session: &mut dyn Session) {
+        for _ in 0..3 {
+            let inside = session.list(self.folder, &Stop::new()).unwrap();
+            if inside.is_empty() {
+                break;
+            }
+            for object in inside {
+                let _ = session.delete(object.handle, &Stop::new());
+            }
+        }
+        session.delete(self.folder, &Stop::new()).unwrap();
+    }
+}
+
+/// Sends a list file named `name` into `folder`, holding `lines` with `end`
+/// after each.
+pub fn send_list(
+    session: &mut dyn Session,
+    folder: Handle,
+    name: &str,
+    lines: &[String],
+    end: &str,
+) -> Handle {
+    let text: String = lines.iter().map(|l| format!("{l}{end}")).collect();
+    session
+        .send(
+            folder,
+            name,
+            text.len() as u64,
+            &mut text.as_bytes(),
+            &Stop::new(),
+        )
+        .unwrap()
 }
 
 impl Drop for WatchUnderTest {
@@ -213,10 +322,21 @@ impl Drop for WatchUnderTest {
             let Ok(listed) = session.list(folder.handle, &stop) else {
                 continue;
             };
-            for object in listed.iter().filter(|o| ours.contains(&o.name)) {
+            // Files (such as lists) first, then folders. After a list named
+            // a track the watch lists it under a second handle too, so a
+            // folder is emptied in a few passes.
+            let mut ours_here: Vec<_> = listed.iter().filter(|o| ours.contains(&o.name)).collect();
+            ours_here.sort_by_key(|o| o.is_folder);
+            for object in ours_here {
                 if object.is_folder {
-                    for inside in session.list(object.handle, &stop).unwrap_or_default() {
-                        let _ = session.delete(inside.handle, &stop);
+                    for _ in 0..3 {
+                        let inside = session.list(object.handle, &stop).unwrap_or_default();
+                        if inside.is_empty() {
+                            break;
+                        }
+                        for inside in inside {
+                            let _ = session.delete(inside.handle, &stop);
+                        }
                     }
                 }
                 let _ = session.delete(object.handle, &stop);

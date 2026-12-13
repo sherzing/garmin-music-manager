@@ -28,6 +28,7 @@ use crate::library::Kind;
 
 pub(crate) mod keeper;
 pub mod mtp;
+pub mod playlist;
 pub mod simulated;
 
 /// A way to reach a watch.
@@ -318,16 +319,62 @@ pub struct AudioFiles {
     /// The folders the watch refused to list, by path from the top (such as
     /// `Music/Band`), sorted. What is in them is not in `files`.
     pub unreadable_folders: Vec<String>,
+    /// The playlists in or below the music folder, by path.
+    pub playlists: Vec<WatchPlaylist>,
 }
 
+/// A playlist on the watch: a `.m3u` or `.m3u8` file in or below the watch's
+/// music folder, with what it names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WatchPlaylist {
+    /// Valid for the session that listed it, for reading the list again
+    /// ([`read_playlist`]) or deleting it.
+    #[serde(skip)]
+    pub handle: Handle,
+    /// From the top of the watch, such as `Music/Run.m3u8`.
+    pub path: String,
+    /// The file name without its ending, such as `Run`.
+    pub name: String,
+    /// Bytes, as the listing gives them.
+    pub size: u64,
+    pub modified: Option<i64>,
+    #[serde(flatten)]
+    pub content: PlaylistContent,
+}
+
+/// What a list on the watch names, as read now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PlaylistContent {
+    /// False when the list could not be read now: the watch refused it, the
+    /// read broke off (as it can while the watch rewrites a list it was just
+    /// sent), or it is bigger than [`MAX_PLAYLIST_BYTES`]. Then `tracks`
+    /// and `not_found` are empty.
+    pub readable: bool,
+    /// The audio files the list names, in its order, each by its path as
+    /// the listing gives it (such as `Music/Band/Album/01.mp3`). A file named
+    /// twice is here twice.
+    pub tracks: Vec<String>,
+    /// The entries that name no audio file on the watch, as written, in
+    /// order. After the watch rewrote a list it has none of those.
+    pub not_found: Vec<String>,
+}
+
+/// The biggest list that is read: a list of 200 tracks in the watch's own
+/// form takes some 20 KiB.
+pub const MAX_PLAYLIST_BYTES: u64 = 1024 * 1024;
+
 /// Every audio file in the watch's music, podcast and audiobook folders and
-/// the folders below them, by path. Nothing else on the watch is read. A
-/// folder whose listing the watch refuses is skipped and named; when the
-/// watch is gone, stops answering or the walk is stopped, the walk ends with
-/// that error.
+/// the folders below them, by path, and every playlist in or below the music
+/// folder with its tracks. Nothing else on the watch is read. A file the
+/// watch lists twice in one folder (as it does for a track a list named) is
+/// one file, under its first handle. A folder whose listing the watch
+/// refuses is skipped and named; a list it will not give now is listed as
+/// not readable. When the watch is gone, stops answering or the walk is
+/// stopped, the walk ends with that error.
 pub fn audio_files(session: &mut dyn Session, stop: &Stop) -> Result<AudioFiles, WatchError> {
     let mut files = Vec::new();
     let mut unreadable_folders = Vec::new();
+    let mut lists = Vec::new();
     for top in session.list(Handle::TOP, stop)? {
         let Some(kind) = kind_of_top_folder(&top.name).filter(|_| top.is_folder) else {
             continue;
@@ -342,7 +389,14 @@ pub fn audio_files(session: &mut dyn Session, stop: &Stop) -> Result<AudioFiles,
                 }
                 Err(error) => return Err(error),
             };
+            // After a list named a track, the watch lists that one file a
+            // second time under another handle while it stays plugged in
+            // (spec PV5): the first handle stands for it.
+            let mut seen = std::collections::HashSet::new();
             for object in listed {
+                if !seen.insert(object.name.clone()) {
+                    continue;
+                }
                 let object_path = format!("{path}/{}", object.name);
                 if object.is_folder {
                     folders.push((object.handle, object_path));
@@ -354,16 +408,81 @@ pub fn audio_files(session: &mut dyn Session, stop: &Stop) -> Result<AudioFiles,
                         modified: object.modified,
                         tags: object.tags,
                     });
+                } else if kind == Kind::Music && playlist::is_list_name(&object.name) {
+                    lists.push((object, object_path));
                 }
             }
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     unreadable_folders.sort();
+    lists.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut playlists = Vec::new();
+    for (object, path) in lists {
+        let content = if object.size > MAX_PLAYLIST_BYTES {
+            PlaylistContent::default()
+        } else {
+            read_playlist(session, object.handle, &path, &files, stop)?
+        };
+        playlists.push(WatchPlaylist {
+            handle: object.handle,
+            name: playlist::list_name(&object.name),
+            path,
+            size: object.size,
+            modified: object.modified,
+            content,
+        });
+    }
     Ok(AudioFiles {
         files,
         unreadable_folders,
+        playlists,
     })
+}
+
+/// Reads the list at `handle` (its path from the top is `path`) and matches
+/// its entries to `files`, the audio files on the watch. A list the watch
+/// will not give now (it refuses, or the read breaks off), or one bigger
+/// than [`MAX_PLAYLIST_BYTES`], is not readable; when the watch is gone,
+/// stops answering or the read is stopped, that error.
+pub fn read_playlist(
+    session: &mut dyn Session,
+    handle: Handle,
+    path: &str,
+    files: &[WatchFile],
+    stop: &Stop,
+) -> Result<PlaylistContent, WatchError> {
+    let mut bytes = Capped(Vec::new());
+    match session.read(handle, &mut bytes, stop) {
+        Ok(()) => {}
+        Err(WatchError::Refused(_)) => return Ok(PlaylistContent::default()),
+        Err(error) => return Err(error),
+    }
+    let matcher = playlist::Matcher::new(files.iter().map(|f| f.path.as_str()));
+    let (tracks, not_found) = matcher.content(path, &bytes.0);
+    Ok(PlaylistContent {
+        readable: true,
+        tracks,
+        not_found,
+    })
+}
+
+/// Keeps what is written to it, up to [`MAX_PLAYLIST_BYTES`]; more is an
+/// error.
+struct Capped(Vec<u8>);
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if (self.0.len() + buf.len()) as u64 > MAX_PLAYLIST_BYTES {
+            return Err(std::io::Error::other("the list is too big to read"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Refuses a name that is empty, `.` or `..`, or holds a path separator or

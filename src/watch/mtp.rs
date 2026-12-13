@@ -426,6 +426,19 @@ fn from_mtp(error: mtp_rs::Error) -> WatchError {
     }
 }
 
+/// What an mtp-rs error during a read means for the port. As
+/// [`from_mtp`], except that a watch answering "busy" refused this read: it
+/// answered, so the session goes on. The real watch is busy for about two
+/// seconds after it was sent a list, rewriting it, and a read then can break
+/// off (probe, slice 02); a break-off that comes as an error answer or as
+/// data cut short is a refusal already.
+fn from_mtp_reading(error: mtp_rs::Error) -> WatchError {
+    match error {
+        mtp_rs::Error::Busy => refused("the watch was busy and broke off the read"),
+        other => from_mtp(other),
+    }
+}
+
 /// While opening, a watch that is gone is no watch.
 fn opening(error: WatchError) -> WatchError {
     match error {
@@ -464,11 +477,14 @@ fn object(info: ObjectInfo) -> Option<Object> {
 }
 
 /// How a new file is described to the watch. An `.m4b` goes as an MP4
-/// container, the format the watch lists for audiobooks; others by their
-/// extension.
+/// container, the format the watch lists for audiobooks; an `.m3u` or
+/// `.m3u8` list as `0xBA11`, the format the watch took test lists in and
+/// read into tracks (probe, slice 02); others by their extension.
 fn new_file(name: &str, size: u64) -> NewObjectInfo {
     if name.to_lowercase().ends_with(".m4b") {
         NewObjectInfo::with_format(name, size, ObjectFormat(0xB982))
+    } else if super::playlist::is_list_name(name) {
+        NewObjectInfo::with_format(name, size, ObjectFormat(0xBA11))
     } else {
         NewObjectInfo::file(name, size)
     }
@@ -729,7 +745,14 @@ impl Session for MtpSession {
         if self.garmin.is_some() && Some(info.parent) == self.garmin {
             return Err(refused("the watch's GARMIN folder is not for this app"));
         }
-        let mut download = self.wait(stop, self.storage.download(handle, ByteRange::Full))?;
+        stopped(stop)?;
+        let mut download = within(
+            &self.runtime,
+            self.limits.no_progress,
+            self.storage.download(handle, ByteRange::Full),
+        )
+        .ok_or(WatchError::NotAnswering)?
+        .map_err(from_mtp_reading)?;
         loop {
             if stop.is_stopped() {
                 let _ = within(
@@ -755,7 +778,7 @@ impl Session for MtpSession {
                         return Err(refused(format!("cannot keep what was read: {e}")));
                     }
                 }
-                Some(Some(Err(e))) => return Err(from_mtp(e)),
+                Some(Some(Err(e))) => return Err(from_mtp_reading(e)),
                 None => return Err(WatchError::NotAnswering),
             }
         }
@@ -890,6 +913,41 @@ mod tests {
         // This opener finds nothing, so there is no watch after all.
         assert_eq!(open_error(&watch), Some(WatchError::NoWatch));
         assert!(opened.load(Ordering::SeqCst), "the watch was not opened");
+    }
+
+    #[test]
+    fn a_list_file_is_sent_as_a_playlist_and_an_audiobook_as_mp4() {
+        let format = |name: &str| new_file(name, 10).format;
+
+        // The format the real watch took lists in (probe, 2026-12-13).
+        assert_eq!(format("Run.m3u8"), Some(ObjectFormat(0xBA11)));
+        assert_eq!(format("Run.M3U"), Some(ObjectFormat(0xBA11)));
+        assert_eq!(format("book.m4b"), Some(ObjectFormat(0xB982)));
+        assert_eq!(
+            format("song.mp3"),
+            NewObjectInfo::file("song.mp3", 10).format
+        );
+        assert_ne!(format("song.mp3"), Some(ObjectFormat(0xBA11)));
+        assert_ne!(format("Run.m3u8.mp3"), Some(ObjectFormat(0xBA11)));
+    }
+
+    #[test]
+    fn a_read_the_watch_answers_busy_or_breaks_off_is_refused_not_a_watch_that_stopped_answering() {
+        use mtp_rs::Error as E;
+
+        assert!(matches!(
+            from_mtp_reading(E::Busy),
+            WatchError::Refused(Refusal::Other(_))
+        ));
+        assert!(matches!(
+            from_mtp_reading(E::invalid_data("device returned no data")),
+            WatchError::Refused(Refusal::Other(_))
+        ));
+        // A watch that is gone or silent is still that.
+        assert_eq!(from_mtp_reading(E::Disconnected), WatchError::Unplugged);
+        assert_eq!(from_mtp_reading(E::Timeout), WatchError::NotAnswering);
+        assert_eq!(from_mtp_reading(E::DeviceReset), WatchError::NotAnswering);
+        assert_eq!(from_mtp_reading(E::Cancelled), WatchError::Stopped);
     }
 
     #[test]

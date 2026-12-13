@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use super::playlist::{Matcher, is_list_name, watch_form};
 use super::{
     Handle, Limits, Object, ObjectTags, Refusal, Session, Space, Stop, Watch, WatchError,
     check_name,
@@ -33,6 +34,27 @@ struct State {
     switches: Switches,
     /// Paths deleted so far, in lower case.
     deleted: HashSet<PathBuf>,
+    /// Lists sent into the music folder that the watch has not rewritten
+    /// yet, by path relative to the folder.
+    rewrites: HashMap<PathBuf, Rewrite>,
+    /// The tracks a list sent to the watch named, by path relative to the
+    /// folder: the second handle each is listed under, and the unplug count
+    /// it was made under. The real watch lists such a track twice (same
+    /// name, same size, another handle) while it stays plugged in; it is
+    /// one file. What happens after unplugging is not known yet; here the
+    /// second handle is gone once the watch is plugged in anew.
+    second_handles: HashMap<PathBuf, (u32, u64)>,
+}
+
+/// A list the watch will rewrite in its own form. The real watch does it
+/// about two seconds after the send; the simulated one counts reads instead,
+/// so tests never wait: the first read gives the bytes as sent, and from the
+/// next read on the file holds the watch's form.
+struct Rewrite {
+    /// Whether the first read (the bytes as sent) has been given.
+    read_once: bool,
+    /// The list in the watch's own form.
+    watch_form: Vec<u8>,
 }
 
 /// The faults the tests can switch on.
@@ -65,6 +87,11 @@ struct Switches {
     /// Folders whose listing is refused with a general error, by their path
     /// from the top in lower case.
     unlistable: HashSet<PathBuf>,
+    /// The next read between a list's first read and its rewrite breaks
+    /// off.
+    break_off_rewrite_read: bool,
+    /// Every read of a list file is refused.
+    lists_unreadable: bool,
 }
 
 impl Switches {
@@ -186,9 +213,29 @@ impl SimulatedWatch {
     }
 
     /// Whether a send under a name deleted before (in any case) is dropped
-    /// silently, as the real watch is reported to do. On by default.
+    /// silently, as the real watch is reported to do. On by default. Never
+    /// for a list file (`.m3u`, `.m3u8`): the real watch took a list sent
+    /// again under its deleted name at once.
     pub fn drop_reused_names(&self, on: bool) {
         self.switches(|s| s.keep_reused_names = !on);
+    }
+
+    /// The next read of a list in the music folder between its first read
+    /// after the send and the watch's rewrite breaks off part-way with a
+    /// general error, as a read can on the real watch in the two seconds it
+    /// takes to rewrite a list. The session goes on, and the read after it
+    /// gives the watch's form. Once.
+    pub fn break_off_a_read_during_the_rewrite(&self) {
+        self.switches(|s| s.break_off_rewrite_read = true);
+    }
+
+    /// Every read of a list file (`.m3u`, `.m3u8`) is refused with a general
+    /// error from now on (or is given again): a list that was written but
+    /// cannot be checked. Everything else works, and a list sent is still
+    /// taken and gives its tracks second handles; since the rewrite counts
+    /// reads, it waits until the list can be read again.
+    pub fn refuse_to_read_lists(&self, on: bool) {
+        self.switches(|s| s.lists_unreadable = on);
     }
 
     /// Listing the folder at `folder` (from the top, `/` between folders,
@@ -449,8 +496,9 @@ impl Session for SimulatedSession {
                 continue;
             };
             let is_folder = metadata.is_dir();
-            objects.push(Object {
-                handle: state.handle_for(&rel.join(&name)),
+            let object_rel = rel.join(&name);
+            let object = Object {
+                handle: state.handle_for(&object_rel),
                 is_folder,
                 size: if is_folder { 0 } else { metadata.len() },
                 modified: modified_secs(&metadata),
@@ -460,7 +508,17 @@ impl Session for SimulatedSession {
                     tags_of(&entry.path())
                 },
                 name,
-            });
+            };
+            let second = state
+                .second_handles
+                .get(&object_rel)
+                .filter(|&&(_, unplugs)| unplugs == state.switches.unplugs && !is_folder)
+                .map(|&(second, _)| Object {
+                    handle: Handle(second),
+                    ..object.clone()
+                });
+            objects.push(object);
+            objects.extend(second);
         }
         objects.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(objects)
@@ -539,10 +597,41 @@ impl Session for SimulatedSession {
                 .map_err(|e| WatchError::Refused(Refusal::Other(e.to_string())))?;
         }
         drop(file);
-        let reused = !state.switches.keep_reused_names && state.deleted.contains(&lower(&rel));
+        // A list sent again under a deleted name was taken at once by the
+        // real watch (probe, second round).
+        let reused = !state.switches.keep_reused_names
+            && !is_list_name(name)
+            && state.deleted.contains(&lower(&rel));
         if std::mem::take(&mut state.switches.drop_next_send) || reused {
             let _ = std::fs::remove_file(self.inner.folder.join(&rel));
             return Ok(state.handle_for_nothing());
+        }
+        if is_list_name(name) && in_music(&rel) {
+            let sent = std::fs::read(self.inner.folder.join(&rel)).unwrap_or_default();
+            let audio = audio_paths(&self.inner.folder);
+            let matcher = Matcher::new(audio.iter().map(String::as_str));
+            let (tracks, _) = matcher.content(&slashed(&rel), &sent);
+            let plugged_in_as = state.switches.unplugs;
+            for track in &tracks {
+                let track = PathBuf::from_iter(track.split('/'));
+                if state
+                    .second_handles
+                    .get(&track)
+                    .is_some_and(|&(_, unplugs)| unplugs == plugged_in_as)
+                {
+                    continue;
+                }
+                let Handle(second) = state.handle_for_nothing();
+                state.handles.insert(second, track.clone());
+                state.second_handles.insert(track, (second, plugged_in_as));
+            }
+            state.rewrites.insert(
+                rel.clone(),
+                Rewrite {
+                    read_once: false,
+                    watch_form: watch_form(tracks.iter().map(String::as_str)),
+                },
+            );
         }
         Ok(state.handle_for(&rel))
     }
@@ -565,6 +654,10 @@ impl Session for SimulatedSession {
         };
         removed.map_err(|_| WatchError::Refused(Refusal::NotFound))?;
         state.forget(&rel);
+        if let Some((second, _)) = state.second_handles.remove(&rel) {
+            state.handles.remove(&second);
+        }
+        state.rewrites.remove(&rel);
         state.deleted.insert(lower(&rel));
         Ok(())
     }
@@ -572,6 +665,38 @@ impl Session for SimulatedSession {
     fn read(&mut self, object: Handle, out: &mut dyn Write, stop: &Stop) -> Result<(), WatchError> {
         self.alive(stop)?;
         let path = self.file_path(object)?;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            let rel = path
+                .strip_prefix(&self.inner.folder)
+                .unwrap_or(&path)
+                .to_path_buf();
+            let is_list = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_list_name);
+            if is_list && state.switches.lists_unreadable {
+                return Err(WatchError::Refused(Refusal::Other("general error".into())));
+            }
+            let break_off = state.switches.break_off_rewrite_read;
+            if let Some(rewrite) = state.rewrites.get_mut(&rel) {
+                if rewrite.read_once && break_off {
+                    // Part of the bytes, then the watch gives up on the read.
+                    state.switches.break_off_rewrite_read = false;
+                    let sent = std::fs::read(&path).unwrap_or_default();
+                    let _ = out.write_all(&sent[..sent.len() / 2]);
+                    return Err(WatchError::Refused(Refusal::Other(
+                        "the read broke off".into(),
+                    )));
+                } else if rewrite.read_once {
+                    std::fs::write(&path, &rewrite.watch_form)
+                        .map_err(|e| WatchError::Refused(Refusal::Other(e.to_string())))?;
+                    state.rewrites.remove(&rel);
+                } else {
+                    rewrite.read_once = true;
+                }
+            }
+        }
         let mut file =
             std::fs::File::open(path).map_err(|_| WatchError::Refused(Refusal::NotFound))?;
         std::io::copy(&mut file, out)
@@ -617,6 +742,46 @@ fn no_answer(limits: Limits, stop: &Stop) -> WatchError {
 
 fn lower(rel: &Path) -> PathBuf {
     PathBuf::from(rel.to_string_lossy().to_lowercase())
+}
+
+/// A path relative to the watch's folder, with `/` between folders, as the
+/// watch names it from the top.
+fn slashed(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether `rel` is in or below the watch's music folder.
+fn in_music(rel: &Path) -> bool {
+    rel.components()
+        .next()
+        .is_some_and(|top| top.as_os_str().eq_ignore_ascii_case("music"))
+}
+
+/// Every audio file on the watch outside `GARMIN`, by path from the top
+/// with `/` between folders, sorted.
+fn audio_paths(folder: &Path) -> Vec<String> {
+    fn walk(folder: &Path, rel: &Path, found: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(folder.join(rel)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let rel = rel.join(entry.file_name());
+            if entry.path().is_dir() {
+                if !slashed(&rel).eq_ignore_ascii_case("GARMIN") {
+                    walk(folder, &rel, found);
+                }
+            } else if crate::library::tags::audio_extension(&rel).is_some() {
+                found.push(slashed(&rel));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(folder, Path::new(""), &mut found);
+    found.sort();
+    found
 }
 
 /// A made-up identity file. The real one holds the serial number and unlock

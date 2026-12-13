@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::{Session, Space, Stop, Watch, WatchError, WatchFile, WatchTiming, audio_files};
+use super::{
+    Session, Space, Stop, Watch, WatchError, WatchFile, WatchPlaylist, WatchTiming, audio_files,
+};
 
 /// What the keeper last saw.
 #[derive(Clone, Debug)]
@@ -46,6 +48,9 @@ pub(crate) struct OnWatch {
     pub files: Arc<Vec<WatchFile>>,
     /// The folders the watch refused to list, by path from the top.
     pub unreadable_folders: Arc<Vec<String>>,
+    /// The playlists in the watch's music folder, with their tracks, by
+    /// path. Not shown by the API yet.
+    pub playlists: Arc<Vec<WatchPlaylist>>,
 }
 
 struct Shared {
@@ -212,6 +217,7 @@ fn run(
                             space,
                             files: before.files.clone(),
                             unreadable_folders: before.unreadable_folders.clone(),
+                            playlists: before.playlists.clone(),
                         })
                     })
                     .map(|on_watch| (session, on_watch))
@@ -294,6 +300,7 @@ fn look(session: &mut dyn Session) -> Result<OnWatch, WatchError> {
         space,
         files: Arc::new(walked.files),
         unreadable_folders: Arc::new(walked.unreadable_folders),
+        playlists: Arc::new(walked.playlists),
     })
 }
 
