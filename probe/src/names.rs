@@ -60,7 +60,7 @@ pub fn stamp_now() -> String {
     chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
 }
 
-fn is_stamp(s: &str) -> bool {
+pub fn is_stamp(s: &str) -> bool {
     is_stamp_bytes(s.as_bytes())
 }
 

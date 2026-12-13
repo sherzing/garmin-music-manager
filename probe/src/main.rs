@@ -116,6 +116,10 @@ enum Cmd {
         /// Make D with SendObjectInfo alone (no zero-length SendObject before SetObjectReferences).
         #[arg(long)]
         d_without_send_object: bool,
+        /// Write nothing: show what the watch has now for an earlier run's stamp
+        /// (YYYYMMDD-HHMMSS): the track folder with handles, each list's bytes and references.
+        #[arg(long, value_name = "STAMP", conflicts_with_all = ["only", "d_without_send_object"])]
+        look: Option<String>,
     },
     /// Look at what the app's test suite left in the audio folders and the watch cannot list:
     /// gmm-test-* folders and objects without a description. With --delete remove exactly those.
@@ -177,8 +181,12 @@ async fn main() -> ExitCode {
             .map(|_| ()),
         Cmd::Diff { before, after } => snapshot::diff(before, after),
         Cmd::PlaylistTest {
+            look: Some(stamp), ..
+        } => playlist::look(&opts, stamp).await,
+        Cmd::PlaylistTest {
             only,
             d_without_send_object,
+            look: None,
         } => playlist::run(&opts, only.as_deref(), *d_without_send_object).await,
         Cmd::StuckTestFolders { delete, made_after } => {
             stuck::run(&opts, *delete, *made_after).await

@@ -7,7 +7,7 @@
 //! object (form D) needs `SetObjectReferences`, which mtp-rs's high-level API does not offer.
 
 use crate::audio::{self, Kind, Tags};
-use crate::names::{stamp_now, ProbeName};
+use crate::names::{is_stamp, stamp_now, ProbeName};
 use crate::snapshot::children;
 use crate::transfer::refuse;
 use crate::watch::{open_ptp, secs, timed, Opts};
@@ -17,6 +17,7 @@ use mtp_rs::ptp::{
     PtpSession, ResponseCode, ResponseContainer, StorageId,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The three test tracks: file name in the test folder, and the title in its tags.
@@ -183,6 +184,89 @@ pub fn describe_references(refs: &[u32], tracks: [Option<u32>; 3], form: Form) -
         (false, false) => "neither order",
     };
     format!("{}: {} ({verdict})", refs.len(), names.join(", "))
+}
+
+/// Bytes as text with every line end, control byte and non-ASCII byte made visible
+/// (`\n`, `\r`, `\t`, `\\`, `\xNN`), one string per line (split after each LF).
+pub fn escaped_lines(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .map(|line| {
+            let mut out = String::new();
+            for &b in line {
+                match b {
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    b'\\' => out.push_str("\\\\"),
+                    0x20..=0x7e => out.push(b as char),
+                    _ => out.push_str(&format!("\\x{b:02x}")),
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// `same`, or where the bytes read back differ and what they are.
+pub fn describe_difference(sent: &[u8], got: &[u8]) -> String {
+    match first_difference(sent, got) {
+        None => "same".to_string(),
+        Some(i) => format!(
+            "different at byte {i} ({} bytes sent, {} read back); read back: {}",
+            sent.len(),
+            got.len(),
+            escaped_lines(got).concat()
+        ),
+    }
+}
+
+/// Duplicates in a folder listing: a handle listed more than once, or a name on more than
+/// one handle. Empty when there are none.
+pub fn duplicates(entries: &[(u32, &str)]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen_handles: Vec<u32> = Vec::new();
+    let mut seen_names: Vec<&str> = Vec::new();
+    for &(handle, name) in entries {
+        if !seen_handles.contains(&handle) {
+            seen_handles.push(handle);
+            let n = entries.iter().filter(|(h, _)| *h == handle).count();
+            if n > 1 {
+                found.push(format!("handle {handle:#x} listed {n} times"));
+            }
+        }
+        if !seen_names.contains(&name) {
+            seen_names.push(name);
+            let mut handles: Vec<u32> = entries
+                .iter()
+                .filter(|(_, n)| *n == name)
+                .map(|(h, _)| *h)
+                .collect();
+            handles.dedup();
+            handles.sort_unstable();
+            handles.dedup();
+            if handles.len() > 1 {
+                let list: Vec<String> = handles.iter().map(|h| format!("{h:#x}")).collect();
+                found.push(format!(
+                    "name {name:?} on {} handles: {}",
+                    handles.len(),
+                    list.join(", ")
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// `--look` takes a stamp as the write run printed it; anything else is refused.
+pub fn check_look_stamp(stamp: &str) -> Result<()> {
+    if is_stamp(stamp) {
+        Ok(())
+    } else {
+        Err(refuse(format!(
+            "{stamp:?} is not a stamp like 20261213-220000 (as playlist-test printed it)"
+        )))
+    }
 }
 
 /// `--only A,C` (any case, commas, spaces) to the forms; all four when empty.
@@ -611,8 +695,23 @@ pub async fn run_on(
     if let Some(fh) = folder_handle {
         match children(s, sid, Some(fh), &mut nameless).await {
             Ok(list) => {
-                let names: Vec<&str> = list.iter().map(|o| o.filename.as_str()).collect();
-                println!("  {folder_path}/ lists {}: {names:?}", list.len());
+                let entries: Vec<(u32, &str)> = list
+                    .iter()
+                    .map(|o| (o.handle.0, o.filename.as_str()))
+                    .collect();
+                println!("  {folder_path}/ lists {}:", list.len());
+                for o in &list {
+                    println!(
+                        "    handle {:#x}  {}  format {:#06x}  {} B",
+                        o.handle.0,
+                        o.filename,
+                        u16::from(o.format),
+                        o.size
+                    );
+                }
+                for d in duplicates(&entries) {
+                    println!("    DUPLICATE: {d}");
+                }
             }
             Err(e) => println!("  listing {folder_path}/ failed: {e:#}"),
         }
@@ -646,16 +745,7 @@ pub async fn run_on(
                     )
                     .await
                     {
-                        Some(got) => match first_difference(&sent, &got) {
-                            None => "same".to_string(),
-                            Some(i) => format!(
-                                "different at byte {i} (sent {:?}, got {:?}; {} vs {} bytes)",
-                                sent.get(i).map(|b| *b as char),
-                                got.get(i).map(|b| *b as char),
-                                sent.len(),
-                                got.len()
-                            ),
-                        },
+                        Some(got) => describe_difference(&sent, &got),
                         None => format!("not read: {}", out.steps.last().unwrap().answer),
                     }
                 }
@@ -705,6 +795,360 @@ pub async fn run_on(
         println!("  {line}");
     }
     Ok(out)
+}
+
+/// One entry of the track folder as the watch lists it.
+#[derive(Debug, Clone)]
+pub struct LookEntry {
+    pub handle: u32,
+    pub name: String,
+}
+
+/// One list as the watch has it now.
+#[derive(Debug, Clone)]
+pub struct LookList {
+    pub form: Form,
+    /// The size GetObjectInfo reports before the read.
+    pub size: u64,
+    /// The complete bytes from GetObject, when a read got to the end.
+    pub bytes: Option<Vec<u8>>,
+    /// GetObjectReferences: (handle, name) per reference in order, or why there are none.
+    pub refs: std::result::Result<Vec<(u32, String)>, String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Look {
+    /// The track folder's listing; `None` when the folder is not there.
+    pub folder: Option<Vec<LookEntry>>,
+    pub lists: Vec<LookList>,
+}
+
+fn ptp_date(d: &Option<mtp_rs::ptp::DateTime>) -> String {
+    match d {
+        None => "-".to_string(),
+        Some(d) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}",
+            d.year,
+            d.month,
+            d.day,
+            d.hour,
+            d.minute,
+            d.second,
+            d.offset.map(|o| format!(" {o:?}")).unwrap_or_default()
+        ),
+    }
+}
+
+fn print_bytes(bytes: &[u8]) {
+    if bytes.is_empty() {
+        println!("      (no bytes)");
+    }
+    for line in escaped_lines(bytes) {
+        println!("      | {line}");
+    }
+}
+
+/// GetObject through mtp-rs's stream, keeping what arrived when the watch stops early.
+/// Returns the bytes and, when the read did not get to the end, mtp-rs's error.
+async fn read_object(
+    s: &Arc<PtpSession>,
+    handle: ObjectHandle,
+    limit: Duration,
+) -> (Vec<u8>, Option<String>) {
+    let mut bytes = Vec::new();
+    let mut stream = match tokio::time::timeout(limit, s.get_object_stream(handle)).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => return (bytes, Some(format!("GetObject not started: {e}"))),
+        Err(_) => return (bytes, Some("GetObject: no answer in time".to_string())),
+    };
+    loop {
+        match tokio::time::timeout(limit, stream.next_chunk()).await {
+            Ok(None) => return (bytes, None),
+            Ok(Some(Ok(chunk))) => bytes.extend_from_slice(&chunk),
+            Ok(Some(Err(e))) => {
+                let _ = stream.cancel(Duration::from_millis(300)).await;
+                return (bytes, Some(e.to_string()));
+            }
+            Err(_) => {
+                let _ = stream.cancel(Duration::from_millis(300)).await;
+                return (bytes, Some("no more data in time".to_string()));
+            }
+        }
+    }
+}
+
+/// GetObjectInfo for a list's handle, refusing it unless the watch still gives it `name`.
+async fn list_info(s: &PtpSession, handle: ObjectHandle, name: &str) -> Result<ObjectInfo> {
+    let info = s.get_object_info(handle).await?;
+    if info.filename != name {
+        return Err(refuse(format!(
+            "handle {:#x} is now {:?}, not {name:?}; not read",
+            handle.0, info.filename
+        )));
+    }
+    Ok(info)
+}
+
+/// `--look`: read what is on the watch for `stamp`, write nothing. Only objects named with
+/// this stamp's probe names are read (GetObject); other objects are only named.
+pub async fn look_on(s: &Arc<PtpSession>, stamp: &str, timeout: Duration) -> Result<Look> {
+    check_look_stamp(stamp)?;
+    let limit = timeout * 2 + Duration::from_secs(30);
+    let sid = *s
+        .get_storage_ids()
+        .await?
+        .first()
+        .ok_or_else(|| anyhow!("the watch shows no storage"))?;
+    let music = folder_in(s, sid, None, "Music")
+        .await?
+        .ok_or_else(|| anyhow!("no Music/ folder on the watch"))?;
+    let mut nameless = Vec::new();
+    let in_music = children(s, sid, Some(music.handle), &mut nameless).await?;
+    let mut look = Look::default();
+
+    let folder = folder_name(stamp);
+    println!();
+    let folders: Vec<&ObjectInfo> = in_music
+        .iter()
+        .filter(|o| o.is_folder() && o.filename == folder.as_str())
+        .collect();
+    if folders.is_empty() {
+        println!("Music/{folder}/: not there");
+    }
+    if folders.len() > 1 {
+        println!("Music/{folder}/: {} folders with this name!", folders.len());
+    }
+    for f in folders {
+        let handles = s.get_object_handles(sid, None, Some(f.handle)).await?;
+        let raw: Vec<String> = handles.iter().map(|h| format!("{:#x}", h.0)).collect();
+        println!(
+            "Music/{folder}/ (handle {:#x}): GetObjectHandles gives {}: [{}]",
+            f.handle.0,
+            handles.len(),
+            raw.join(", ")
+        );
+        let mut entries = Vec::new();
+        for h in handles {
+            match s.get_object_info(h).await {
+                Ok(o) => {
+                    println!(
+                        "    handle {:#x}  {}  format {:#06x}  {} B  parent {:#x}{}",
+                        h.0,
+                        o.filename,
+                        u16::from(o.format),
+                        o.size,
+                        o.parent.0,
+                        if o.parent == f.handle {
+                            ""
+                        } else {
+                            "  (NOT this folder)"
+                        }
+                    );
+                    entries.push(LookEntry {
+                        handle: h.0,
+                        name: o.filename,
+                    });
+                }
+                Err(e) => println!("    handle {:#x}  cannot be described: {e}", h.0),
+            }
+        }
+        let pairs: Vec<(u32, &str)> = entries
+            .iter()
+            .map(|e| (e.handle, e.name.as_str()))
+            .collect();
+        let dups = duplicates(&pairs);
+        if dups.is_empty() {
+            println!("    no duplicates (each handle once, each name on one handle)");
+        }
+        for d in dups {
+            println!("    DUPLICATE: {d}");
+        }
+        look.folder.get_or_insert_with(Vec::new).extend(entries);
+    }
+
+    let tracks = look.folder.clone().unwrap_or_default();
+    for form in [Form::A, Form::B, Form::C, Form::D] {
+        let name = list_name(form, stamp);
+        let hits: Vec<&ObjectInfo> = in_music
+            .iter()
+            .filter(|o| o.filename == name.as_str())
+            .collect();
+        println!();
+        if hits.is_empty() {
+            println!("{form:?} Music/{name}: not there");
+            continue;
+        }
+        for hit in hits {
+            let h = hit.handle;
+            let info = match list_info(s, h, name.as_str()).await {
+                Ok(i) => i,
+                Err(e) => {
+                    println!("{form:?} Music/{name}: {e:#}");
+                    continue;
+                }
+            };
+            println!(
+                "{form:?} Music/{name}: handle {:#x}, format {:#06x}, size {} B, modified {}",
+                h.0,
+                u16::from(info.format),
+                info.size,
+                ptp_date(&info.modified)
+            );
+            let (got, err) = read_object(s, h, limit).await;
+            let bytes = match err {
+                None => {
+                    println!(
+                        "  GetObject: {} bytes{}",
+                        got.len(),
+                        if got.len() as u64 == info.size {
+                            String::new()
+                        } else {
+                            format!(" (GetObjectInfo said {})", info.size)
+                        }
+                    );
+                    print_bytes(&got);
+                    Some(got)
+                }
+                Some(e) => {
+                    println!(
+                        "  GetObject: mtp-rs gave up after {} bytes of the data phase: {e}",
+                        got.len()
+                    );
+                    println!("  (mtp-rs stops when the watch sends less than the length in its");
+                    println!("  own data-container header; what arrived until then:)");
+                    print_bytes(&got);
+                    match list_info(s, h, name.as_str()).await {
+                        Ok(again) => {
+                            println!(
+                                "  fresh GetObjectInfo: size {} B, modified {}; GetObject once more:",
+                                again.size,
+                                ptp_date(&again.modified)
+                            );
+                            let (got2, err2) = read_object(s, h, limit).await;
+                            match err2 {
+                                None => {
+                                    println!("  GetObject: {} bytes", got2.len());
+                                    print_bytes(&got2);
+                                    Some(got2)
+                                }
+                                Some(e2) => {
+                                    println!(
+                                        "  GetObject again: gave up after {} bytes: {e2}",
+                                        got2.len()
+                                    );
+                                    print_bytes(&got2);
+                                    None
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            println!("  fresh GetObjectInfo failed: {e:#}");
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(b) = &bytes {
+                if let Some(sent) = list_bytes(form, stamp, TRACK_SECONDS) {
+                    println!(
+                        "  against what playlist-test sends: {}",
+                        describe_difference(&sent, b)
+                    );
+                }
+            }
+            let op = OperationCode::GetObjectReferences;
+            let refs = match checked(op, s.execute_with_receive(op, &[h.0]).await) {
+                Err(e) => Err(answer_of(&e).to_string()),
+                Ok(data) => match decode_u32_array(&data) {
+                    Err(e) => Err(format!("cannot decode: {e}")),
+                    Ok(handles) => {
+                        let mut named = Vec::new();
+                        for r in handles {
+                            let label = match tracks.iter().find(|t| t.handle == r) {
+                                Some(t) => format!("{folder}/{}", t.name),
+                                None => match s.get_object_info(ObjectHandle(r)).await {
+                                    Ok(o) => format!(
+                                        "{} (elsewhere: parent {:#x})",
+                                        o.filename, o.parent.0
+                                    ),
+                                    Err(e) => format!("(cannot be described: {e})"),
+                                },
+                            };
+                            named.push((r, label));
+                        }
+                        Ok(named)
+                    }
+                },
+            };
+            match &refs {
+                Ok(named) => {
+                    println!("  GetObjectReferences: {}", named.len());
+                    for (i, (r, label)) in named.iter().enumerate() {
+                        println!("    {}. handle {r:#x}  {label}", i + 1);
+                    }
+                }
+                Err(e) => println!("  GetObjectReferences: {e}"),
+            }
+            look.lists.push(LookList {
+                form,
+                size: info.size,
+                bytes,
+                refs,
+            });
+        }
+    }
+    Ok(look)
+}
+
+/// `gmm-probe playlist-test --look <stamp>`.
+pub async fn look(opts: &Opts, stamp: &str) -> Result<()> {
+    check_look_stamp(stamp)?;
+    let (s, _info) = open_ptp(opts).await?;
+    let s = Arc::new(s);
+    let result = look_on(&s, stamp, opts.timeout).await;
+    if let Ok(s) = Arc::try_unwrap(s) {
+        let _ = s.close().await;
+    }
+    let look = result?;
+    println!();
+    println!("summary for {stamp}:");
+    match &look.folder {
+        None => println!("  track folder: not there"),
+        Some(entries) => {
+            let pairs: Vec<(u32, &str)> = entries
+                .iter()
+                .map(|e| (e.handle, e.name.as_str()))
+                .collect();
+            let dups = duplicates(&pairs);
+            println!(
+                "  track folder: {} entries, {}",
+                entries.len(),
+                if dups.is_empty() {
+                    "no duplicates".to_string()
+                } else {
+                    dups.join("; ")
+                }
+            );
+        }
+    }
+    for l in &look.lists {
+        println!(
+            "  {:?}: {} B per GetObjectInfo, {}, references {}",
+            l.form,
+            l.size,
+            match &l.bytes {
+                Some(b) => format!("read whole ({} B)", b.len()),
+                None => "NOT read whole".to_string(),
+            },
+            match &l.refs {
+                Ok(r) => r.len().to_string(),
+                Err(e) => e.clone(),
+            }
+        );
+    }
+    println!();
+    println!("nothing was written. Remove the test files with `gmm-probe delete-test --all-probe-files`.");
+    Ok(())
 }
 
 /// `gmm-probe playlist-test`.
@@ -960,5 +1404,137 @@ mod tests {
             .filter(|n| n.starts_with("gmm-probe-"))
             .collect();
         assert_eq!(left, Vec::<String>::new());
+    }
+
+    #[test]
+    fn escaped_lines_show_line_ends_a_byte_order_mark_and_odd_bytes() {
+        assert_eq!(
+            escaped_lines(b"\xEF\xBB\xBFab\r\ncd\n\\x\x01\t"),
+            ["\\xef\\xbb\\xbfab\\r\\n", "cd\\n", "\\\\x\\x01\\t"]
+        );
+        assert_eq!(escaped_lines(b""), Vec::<String>::new());
+        assert_eq!(escaped_lines(b"0mm\n"), ["0mm\\n"]);
+    }
+
+    #[test]
+    fn a_difference_shows_the_bytes_read_back() {
+        assert_eq!(describe_difference(b"ab\n", b"ab\n"), "same");
+        assert_eq!(
+            describe_difference(b"gm\r\n", b"0m\r\n"),
+            "different at byte 0 (4 bytes sent, 4 read back); read back: 0m\\r\\n"
+        );
+        assert_eq!(
+            describe_difference(b"a\nb\n", b"a\n"),
+            "different at byte 2 (4 bytes sent, 2 read back); read back: a\\n"
+        );
+    }
+
+    #[test]
+    fn duplicates_tell_a_repeated_handle_from_a_repeated_name() {
+        assert_eq!(
+            duplicates(&[(7, "one.mp3"), (8, "two.mp3")]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            duplicates(&[(7, "one.mp3"), (8, "two.mp3"), (7, "one.mp3")]),
+            ["handle 0x7 listed 2 times"]
+        );
+        assert_eq!(
+            duplicates(&[(7, "one.mp3"), (8, "two.mp3"), (10, "one.mp3")]),
+            ["name \"one.mp3\" on 2 handles: 0x7, 0xa"]
+        );
+    }
+
+    #[test]
+    fn look_refuses_anything_that_is_not_a_stamp() {
+        assert!(check_look_stamp("20261213-220000").is_ok());
+        for bad in [
+            "",
+            "2026",
+            "20261213-22000",
+            "20261213_220000",
+            "../Music",
+            "20261213-220000-pl",
+        ] {
+            let err = check_look_stamp(bad).unwrap_err();
+            assert!(
+                err.downcast_ref::<crate::transfer::GuardRefusal>()
+                    .is_some(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    async fn virtual_session(dir: &Path) -> Arc<PtpSession> {
+        use crate::watch::{seed_virtual, virtual_config};
+        use mtp_rs::transport::virtual_device::VirtualTransport;
+        seed_virtual(dir).unwrap();
+        let mut cfg = virtual_config(dir);
+        cfg.serial = format!("playlist-look-{}", dir.display());
+        cfg.watch_backing_dirs = false;
+        cfg.send_object_answer_delay = Duration::ZERO;
+        let transport: Arc<dyn mtp_rs::transport::Transport> = Arc::new(VirtualTransport::new(cfg));
+        Arc::new(PtpSession::open(transport, 1).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn look_reads_back_what_the_write_run_left_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = virtual_session(dir.path()).await;
+        let audio = tempfile::tempdir().unwrap();
+        let tracks = make_tracks(audio.path(), STAMP).unwrap();
+        let all = [Form::A, Form::B, Form::C, Form::D];
+        let timeout = Duration::from_secs(10);
+        run_on(&s, STAMP, &all, &tracks, true, timeout)
+            .await
+            .unwrap();
+        let music = dir.path().join("Music");
+        let before: Vec<_> = std::fs::read_dir(&music)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+
+        let look = look_on(&s, STAMP, timeout).await.unwrap();
+
+        let folder = look.folder.expect("the track folder is listed");
+        let mut names: Vec<&str> = folder.iter().map(|e| e.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["one.mp3", "three.mp3", "two.mp3"]);
+        let entries: Vec<(u32, &str)> =
+            folder.iter().map(|e| (e.handle, e.name.as_str())).collect();
+        assert_eq!(duplicates(&entries), Vec::<String>::new());
+        let forms: Vec<Form> = look.lists.iter().map(|l| l.form).collect();
+        assert_eq!(forms, all);
+        for l in &look.lists {
+            let want = list_bytes(l.form, STAMP, TRACK_SECONDS).unwrap_or_default();
+            assert_eq!(l.bytes.as_deref(), Some(want.as_slice()), "{:?}", l.form);
+            assert_eq!(l.size, want.len() as u64, "{:?}", l.form);
+            // The virtual device has no references.
+            let refs = l.refs.as_ref().unwrap_err();
+            assert!(refs.contains("0x2005"), "{:?}: {refs}", l.form);
+        }
+        let after: Vec<_> = std::fs::read_dir(&music)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(before, after, "look must write nothing");
+    }
+
+    #[tokio::test]
+    async fn look_refuses_a_bad_stamp_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let vw = dir.path().join("vw");
+        let opts = Opts {
+            timeout: Duration::from_secs(10),
+            virtual_dir: Some(vw.clone()),
+            use_prop_list: true,
+        };
+        let err = look(&opts, "../Music").await.unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::transfer::GuardRefusal>()
+                .is_some(),
+            "{err}"
+        );
+        assert!(!vw.exists(), "the virtual watch must not even be opened");
     }
 }
