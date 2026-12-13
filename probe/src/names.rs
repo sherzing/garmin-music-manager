@@ -84,6 +84,16 @@ pub fn is_probe_name(name: &str) -> bool {
     }
 }
 
+/// True when `name` belongs to the run with `stamp`: it starts with exactly
+/// `gmm-probe-<stamp>-`. False for an invalid stamp.
+pub fn matches_stamp(name: &str, stamp: &str) -> bool {
+    is_stamp(stamp)
+        && name
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.strip_prefix(stamp))
+            .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1)
+}
+
 /// The last path component of `path` (`Music/x.mp3` -> `x.mp3`).
 pub fn leaf(path: &str) -> &str {
     path.trim_end_matches('/')
@@ -123,6 +133,38 @@ mod tests {
         ] {
             assert!(!is_probe_name(bad), "{bad:?} must be refused");
         }
+    }
+
+    #[test]
+    fn a_stamp_matches_only_its_own_run() {
+        let st = "20261213-221045";
+        for ours in [
+            "gmm-probe-20261213-221045-pl",
+            "gmm-probe-20261213-221045-pl-A.m3u8",
+            "gmm-probe-20261213-221045-pl-D.pla",
+            "gmm-probe-20261213-221045-pl2",
+            "gmm-probe-20261213-221045-pl2-N.m3u8",
+        ] {
+            assert!(matches_stamp(ours, st), "{ours:?}");
+        }
+        for other in [
+            "gmm-probe-20261213-225044-pl",
+            "gmm-probe-20261213-2210450-pl",
+            "gmm-probe-20261213-221045",
+            "gmm-probe-20261213-221045.mp3",
+            "gmm-probe-20261210-234017-cat-a-genre-podcast-in-music.mp3",
+            "GMM-PROBE-20261213-221045-pl",
+            "x-gmm-probe-20261213-221045-pl",
+            "01 With Space.mp3",
+            "04 Mot\u{f6}rhead \u{c7}a va.mp3",
+            "05 A Very Long Track Name With Filler Words To See How The Watch Copes With Long File Names In Its Playlists Too, Ok.mp3",
+            "",
+        ] {
+            assert!(!matches_stamp(other, st), "{other:?}");
+        }
+        // Not a stamp: matches nothing, not even names that start with it.
+        assert!(!matches_stamp("gmm-probe-2026-x", "2026"));
+        assert!(!matches_stamp("gmm-probe--x", ""));
     }
 
     #[test]

@@ -1899,7 +1899,9 @@ mod tests {
             virtual_dir: Some(dir.path().into()),
             use_prop_list: true,
         };
-        crate::writes::delete_test(&opts, &[], true).await.unwrap();
+        crate::writes::delete_test(&opts, &[], true, &[])
+            .await
+            .unwrap();
         let left: Vec<String> = std::fs::read_dir(&music)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -2249,7 +2251,9 @@ mod tests {
             virtual_dir: Some(dir.path().into()),
             use_prop_list: true,
         };
-        crate::writes::delete_test(&opts, &[], true).await.unwrap();
+        crate::writes::delete_test(&opts, &[], true, &[])
+            .await
+            .unwrap();
         let left: Vec<String> = std::fs::read_dir(&music)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

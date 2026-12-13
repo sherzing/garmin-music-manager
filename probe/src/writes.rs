@@ -109,14 +109,44 @@ pub async fn write_test(opts: &Opts, folder: &str, size_mb: Option<u64>) -> Resu
     Ok(())
 }
 
-pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()> {
-    if paths.is_empty() && !all {
-        bail!("give one or more paths like Music/gmm-probe-...mp3, or --all-probe-files");
+pub async fn delete_test(
+    opts: &Opts,
+    paths: &[String],
+    all: bool,
+    stamps: &[String],
+) -> Result<()> {
+    if paths.is_empty() && !all && stamps.is_empty() {
+        bail!(
+            "give one or more paths like Music/gmm-probe-...mp3, --stamp <YYYYMMDD-HHMMSS>, \
+             or --all-probe-files"
+        );
     }
     // Guard 1: refuse before touching the watch.
+    if !stamps.is_empty() && (all || !paths.is_empty()) {
+        return Err(refuse(
+            "--stamp cannot be combined with --all-probe-files or with paths",
+        ));
+    }
+    for st in stamps {
+        if !crate::names::is_stamp(st) {
+            return Err(refuse(format!(
+                "{st:?} is not a stamp like 20261213-221045; nothing was deleted"
+            )));
+        }
+    }
     for p in paths {
         check_deletable_name(leaf(p))?;
     }
+    // Which names a listing pass picks up: every probe name, or only the given runs'.
+    let wanted = |name: &str| -> bool {
+        if all {
+            crate::names::is_probe_name(name)
+        } else {
+            stamps
+                .iter()
+                .any(|st| crate::names::matches_stamp(name, st))
+        }
+    };
     let dev = open_mtp(opts).await?;
     let storage = first_storage(&dev, opts).await?;
     let before = space_now(&dev, "before", opts).await?;
@@ -130,7 +160,7 @@ pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()>
         .collect();
     // Probe folders (playlist-test's track folder), found only by --all-probe-files.
     let mut folders: Vec<(String, String)> = Vec::new();
-    if all {
+    if all || !stamps.is_empty() {
         for folder in ["Music", "Podcasts", "Audiobooks"] {
             let Ok(dir) = resolve_folder(&storage, folder, opts).await else {
                 continue;
@@ -141,10 +171,7 @@ pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()>
                 storage.list_objects(Some(dir.handle)),
             )
             .await?;
-            for o in list
-                .into_iter()
-                .filter(|o| crate::names::is_probe_name(&o.filename))
-            {
+            for o in list.into_iter().filter(|o| wanted(&o.filename)) {
                 if o.is_folder() {
                     folders.push((folder.to_string(), o.filename));
                 } else {
@@ -157,6 +184,26 @@ pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()>
             targets.len(),
             folders.len()
         );
+        for st in stamps {
+            let mine = |list: &[(String, String)]| -> Vec<String> {
+                list.iter()
+                    .filter(|(_, n)| crate::names::matches_stamp(n, st))
+                    .map(|(f, n)| format!("{f}/{n}"))
+                    .collect()
+            };
+            let (files, dirs) = (mine(&targets), mine(&folders));
+            println!(
+                "  stamp {st}: {} file(s), {} folder(s)",
+                files.len(),
+                dirs.len()
+            );
+            for f in files {
+                println!("    file   {f}");
+            }
+            for d in dirs {
+                println!("    folder {d}/ (with the files in it)");
+            }
+        }
     }
 
     let mut deleted = 0;
@@ -211,6 +258,35 @@ pub async fn delete_test(opts: &Opts, paths: &[String], all: bool) -> Result<()>
                 "gone from the listing"
             }
         );
+    }
+    if !stamps.is_empty() {
+        println!("  other gmm-probe-* names still on the watch (left alone):");
+        let mut n = 0;
+        for folder in ["Music", "Podcasts", "Audiobooks"] {
+            let Ok(dir) = resolve_folder(&storage, folder, opts).await else {
+                continue;
+            };
+            let list = step(
+                &format!("list {folder}/"),
+                opts.timeout * 4,
+                storage.list_objects(Some(dir.handle)),
+            )
+            .await?;
+            for o in list
+                .iter()
+                .filter(|o| o.filename.starts_with(crate::names::PREFIX))
+            {
+                n += 1;
+                println!(
+                    "    {folder}/{}{}",
+                    o.filename,
+                    if o.is_folder() { "/" } else { "" }
+                );
+            }
+        }
+        if n == 0 {
+            println!("    none");
+        }
     }
     let after = space_now(&dev, "after", opts).await?;
     println!(
@@ -502,10 +578,123 @@ mod tests {
         std::fs::write(music.join("Album/one.mp3"), b"not ours").unwrap();
         std::fs::write(music.join("song.mp3"), b"not ours").unwrap();
 
-        delete_test(&opts_for(dir.path()), &[], true).await.unwrap();
+        delete_test(&opts_for(dir.path()), &[], true, &[])
+            .await
+            .unwrap();
 
         assert_eq!(probe_names_in(&music), Vec::<String>::new());
         assert!(music.join("Album/one.mp3").exists());
         assert!(music.join("song.mp3").exists());
+    }
+
+    /// Two playlist runs, two older `-cat-` files and a look-alike name.
+    fn seed_two_runs(dir: &Path) -> std::path::PathBuf {
+        crate::watch::seed_virtual(dir).unwrap();
+        let music = dir.join("Music");
+        let pl = music.join("gmm-probe-20261213-221045-pl");
+        std::fs::create_dir_all(&pl).unwrap();
+        for f in ["one.mp3", "two.mp3", "three.mp3"] {
+            std::fs::write(pl.join(f), b"virtual only").unwrap();
+        }
+        for f in [
+            "gmm-probe-20261213-221045-pl-A.m3u8",
+            "gmm-probe-20261213-221045-pl-B.m3u8",
+            "gmm-probe-20261213-221045-pl-C.m3u",
+        ] {
+            std::fs::write(music.join(f), b"x\n").unwrap();
+        }
+        let pl2 = music.join("gmm-probe-20261213-225044-pl2");
+        std::fs::create_dir_all(&pl2).unwrap();
+        for f in [
+            "01 With Space.mp3",
+            "04 Mot\u{f6}rhead \u{c7}a va.mp3",
+            "05 A Very Long Track Name With Filler Words To See How The Watch Copes With Long File Names In Its Playlists Too, Ok.mp3",
+        ] {
+            std::fs::write(pl2.join(f), b"virtual only").unwrap();
+        }
+        for f in [
+            "gmm-probe-20261213-225044-pl2-N.m3u8",
+            "gmm-probe-20261213-225044-pl2-R.m3u8",
+        ] {
+            std::fs::write(music.join(f), b"x\n").unwrap();
+        }
+        std::fs::write(
+            music.join("gmm-probe-20261210-234017-cat-a-genre-podcast-in-music.mp3"),
+            b"older",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Podcasts/gmm-probe-20261210-234017-cat-b-genre-rock-in-podcasts.mp3"),
+            b"older",
+        )
+        .unwrap();
+        std::fs::write(music.join("gmm-probe-20261213-2210450-lookalike.mp3"), b"x").unwrap();
+        music
+    }
+
+    #[tokio::test]
+    async fn stamps_remove_their_runs_and_leave_every_other_probe_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let music = seed_two_runs(dir.path());
+        let stamps = ["20261213-221045".to_string(), "20261213-225044".to_string()];
+
+        delete_test(&opts_for(dir.path()), &[], false, &stamps)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            probe_names_in(&music),
+            [
+                "gmm-probe-20261210-234017-cat-a-genre-podcast-in-music.mp3",
+                "gmm-probe-20261213-2210450-lookalike.mp3",
+            ]
+        );
+        assert_eq!(
+            probe_names_in(&dir.path().join("Podcasts")),
+            ["gmm-probe-20261210-234017-cat-b-genre-rock-in-podcasts.mp3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_stamp_is_refused_and_nothing_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let music = seed_two_runs(dir.path());
+        let before = probe_names_in(&music);
+        for bad in ["2026", "20261213-2210450", "20261213-221045-pl", ""] {
+            let err = delete_test(
+                &opts_for(dir.path()),
+                &[],
+                false,
+                &["20261213-225044".to_string(), bad.to_string()],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.downcast_ref::<crate::transfer::GuardRefusal>()
+                    .is_some(),
+                "{bad:?}: {err}"
+            );
+        }
+        assert_eq!(probe_names_in(&music), before);
+        let both = delete_test(
+            &opts_for(dir.path()),
+            &["Music/gmm-probe-20261213-225044-pl2-N.m3u8".to_string()],
+            false,
+            &["20261213-225044".to_string()],
+        )
+        .await;
+        assert!(both.is_err(), "--stamp with paths must be refused");
+        let with_all = delete_test(
+            &opts_for(dir.path()),
+            &[],
+            true,
+            &["20261213-225044".to_string()],
+        )
+        .await;
+        assert!(
+            with_all.is_err(),
+            "--stamp with --all-probe-files must be refused"
+        );
+        assert_eq!(probe_names_in(&music), before);
     }
 }

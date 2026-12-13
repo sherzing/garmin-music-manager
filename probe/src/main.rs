@@ -75,6 +75,11 @@ enum Cmd {
         /// gmm-probe-* folder there with the files in it (playlist-test's track folder).
         #[arg(long)]
         all_probe_files: bool,
+        /// Delete only the files and folders (with the files in them) of the run with this
+        /// stamp (YYYYMMDD-HHMMSS): names starting with exactly gmm-probe-<STAMP>-, in Music/,
+        /// Podcasts/ and Audiobooks/. Repeatable.
+        #[arg(long = "stamp", value_name = "STAMP", conflicts_with_all = ["all_probe_files", "paths"])]
+        stamps: Vec<String>,
     },
     /// Free and total space as the watch reports it.
     Space,
@@ -173,7 +178,8 @@ async fn main() -> ExitCode {
         Cmd::DeleteTest {
             paths,
             all_probe_files,
-        } => writes::delete_test(&opts, paths, *all_probe_files).await,
+            stamps,
+        } => writes::delete_test(&opts, paths, *all_probe_files, stamps).await,
         Cmd::Space => look::space(&opts).await,
         Cmd::CategoryTest { with_m4b } => writes::category_test(&opts, *with_m4b).await,
         Cmd::OverwriteTest {

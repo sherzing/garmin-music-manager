@@ -17,6 +17,10 @@ workspace, outside `make check`, not part of the product.
   `gmm-probe-<timestamp>-*` folder directly in an audio folder: each file in it (checked again on
   the name and parent the watch reports), then the folder, only when the watch lists it empty.
   A folder inside it, or any other folder, is never deleted.
+  `--stamp <YYYYMMDD-HHMMSS>` (repeatable; not with paths or `--all-probe-files`) does the same
+  for one run only: names that start with exactly `gmm-probe-<stamp>-`. An invalid stamp is
+  refused before connecting. It prints what it found per stamp first, and at the end every other
+  `gmm-probe-*` name still on the watch.
 - **One exception, `stuck-test-folders --delete`:** it removes what the app's own test suite
   left behind and the watch can no longer list: folders named `gmm-test-*` directly in `Music/`,
   `Podcasts/` or `Audiobooks/` with what is in them, and objects in those folders that the watch
