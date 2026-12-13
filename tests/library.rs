@@ -264,6 +264,7 @@ fn where_library_folders_nest_the_deepest_one_decides_the_kind() {
         music: vec![share.clone()],
         podcasts: vec![share.join("Podcasts")],
         audiobooks: vec![share.join("Podcasts").join("Books")],
+        ..Default::default()
     };
 
     let library = library::scan(&config, None);
@@ -331,6 +332,7 @@ fn small_share(share: &std::path::Path) -> LibraryConfig {
         music: vec![share.join("Music")],
         podcasts: vec![share.join("*").join("Podcasts")],
         audiobooks: vec![share.join("Books")],
+        ..Default::default()
     }
 }
 

@@ -40,6 +40,7 @@ fn setup_with(capacity: u64, more: impl FnOnce(&std::path::Path)) -> Setup {
         music: vec![share.join("Music")],
         podcasts: vec![share.join("Podcasts")],
         audiobooks: vec![share.join("Books")],
+        ..Default::default()
     };
     let library = library::scan(&config, None);
     let store = Store::open(&config, None);

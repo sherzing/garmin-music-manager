@@ -3,12 +3,14 @@
 //! the share is not hammered.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{AudioFile, Folder, Kind, Library, cache, group, tags, walk};
+use super::{
+    AudioFile, Folder, Kind, Library, Playlist, PlaylistFolder, cache, group, playlist, tags, walk,
+};
 use crate::config::LibraryConfig;
 
 /// Tag reads in flight at once, over all library folders.
@@ -106,8 +108,32 @@ pub fn scan_publishing(
         every,
         listing: Countdown::new(folders.len()),
         list_first_at_most: LIST_FIRST_AT_MOST,
+        playlists_before: previous.map_or_else(
+            || {
+                let empty = Library::not_scanned(config);
+                (empty.playlist_folders, Vec::new())
+            },
+            |p| (p.playlist_folders.clone(), p.playlists.clone()),
+        ),
     };
+    // Playlist folders are listed beside the library folders, each on its
+    // own thread; their entries are read once the library is done.
+    let other_folders: Vec<&Path> = shared
+        .all_paths
+        .iter()
+        .copied()
+        .chain(config.playlists.iter().map(PathBuf::as_path))
+        .collect();
+    let mut listed_playlists: Vec<playlist::ListedFolder> = Vec::new();
     std::thread::scope(|scope| {
+        let listing: Vec<_> = config
+            .playlists
+            .iter()
+            .map(|folder| {
+                let other_folders = &other_folders;
+                scope.spawn(move || playlist::list(folder, other_folders))
+            })
+            .collect();
         for (i, (kind, path)) in folders.iter().enumerate() {
             let shared = &shared;
             scope.spawn(move || {
@@ -118,8 +144,12 @@ pub fn scan_publishing(
                 (shared.observer)(ScanEvent::FolderDone(&partial));
             });
         }
+        listed_playlists = listing
+            .into_iter()
+            .map(|t| t.join().expect("the playlist folder thread finished"))
+            .collect();
     });
-    Library::new(
+    let library = Library::new(
         shared
             .current
             .into_inner()
@@ -127,7 +157,16 @@ pub fn scan_publishing(
             .into_iter()
             .map(|f| f.expect("every folder thread finished"))
             .collect(),
-    )
+    );
+    let resolver = playlist::Resolver::new(library.files_with_kind());
+    let playlists: Vec<Playlist> = listed_playlists
+        .iter()
+        .flat_map(|f| &f.files)
+        .map(|l| resolver.read(l))
+        .collect();
+    drop(resolver);
+    let playlist_folders = listed_playlists.into_iter().map(|f| f.folder).collect();
+    library.with_playlists(playlist_folders, playlists)
 }
 
 struct Shared<'a> {
@@ -150,6 +189,9 @@ struct Shared<'a> {
     /// How long tag reads wait for the other folders to be listed, so a
     /// share that hangs holds up the others only this long.
     list_first_at_most: Duration,
+    /// The playlist folders and playlists of the last scan, shown until this
+    /// scan has read them again.
+    playlists_before: (Vec<PlaylistFolder>, Vec<Playlist>),
 }
 
 impl Shared<'_> {
@@ -164,6 +206,10 @@ impl Shared<'_> {
                 .zip(&self.before)
                 .map(|(now, before)| now.clone().unwrap_or_else(|| before.clone()))
                 .collect(),
+        )
+        .with_playlists(
+            self.playlists_before.0.clone(),
+            self.playlists_before.1.clone(),
         )
     }
 

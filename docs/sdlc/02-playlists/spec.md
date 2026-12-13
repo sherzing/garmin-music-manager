@@ -12,9 +12,9 @@ Words as in `docs/product/glossary.md`. Facts about the watch: `research.md` in 
 
 - **PL1** The config file names playlist folders (`playlists = [...]` under `[library]`). Every `.m3u` and `.m3u8` file in or below them is a playlist; its name is the file name without the ending. Playlist files inside the music, podcast and audiobook folders are not playlists, unless that folder is also named as a playlist folder.
 - **PL2** A playlist file is read as UTF-8 (with or without a byte-order mark), else as Latin-1. Lines starting with `#` and empty lines are skipped. Every other line is an entry: a path, relative to the playlist's folder or absolute, with `/` or `\`. The order is kept; an entry that is there twice stays twice.
-- **PL3** An entry is one of: a **track** (the file exists and reads as audio; inside a music folder it is the same track as in the library, outside it is taken by its tags like a loose track), **left out** (the file is a podcast episode or an audiobook in the library), or **not found** (no such file, or not audio). Left out and not found are shown with the path as written.
+- **PL3** An entry is one of: a **track** (the file exists and reads as audio; inside a music folder it is the same track as in the library, outside it is taken by its tags like a loose track), **left out** (the file is a podcast episode or an audiobook in the library), or **not found** (no such file, or not audio). Left out and not found are shown with the path as written. An entry whose exact path is not a library file is matched without regard to upper and lower case when exactly one library file fits.
 - **PL4** A playlist folder that cannot be reached: one line naming the path, with Retry. A playlist file that cannot be read is shown as such. Everything else still works.
-- **PL5** A playlist file that changed, appeared or went away shows within the same time as a library change, without a restart.
+- **PL5** A playlist file that changed, appeared or went away shows after the next rescan, as a library change does, without a restart. So does an entry whose file appeared since.
 
 ### Showing
 

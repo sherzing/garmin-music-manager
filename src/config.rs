@@ -35,13 +35,16 @@ pub struct ConvertConfig {
     pub ffmpeg: Option<PathBuf>,
 }
 
-/// Library folders per kind. A folder may hold `*` in a folder name.
+/// Library folders per kind, and the playlist folders. A folder may hold
+/// `*` in a folder name.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LibraryConfig {
     pub music: Vec<PathBuf>,
     pub podcasts: Vec<PathBuf>,
     pub audiobooks: Vec<PathBuf>,
+    /// Folders whose `.m3u` and `.m3u8` files are playlists (spec PL1).
+    pub playlists: Vec<PathBuf>,
 }
 
 impl LibraryConfig {
@@ -52,6 +55,7 @@ impl LibraryConfig {
             .iter_mut()
             .chain(&mut self.podcasts)
             .chain(&mut self.audiobooks)
+            .chain(&mut self.playlists)
         {
             if let Ok(rest) = folder.strip_prefix("~") {
                 *folder = home.join(rest);

@@ -97,10 +97,33 @@ pub(crate) struct Listed {
 /// themselves (`library_folders`) are left to their own walk, so the deepest
 /// library folder decides the kind.
 pub(crate) fn walk(dir: &Path, library_folders: &[&Path], found: &mut dyn FnMut(Listed)) {
-    walk_below(dir, "", library_folders, found);
+    walk_below(dir, "", library_folders, tags::audio_extension, found);
 }
 
-fn walk_below(dir: &Path, rel: &str, library_folders: &[&Path], found: &mut dyn FnMut(Listed)) {
+/// Lists the playlist files (`.m3u`, `.m3u8`) below `dir`, leaving out the
+/// folders in `other_folders`: library folders and other playlist folders,
+/// which their own walk lists or which hold no playlists (spec PL1).
+pub(crate) fn walk_playlists(dir: &Path, other_folders: &[&Path], found: &mut dyn FnMut(Listed)) {
+    walk_below(dir, "", other_folders, playlist_extension, found);
+}
+
+/// The extension of a playlist file, in lower case.
+fn playlist_extension(path: &Path) -> Option<(String, bool)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(extension.as_str(), "m3u" | "m3u8").then_some((extension, false))
+}
+
+/// Which files a walk lists: their lower-case extension and whether the
+/// watch plays them as they are, or `None` for files it leaves out.
+type Wanted = fn(&Path) -> Option<(String, bool)>;
+
+fn walk_below(
+    dir: &Path,
+    rel: &str,
+    library_folders: &[&Path],
+    wanted: Wanted,
+    found: &mut dyn FnMut(Listed),
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -116,11 +139,11 @@ fn walk_below(dir: &Path, rel: &str, library_folders: &[&Path], found: &mut dyn 
         let child_rel = join(rel, &name);
         if file_type.is_dir() {
             if !library_folders.iter().any(|f| matches_folder(f, &path)) {
-                walk_below(&path, &child_rel, library_folders, found);
+                walk_below(&path, &child_rel, library_folders, wanted, found);
             }
             continue;
         }
-        let Some((extension, playable)) = tags::audio_extension(&path) else {
+        let Some((extension, playable)) = wanted(&path) else {
             continue;
         };
         let Ok(metadata) = std::fs::metadata(&path) else {
@@ -188,7 +211,7 @@ fn skipped(name: &str) -> bool {
         || name.eq_ignore_ascii_case("$RECYCLE.BIN")
 }
 
-fn modified_secs(metadata: &std::fs::Metadata) -> i64 {
+pub(crate) fn modified_secs(metadata: &std::fs::Metadata) -> i64 {
     metadata
         .modified()
         .ok()
