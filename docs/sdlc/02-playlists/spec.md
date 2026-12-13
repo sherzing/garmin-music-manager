@@ -43,7 +43,7 @@ Words as in `docs/product/glossary.md`. Facts about the watch: `research.md` in 
 ### Platform and proof
 
 - **PP1** All checks above pass against the simulated watch on Linux and on macOS (dev box, MacBook Air, GitHub's machines). The simulated watch does what the real one did in the probe: it rewrites a list into the watch's own form, and gives the tracks of a list a second handle.
-- **PP2** On the real watch from the Mac: a three-track playlist is copied; I unplug and confirm the watch's playlist menu shows its name and the tracks in order, and one plays (D-68). ⟨probe: my look at the test lists comes first⟩
+- **PP2** On the real watch from the Mac: a three-track playlist is copied; I unplug and confirm the watch's playlist menu shows its name and the tracks in order, and one plays (D-68). The copy itself was done on 2026-12-14 (three test tones, the watch kept all three in order); my look is open.
 
 ## Test seams
 

@@ -1,4 +1,4 @@
-status: draft 2026-12-13, needs my acceptance
+status: accepted 2026-12-13 [assumed, D-76: built from my round-1 answers; round 2 was put to me and not answered]
 epic: garmin-music-manager-qk8
 
 # Intent: my playlists on the watch
