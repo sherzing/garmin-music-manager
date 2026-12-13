@@ -77,6 +77,14 @@ watch. `--only A,D` writes some forms only; `--d-without-send-object` makes D wi
 zero-length `SendObject`. Unplug, look at the playlist menu, replug, then
 `gmm-probe delete-test --all-probe-files`.
 
+`gmm-probe playlist-test --round2` writes five tracks with real-world names (spaces,
+`& ( ) , ' #`, non-ASCII, one of 120 characters) into `Music/gmm-probe-<stamp>-pl2/`, list N
+(form A, with one entry whose file is not on the watch) and list R (sent, read, deleted, and sent
+again under the same name in the other order, only once the watch no longer lists it). Each list
+is read up to five times, 2 s apart, until two reads agree. `gmm-probe playlist-test --look
+<stamp>` writes nothing and shows, for a stamp of either run, the track folder with handles
+and duplicates, each list's bytes (escaped) and its references by name.
+
 Not covered by the probe: 12 on a second distro, 13 fully (watch the screen
 yourself), 15 (libmtp's device table; this probe does not use libmtp), 16 (limits), 17 (macOS).
 

@@ -120,6 +120,11 @@ enum Cmd {
         /// (YYYYMMDD-HHMMSS): the track folder with handles, each list's bytes and references.
         #[arg(long, value_name = "STAMP", conflicts_with_all = ["only", "d_without_send_object"])]
         look: Option<String>,
+        /// Round 2: five tracks with real-world names (spaces, & ( ) , ' #, non-ASCII, 120
+        /// characters) in Music/gmm-probe-<stamp>-pl2/, list N (form A, with an entry whose
+        /// file is not there), list R (sent, deleted, sent again in the other order).
+        #[arg(long, conflicts_with_all = ["only", "d_without_send_object", "look"])]
+        round2: bool,
     },
     /// Look at what the app's test suite left in the audio folders and the watch cannot list:
     /// gmm-test-* folders and objects without a description. With --delete remove exactly those.
@@ -183,10 +188,12 @@ async fn main() -> ExitCode {
         Cmd::PlaylistTest {
             look: Some(stamp), ..
         } => playlist::look(&opts, stamp).await,
+        Cmd::PlaylistTest { round2: true, .. } => playlist::round2(&opts).await,
         Cmd::PlaylistTest {
             only,
             d_without_send_object,
             look: None,
+            round2: false,
         } => playlist::run(&opts, only.as_deref(), *d_without_send_object).await,
         Cmd::StuckTestFolders { delete, made_after } => {
             stuck::run(&opts, *delete, *made_after).await

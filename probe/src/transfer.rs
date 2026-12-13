@@ -296,12 +296,24 @@ pub async fn delete_probe_folder(
             continue;
         }
         check_deletable_in_probe_folder(&folder, &o.filename)?;
-        let now = step(
+        // The watch can list a track under two handles; deleting one may take the other with
+        // it. A handle that can no longer be described, or not deleted, is reported, not fatal.
+        let now = match step(
             "GetObjectInfo (check name before delete)",
             opts.timeout,
             storage.get_object_info(o.handle),
         )
-        .await?;
+        .await
+        {
+            Ok(now) => now,
+            Err(_) => {
+                println!(
+                    "  {folder}/{} (handle {:#x}): cannot be described now (gone with a twin handle?); going on",
+                    o.filename, o.handle.0
+                );
+                continue;
+            }
+        };
         if now.is_folder() || now.parent != handle {
             return Err(refuse(format!(
                 "handle {:#x} is no longer a file in {folder:?}",
@@ -309,13 +321,19 @@ pub async fn delete_probe_folder(
             )));
         }
         check_deletable_in_probe_folder(&folder, &now.filename)?;
-        step(
-            &format!("DeleteObject {folder}/{}", now.filename),
+        if step(
+            &format!(
+                "DeleteObject {folder}/{} (handle {:#x})",
+                now.filename, o.handle.0
+            ),
             opts.timeout * 2,
             storage.delete(o.handle),
         )
-        .await?;
-        deleted += 1;
+        .await
+        .is_ok()
+        {
+            deleted += 1;
+        }
     }
     let left = step(
         &format!("list {folder}/ again"),
@@ -487,6 +505,33 @@ mod tests {
             let err = check_deletable_in_probe_folder(folder, name).unwrap_err();
             assert!(is_guard(&err), "{folder:?}/{name:?}: {err}");
         }
+    }
+
+    #[test]
+    fn round2_names_may_go_from_their_probe_folder() {
+        let pl2 = "gmm-probe-20261213-220000-pl2";
+        assert!(crate::names::is_probe_name(pl2));
+        for name in [
+            "01 With Space.mp3",
+            "02 Rock & Roll (Live), Pt. 1.mp3",
+            "03 It's #1.mp3",
+            "04 Mot\u{f6}rhead \u{c7}a va.mp3",
+            "05 A Very Long Track Name With Filler Words To See How The Watch Copes With Long File Names In Its Playlists Too, Ok.mp3",
+        ] {
+            assert!(check_deletable_in_probe_folder(pl2, name).is_ok(), "{name:?}");
+        }
+        for list in [
+            "gmm-probe-20261213-220000-pl2-N.m3u8",
+            "gmm-probe-20261213-220000-pl2-R.m3u8",
+        ] {
+            assert!(check_deletable_name(list).is_ok(), "{list:?}");
+        }
+        // The same names outside a probe folder stay refused.
+        let err = check_deletable_in_probe_folder("Music", "01 With Space.mp3").unwrap_err();
+        assert!(is_guard(&err));
+        assert!(is_guard(
+            &check_deletable_name("01 With Space.mp3").unwrap_err()
+        ));
     }
 
     #[test]

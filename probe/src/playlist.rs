@@ -186,6 +186,127 @@ pub fn describe_references(refs: &[u32], tracks: [Option<u32>; 3], form: Form) -
     format!("{}: {} ({verdict})", refs.len(), names.join(", "))
 }
 
+/// Round 2: the folder for the tracks with real-world names.
+pub fn round2_folder(stamp: &str) -> ProbeName {
+    ProbeName::folder(stamp, "pl2")
+}
+
+/// Round 2: the five track file names and titles.
+pub fn round2_tracks() -> [(&'static str, &'static str); 5] {
+    [
+        ("01 With Space.mp3", "R2 one"),
+        ("02 Rock & Roll (Live), Pt. 1.mp3", "R2 two"),
+        ("03 It's #1.mp3", "R2 three"),
+        ("04 Mot\u{f6}rhead \u{c7}a va.mp3", "R2 four"),
+        (
+            "05 A Very Long Track Name With Filler Words To See How The Watch Copes With Long File Names In Its Playlists Too, Ok.mp3",
+            "R2 five",
+        ),
+    ]
+}
+
+/// Round 2: the entry in list N that names a file that is not on the watch.
+pub const ROUND2_MISSING: &str = "99 Not There.mp3";
+
+/// Round 2 list names: N (with a missing entry) and R (deleted and sent again).
+pub fn round2_list_name(list: char, stamp: &str) -> ProbeName {
+    ProbeName::new(stamp, &format!("pl2-{list}"), "m3u8")
+}
+
+/// List N, form A: tracks 1 to 5, with the missing entry between the second and third.
+pub fn list_n_bytes(stamp: &str) -> Vec<u8> {
+    let tracks = round2_tracks();
+    let mut files: Vec<&str> = tracks.iter().map(|t| t.0).collect();
+    files.insert(2, ROUND2_MISSING);
+    form_a(stamp, &files)
+}
+
+/// Form A lines (`Music/<folder>/<file>`, LF) for files in the round-2 folder.
+fn form_a(stamp: &str, files: &[&str]) -> Vec<u8> {
+    let folder = round2_folder(stamp);
+    files
+        .iter()
+        .map(|f| format!("Music/{folder}/{f}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// List R, form A: version 1 is tracks 1 then 2, version 2 (sent again) is 2 then 1.
+pub fn list_r_bytes(stamp: &str, version: u8) -> Vec<u8> {
+    let t = round2_tracks();
+    match version {
+        1 => form_a(stamp, &[t[0].0, t[1].0]),
+        _ => form_a(stamp, &[t[1].0, t[0].0]),
+    }
+}
+
+/// One read of a list: what GetObjectInfo said, and the bytes (or how far the read got and why
+/// it stopped).
+#[derive(Debug, Clone)]
+pub struct TryRead {
+    pub info: String,
+    pub result: std::result::Result<Vec<u8>, (usize, String)>,
+}
+
+/// The reads of one list until two in a row gave the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// One line per try.
+    pub lines: Vec<String>,
+    /// The bytes of the last complete read.
+    pub bytes: Option<Vec<u8>>,
+    /// Whether two complete reads in a row gave the same bytes.
+    pub settled: bool,
+}
+
+/// Read up to `tries` times, `pause` apart, until two reads in a row give the same bytes.
+pub async fn read_until_settled<F, Fut>(mut read: F, tries: usize, pause: Duration) -> Settled
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = TryRead>,
+{
+    let mut out = Settled {
+        lines: Vec::new(),
+        bytes: None,
+        settled: false,
+    };
+    // Whether the try before this one was complete (its bytes are then in `out.bytes`).
+    let mut before_complete = false;
+    for i in 1..=tries {
+        if i > 1 && !pause.is_zero() {
+            tokio::time::sleep(pause).await;
+        }
+        let t = read().await;
+        match t.result {
+            Err((n, e)) => {
+                out.lines
+                    .push(format!("try {i}: stopped after {n} B: {e}; {}", t.info));
+                before_complete = false;
+            }
+            Ok(bytes) => {
+                let verdict = match (&out.bytes, before_complete) {
+                    (None, _) => "first complete read",
+                    (Some(prev), true) if *prev == bytes => "same as the try before",
+                    (Some(_), true) => "different from the try before",
+                    (Some(prev), false) if *prev == bytes => {
+                        "same as the last complete read, but not the try before"
+                    }
+                    (Some(_), false) => "different from the last complete read",
+                };
+                out.lines
+                    .push(format!("try {i}: {} B, {verdict}; {}", bytes.len(), t.info));
+                out.settled = verdict == "same as the try before";
+                out.bytes = Some(bytes);
+                before_complete = true;
+                if out.settled {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Bytes as text with every line end, control byte and non-ASCII byte made visible
 /// (`\n`, `\r`, `\t`, `\\`, `\xNN`), one string per line (split after each LF).
 pub fn escaped_lines(bytes: &[u8]) -> Vec<String> {
@@ -797,31 +918,44 @@ pub async fn run_on(
     Ok(out)
 }
 
-/// One entry of the track folder as the watch lists it.
+/// One entry of a probe track folder as the watch lists it.
 #[derive(Debug, Clone)]
 pub struct LookEntry {
     pub handle: u32,
     pub name: String,
 }
 
+/// A probe track folder and what the watch lists in it.
+#[derive(Debug, Clone)]
+pub struct LookFolder {
+    pub name: String,
+    pub entries: Vec<LookEntry>,
+}
+
 /// One list as the watch has it now.
 #[derive(Debug, Clone)]
 pub struct LookList {
-    pub form: Form,
-    /// The size GetObjectInfo reports before the read.
+    /// `A` to `D` (first run), `N` or `R` (round 2).
+    pub label: String,
+    /// The size GetObjectInfo reports before the reads.
     pub size: u64,
-    /// The complete bytes from GetObject, when a read got to the end.
+    /// The bytes of the last complete read.
     pub bytes: Option<Vec<u8>>,
+    /// Whether two reads in a row gave the same bytes.
+    pub settled: bool,
     /// GetObjectReferences: (handle, name) per reference in order, or why there are none.
     pub refs: std::result::Result<Vec<(u32, String)>, String>,
 }
 
 #[derive(Debug, Default)]
 pub struct Look {
-    /// The track folder's listing; `None` when the folder is not there.
-    pub folder: Option<Vec<LookEntry>>,
+    pub folders: Vec<LookFolder>,
     pub lists: Vec<LookList>,
 }
+
+/// How often a list is read until two reads agree, and the pause between reads.
+pub const READ_TRIES: usize = 5;
+pub const READ_PAUSE: Duration = Duration::from_secs(2);
 
 fn ptp_date(d: &Option<mtp_rs::ptp::DateTime>) -> String {
     match d {
@@ -849,29 +983,29 @@ fn print_bytes(bytes: &[u8]) {
 }
 
 /// GetObject through mtp-rs's stream, keeping what arrived when the watch stops early.
-/// Returns the bytes and, when the read did not get to the end, mtp-rs's error.
+/// mtp-rs stops when the watch sends less than the length in its own data-container header.
 async fn read_object(
     s: &Arc<PtpSession>,
     handle: ObjectHandle,
     limit: Duration,
-) -> (Vec<u8>, Option<String>) {
+) -> std::result::Result<Vec<u8>, (usize, String)> {
     let mut bytes = Vec::new();
     let mut stream = match tokio::time::timeout(limit, s.get_object_stream(handle)).await {
         Ok(Ok(st)) => st,
-        Ok(Err(e)) => return (bytes, Some(format!("GetObject not started: {e}"))),
-        Err(_) => return (bytes, Some("GetObject: no answer in time".to_string())),
+        Ok(Err(e)) => return Err((0, format!("GetObject not started: {e}"))),
+        Err(_) => return Err((0, "GetObject: no answer in time".to_string())),
     };
     loop {
         match tokio::time::timeout(limit, stream.next_chunk()).await {
-            Ok(None) => return (bytes, None),
+            Ok(None) => return Ok(bytes),
             Ok(Some(Ok(chunk))) => bytes.extend_from_slice(&chunk),
             Ok(Some(Err(e))) => {
                 let _ = stream.cancel(Duration::from_millis(300)).await;
-                return (bytes, Some(e.to_string()));
+                return Err((bytes.len(), e.to_string()));
             }
             Err(_) => {
                 let _ = stream.cancel(Duration::from_millis(300)).await;
-                return (bytes, Some("no more data in time".to_string()));
+                return Err((bytes.len(), "no more data in time".to_string()));
             }
         }
     }
@@ -889,36 +1023,27 @@ async fn list_info(s: &PtpSession, handle: ObjectHandle, name: &str) -> Result<O
     Ok(info)
 }
 
-/// `--look`: read what is on the watch for `stamp`, write nothing. Only objects named with
-/// this stamp's probe names are read (GetObject); other objects are only named.
-pub async fn look_on(s: &Arc<PtpSession>, stamp: &str, timeout: Duration) -> Result<Look> {
-    check_look_stamp(stamp)?;
-    let limit = timeout * 2 + Duration::from_secs(30);
-    let sid = *s
-        .get_storage_ids()
-        .await?
-        .first()
-        .ok_or_else(|| anyhow!("the watch shows no storage"))?;
-    let music = folder_in(s, sid, None, "Music")
-        .await?
-        .ok_or_else(|| anyhow!("no Music/ folder on the watch"))?;
-    let mut nameless = Vec::new();
-    let in_music = children(s, sid, Some(music.handle), &mut nameless).await?;
-    let mut look = Look::default();
-
-    let folder = folder_name(stamp);
-    println!();
-    let folders: Vec<&ObjectInfo> = in_music
+/// List one probe track folder: raw GetObjectHandles, then handle, name, format, size and
+/// parent per entry, and any duplicates. `None` when `folder` is not in `in_music`.
+async fn look_folder(
+    s: &PtpSession,
+    sid: StorageId,
+    in_music: &[ObjectInfo],
+    folder: &str,
+) -> Result<Option<LookFolder>> {
+    let found: Vec<&ObjectInfo> = in_music
         .iter()
-        .filter(|o| o.is_folder() && o.filename == folder.as_str())
+        .filter(|o| o.is_folder() && o.filename == folder)
         .collect();
-    if folders.is_empty() {
+    if found.is_empty() {
         println!("Music/{folder}/: not there");
+        return Ok(None);
     }
-    if folders.len() > 1 {
-        println!("Music/{folder}/: {} folders with this name!", folders.len());
+    if found.len() > 1 {
+        println!("Music/{folder}/: {} folders with this name!", found.len());
     }
-    for f in folders {
+    let mut entries = Vec::new();
+    for f in found {
         let handles = s.get_object_handles(sid, None, Some(f.handle)).await?;
         let raw: Vec<String> = handles.iter().map(|h| format!("{:#x}", h.0)).collect();
         println!(
@@ -927,7 +1052,6 @@ pub async fn look_on(s: &Arc<PtpSession>, stamp: &str, timeout: Duration) -> Res
             handles.len(),
             raw.join(", ")
         );
-        let mut entries = Vec::new();
         for h in handles {
             match s.get_object_info(h).await {
                 Ok(o) => {
@@ -952,193 +1076,269 @@ pub async fn look_on(s: &Arc<PtpSession>, stamp: &str, timeout: Duration) -> Res
                 Err(e) => println!("    handle {:#x}  cannot be described: {e}", h.0),
             }
         }
-        let pairs: Vec<(u32, &str)> = entries
-            .iter()
-            .map(|e| (e.handle, e.name.as_str()))
-            .collect();
-        let dups = duplicates(&pairs);
-        if dups.is_empty() {
-            println!("    no duplicates (each handle once, each name on one handle)");
-        }
-        for d in dups {
-            println!("    DUPLICATE: {d}");
-        }
-        look.folder.get_or_insert_with(Vec::new).extend(entries);
     }
+    let pairs: Vec<(u32, &str)> = entries
+        .iter()
+        .map(|e| (e.handle, e.name.as_str()))
+        .collect();
+    let dups = duplicates(&pairs);
+    if dups.is_empty() {
+        println!("    no duplicates (each handle once, each name on one handle)");
+    }
+    for d in dups {
+        println!("    DUPLICATE: {d}");
+    }
+    Ok(Some(LookFolder {
+        name: folder.to_string(),
+        entries,
+    }))
+}
 
-    let tracks = look.folder.clone().unwrap_or_default();
-    for form in [Form::A, Form::B, Form::C, Form::D] {
-        let name = list_name(form, stamp);
-        let hits: Vec<&ObjectInfo> = in_music
-            .iter()
-            .filter(|o| o.filename == name.as_str())
-            .collect();
-        println!();
-        if hits.is_empty() {
-            println!("{form:?} Music/{name}: not there");
-            continue;
-        }
-        for hit in hits {
-            let h = hit.handle;
-            let info = match list_info(s, h, name.as_str()).await {
-                Ok(i) => i,
-                Err(e) => {
-                    println!("{form:?} Music/{name}: {e:#}");
-                    continue;
-                }
-            };
-            println!(
-                "{form:?} Music/{name}: handle {:#x}, format {:#06x}, size {} B, modified {}",
-                h.0,
-                u16::from(info.format),
-                info.size,
-                ptp_date(&info.modified)
-            );
-            let (got, err) = read_object(s, h, limit).await;
-            let bytes = match err {
-                None => {
-                    println!(
-                        "  GetObject: {} bytes{}",
-                        got.len(),
-                        if got.len() as u64 == info.size {
-                            String::new()
-                        } else {
-                            format!(" (GetObjectInfo said {})", info.size)
-                        }
-                    );
-                    print_bytes(&got);
-                    Some(got)
-                }
-                Some(e) => {
-                    println!(
-                        "  GetObject: mtp-rs gave up after {} bytes of the data phase: {e}",
-                        got.len()
-                    );
-                    println!("  (mtp-rs stops when the watch sends less than the length in its");
-                    println!("  own data-container header; what arrived until then:)");
-                    print_bytes(&got);
-                    match list_info(s, h, name.as_str()).await {
-                        Ok(again) => {
-                            println!(
-                                "  fresh GetObjectInfo: size {} B, modified {}; GetObject once more:",
-                                again.size,
-                                ptp_date(&again.modified)
-                            );
-                            let (got2, err2) = read_object(s, h, limit).await;
-                            match err2 {
-                                None => {
-                                    println!("  GetObject: {} bytes", got2.len());
-                                    print_bytes(&got2);
-                                    Some(got2)
-                                }
-                                Some(e2) => {
-                                    println!(
-                                        "  GetObject again: gave up after {} bytes: {e2}",
-                                        got2.len()
-                                    );
-                                    print_bytes(&got2);
-                                    None
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            println!("  fresh GetObjectInfo failed: {e:#}");
-                            None
+/// Look at one list: GetObjectInfo, reads until two agree (each try on one line), the final
+/// bytes escaped and against `sent`, and GetObjectReferences named by file. Reads only
+/// objects named exactly `name` (a probe name).
+#[allow(clippy::too_many_arguments)]
+async fn look_list(
+    s: &Arc<PtpSession>,
+    in_music: &[ObjectInfo],
+    label: &str,
+    name: &str,
+    sent: Option<&[u8]>,
+    folders: &[LookFolder],
+    limit: Duration,
+    pause: Duration,
+) -> Vec<LookList> {
+    assert!(
+        crate::names::is_probe_name(name),
+        "look reads only probe names"
+    );
+    let hits: Vec<ObjectHandle> = in_music
+        .iter()
+        .filter(|o| o.filename == name)
+        .map(|o| o.handle)
+        .collect();
+    println!();
+    if hits.is_empty() {
+        println!("{label} Music/{name}: not there");
+    }
+    let mut out = Vec::new();
+    for h in hits {
+        let info = match list_info(s, h, name).await {
+            Ok(i) => i,
+            Err(e) => {
+                println!("{label} Music/{name}: {e:#}");
+                continue;
+            }
+        };
+        println!(
+            "{label} Music/{name}: handle {:#x}, format {:#06x}, size {} B, modified {}",
+            h.0,
+            u16::from(info.format),
+            info.size,
+            ptp_date(&info.modified)
+        );
+        let read = || {
+            let s = Arc::clone(s);
+            let name = name.to_string();
+            async move {
+                let info = match list_info(&s, h, &name).await {
+                    Ok(i) => format!(
+                        "GetObjectInfo {} B, modified {}",
+                        i.size,
+                        ptp_date(&i.modified)
+                    ),
+                    Err(e) => {
+                        return TryRead {
+                            info: "-".to_string(),
+                            result: Err((0, format!("GetObjectInfo: {e:#}"))),
                         }
                     }
+                };
+                TryRead {
+                    info,
+                    result: read_object(&s, h, limit).await,
                 }
-            };
-            if let Some(b) = &bytes {
-                if let Some(sent) = list_bytes(form, stamp, TRACK_SECONDS) {
+            }
+        };
+        let settled = read_until_settled(read, READ_TRIES, pause).await;
+        for line in &settled.lines {
+            println!("  {line}");
+        }
+        match &settled.bytes {
+            Some(b) => {
+                println!(
+                    "  final bytes ({} B, {}):",
+                    b.len(),
+                    if settled.settled {
+                        "two reads in a row agree"
+                    } else {
+                        "NOT settled"
+                    }
+                );
+                print_bytes(b);
+                if let Some(sent) = sent {
                     println!(
-                        "  against what playlist-test sends: {}",
-                        describe_difference(&sent, b)
+                        "  against what the probe sent: {}",
+                        describe_difference(sent, b)
                     );
                 }
             }
-            let op = OperationCode::GetObjectReferences;
-            let refs = match checked(op, s.execute_with_receive(op, &[h.0]).await) {
-                Err(e) => Err(answer_of(&e).to_string()),
-                Ok(data) => match decode_u32_array(&data) {
-                    Err(e) => Err(format!("cannot decode: {e}")),
-                    Ok(handles) => {
-                        let mut named = Vec::new();
-                        for r in handles {
-                            let label = match tracks.iter().find(|t| t.handle == r) {
-                                Some(t) => format!("{folder}/{}", t.name),
-                                None => match s.get_object_info(ObjectHandle(r)).await {
-                                    Ok(o) => format!(
-                                        "{} (elsewhere: parent {:#x})",
-                                        o.filename, o.parent.0
-                                    ),
-                                    Err(e) => format!("(cannot be described: {e})"),
-                                },
-                            };
-                            named.push((r, label));
-                        }
-                        Ok(named)
-                    }
-                },
-            };
-            match &refs {
-                Ok(named) => {
-                    println!("  GetObjectReferences: {}", named.len());
-                    for (i, (r, label)) in named.iter().enumerate() {
-                        println!("    {}. handle {r:#x}  {label}", i + 1);
-                    }
-                }
-                Err(e) => println!("  GetObjectReferences: {e}"),
-            }
-            look.lists.push(LookList {
-                form,
-                size: info.size,
-                bytes,
-                refs,
-            });
+            None => println!("  no complete read in {READ_TRIES} tries"),
         }
+        let op = OperationCode::GetObjectReferences;
+        let refs = match checked(op, s.execute_with_receive(op, &[h.0]).await) {
+            Err(e) => Err(answer_of(&e).to_string()),
+            Ok(data) => match decode_u32_array(&data) {
+                Err(e) => Err(format!("cannot decode: {e}")),
+                Ok(handles) => {
+                    let mut named = Vec::new();
+                    for r in handles {
+                        let known = folders.iter().find_map(|f| {
+                            f.entries
+                                .iter()
+                                .find(|e| e.handle == r)
+                                .map(|e| format!("{}/{}", f.name, e.name))
+                        });
+                        let label = match known {
+                            Some(l) => l,
+                            None => match s.get_object_info(ObjectHandle(r)).await {
+                                Ok(o) => {
+                                    format!("{} (elsewhere: parent {:#x})", o.filename, o.parent.0)
+                                }
+                                Err(e) => format!("(cannot be described: {e})"),
+                            },
+                        };
+                        named.push((r, label));
+                    }
+                    Ok(named)
+                }
+            },
+        };
+        match &refs {
+            Ok(named) => {
+                println!("  GetObjectReferences: {}", named.len());
+                for (i, (r, l)) in named.iter().enumerate() {
+                    println!("    {}. handle {r:#x}  {l}", i + 1);
+                }
+            }
+            Err(e) => println!("  GetObjectReferences: {e}"),
+        }
+        out.push(LookList {
+            label: label.to_string(),
+            size: info.size,
+            bytes: settled.bytes,
+            settled: settled.settled,
+            refs,
+        });
+    }
+    out
+}
+
+/// The lists of the first run (`-pl`) and of round 2 (`-pl2`): label, name, bytes sent.
+fn lists_of(stamp: &str) -> Vec<(String, ProbeName, Option<Vec<u8>>)> {
+    let mut lists: Vec<(String, ProbeName, Option<Vec<u8>>)> = [Form::A, Form::B, Form::C, Form::D]
+        .into_iter()
+        .map(|f| {
+            (
+                format!("{f:?}"),
+                list_name(f, stamp),
+                Some(list_bytes(f, stamp, TRACK_SECONDS).unwrap_or_default()),
+            )
+        })
+        .collect();
+    lists.push((
+        "N".into(),
+        round2_list_name('N', stamp),
+        Some(list_n_bytes(stamp)),
+    ));
+    lists.push((
+        "R".into(),
+        round2_list_name('R', stamp),
+        Some(list_r_bytes(stamp, 2)),
+    ));
+    lists
+}
+
+async fn storage_and_music(s: &PtpSession) -> Result<(StorageId, ObjectInfo)> {
+    let sid = *s
+        .get_storage_ids()
+        .await?
+        .first()
+        .ok_or_else(|| anyhow!("the watch shows no storage"))?;
+    let music = folder_in(s, sid, None, "Music")
+        .await?
+        .ok_or_else(|| anyhow!("no Music/ folder on the watch"))?;
+    Ok((sid, music))
+}
+
+/// `--look`: read what is on the watch for `stamp` (first run and round 2), write nothing.
+/// Only objects named with this stamp's probe names are read (GetObject); other objects are
+/// only named.
+pub async fn look_on(
+    s: &Arc<PtpSession>,
+    stamp: &str,
+    timeout: Duration,
+    pause: Duration,
+) -> Result<Look> {
+    check_look_stamp(stamp)?;
+    let limit = timeout * 2 + Duration::from_secs(30);
+    let (sid, music) = storage_and_music(s).await?;
+    let mut nameless = Vec::new();
+    let in_music = children(s, sid, Some(music.handle), &mut nameless).await?;
+    let mut look = Look::default();
+    println!();
+    for folder in [folder_name(stamp), round2_folder(stamp)] {
+        if let Some(f) = look_folder(s, sid, &in_music, folder.as_str()).await? {
+            look.folders.push(f);
+        }
+    }
+    for (label, name, sent) in lists_of(stamp) {
+        let found = look_list(
+            s,
+            &in_music,
+            &label,
+            name.as_str(),
+            sent.as_deref(),
+            &look.folders,
+            limit,
+            pause,
+        )
+        .await;
+        look.lists.extend(found);
     }
     Ok(look)
 }
 
-/// `gmm-probe playlist-test --look <stamp>`.
-pub async fn look(opts: &Opts, stamp: &str) -> Result<()> {
-    check_look_stamp(stamp)?;
-    let (s, _info) = open_ptp(opts).await?;
-    let s = Arc::new(s);
-    let result = look_on(&s, stamp, opts.timeout).await;
-    if let Ok(s) = Arc::try_unwrap(s) {
-        let _ = s.close().await;
-    }
-    let look = result?;
+fn print_summary(stamp: &str, look: &Look) {
     println!();
     println!("summary for {stamp}:");
-    match &look.folder {
-        None => println!("  track folder: not there"),
-        Some(entries) => {
-            let pairs: Vec<(u32, &str)> = entries
-                .iter()
-                .map(|e| (e.handle, e.name.as_str()))
-                .collect();
-            let dups = duplicates(&pairs);
-            println!(
-                "  track folder: {} entries, {}",
-                entries.len(),
-                if dups.is_empty() {
-                    "no duplicates".to_string()
-                } else {
-                    dups.join("; ")
-                }
-            );
-        }
+    for f in &look.folders {
+        let pairs: Vec<(u32, &str)> = f
+            .entries
+            .iter()
+            .map(|e| (e.handle, e.name.as_str()))
+            .collect();
+        let dups = duplicates(&pairs);
+        println!(
+            "  {}/: {} entries, {}",
+            f.name,
+            f.entries.len(),
+            if dups.is_empty() {
+                "no duplicates".to_string()
+            } else {
+                dups.join("; ")
+            }
+        );
     }
     for l in &look.lists {
         println!(
-            "  {:?}: {} B per GetObjectInfo, {}, references {}",
-            l.form,
+            "  {}: {} B per GetObjectInfo, {}, references {}",
+            l.label,
             l.size,
-            match &l.bytes {
-                Some(b) => format!("read whole ({} B)", b.len()),
-                None => "NOT read whole".to_string(),
+            match (&l.bytes, l.settled) {
+                (Some(b), true) => format!("read {} B, settled", b.len()),
+                (Some(b), false) => format!("read {} B, NOT settled", b.len()),
+                (None, _) => "NOT read whole".to_string(),
             },
             match &l.refs {
                 Ok(r) => r.len().to_string(),
@@ -1146,8 +1346,310 @@ pub async fn look(opts: &Opts, stamp: &str) -> Result<()> {
             }
         );
     }
+}
+
+/// `gmm-probe playlist-test --look <stamp>`.
+pub async fn look(opts: &Opts, stamp: &str) -> Result<()> {
+    check_look_stamp(stamp)?;
+    let (s, _info) = open_ptp(opts).await?;
+    let s = Arc::new(s);
+    let result = look_on(&s, stamp, opts.timeout, READ_PAUSE).await;
+    if let Ok(s) = Arc::try_unwrap(s) {
+        let _ = s.close().await;
+    }
+    let look = result?;
+    print_summary(stamp, &look);
     println!();
     println!("nothing was written. Remove the test files with `gmm-probe delete-test --all-probe-files`.");
+    Ok(())
+}
+
+/// Make round 2's five tracks with ffmpeg in `dir`. The local files have plain names; the
+/// real names are given only on the watch.
+pub fn make_round2_tracks(dir: &Path, stamp: &str) -> Result<[PathBuf; 5]> {
+    let album = format!("gmm-probe {stamp} pl2");
+    let tracks = round2_tracks();
+    let make = |i: usize| -> Result<PathBuf> {
+        audio::generate(
+            dir,
+            &format!("r2-{}.mp3", i + 1),
+            Kind::Mp3,
+            TRACK_SECONDS,
+            128,
+            &Tags {
+                title: tracks[i].1,
+                album: &album,
+                genre: None,
+                track: Some(i as u32 + 1),
+            },
+        )
+    };
+    Ok([make(0)?, make(1)?, make(2)?, make(3)?, make(4)?])
+}
+
+/// What round 2 did and what the read-back found.
+#[derive(Debug, Default)]
+pub struct Round2 {
+    pub steps: Outcome,
+    pub look: Look,
+}
+
+/// Round 2 after opening the session. Fails only before the first write.
+pub async fn round2_on(
+    s: &Arc<PtpSession>,
+    stamp: &str,
+    tracks: &[PathBuf; 5],
+    timeout: Duration,
+    pause: Duration,
+) -> Result<Round2> {
+    check_look_stamp(stamp)?;
+    let limit = timeout * 2 + Duration::from_secs(30);
+    let (sid, music) = storage_and_music(s).await?;
+    let folder = round2_folder(stamp);
+    let n_name = round2_list_name('N', stamp);
+    let r_name = round2_list_name('R', stamp);
+    let names = [folder.as_str(), n_name.as_str(), r_name.as_str()];
+    let mut nameless = Vec::new();
+    let in_music = children(s, sid, Some(music.handle), &mut nameless).await?;
+    if let Some(taken) = in_music
+        .iter()
+        .find(|o| names.contains(&o.filename.as_str()))
+    {
+        return Err(refuse(format!(
+            "Music/{} already exists; the probe never sends to a used name",
+            taken.filename
+        )));
+    }
+    let track_bytes: Vec<Vec<u8>> = tracks
+        .iter()
+        .map(std::fs::read)
+        .collect::<std::io::Result<_>>()?;
+    let mut r2 = Round2::default();
+    let out = &mut r2.steps;
+
+    println!();
+    println!("round 2, writing, stamp {stamp}:");
+    let folder_path = format!("Music/{folder}");
+    let (folder_handle, _) = send(
+        s,
+        out,
+        sid,
+        music.handle,
+        &folder_path,
+        FORMAT_ASSOCIATION,
+        &[],
+        false,
+        limit,
+    )
+    .await;
+    for (i, (file, _)) in round2_tracks().iter().enumerate() {
+        let path = format!("{folder_path}/{file}");
+        let Some(parent) = folder_handle else {
+            skip(out, format!("send {path}"), "the folder was not made");
+            continue;
+        };
+        send(
+            s,
+            out,
+            sid,
+            parent,
+            &path,
+            FORMAT_MP3,
+            &track_bytes[i],
+            true,
+            limit,
+        )
+        .await;
+    }
+    let n = list_n_bytes(stamp);
+    println!("  list N content: {}", escaped_lines(&n).concat());
+    let n_path = format!("Music/{n_name}");
+    send(
+        s,
+        out,
+        sid,
+        music.handle,
+        &n_path,
+        FORMAT_M3U_PLAYLIST,
+        &n,
+        true,
+        limit,
+    )
+    .await;
+
+    // R: send, read back, delete, check it is gone, send again with the other order.
+    let r1 = list_r_bytes(stamp, 1);
+    let r2_bytes = list_r_bytes(stamp, 2);
+    let r_path = format!("Music/{r_name}");
+    println!(
+        "  list R version 1 content: {}",
+        escaped_lines(&r1).concat()
+    );
+    let (r_handle, r_ok) = send(
+        s,
+        out,
+        sid,
+        music.handle,
+        &r_path,
+        FORMAT_M3U_PLAYLIST,
+        &r1,
+        true,
+        limit,
+    )
+    .await;
+    let what2 = format!("SendObjectInfo {r_path} again (version 2)");
+    match r_handle {
+        None => skip(out, what2, "version 1 was not made"),
+        Some(h) => {
+            if r_ok {
+                println!();
+                println!("R version 1 as the watch has it now:");
+                let mut nameless = Vec::new();
+                let now = children(s, sid, Some(music.handle), &mut nameless)
+                    .await
+                    .unwrap_or_default();
+                let folders: Vec<LookFolder> = Vec::new();
+                look_list(
+                    s,
+                    &now,
+                    "R1",
+                    r_name.as_str(),
+                    Some(&r1),
+                    &folders,
+                    limit,
+                    pause,
+                )
+                .await;
+            }
+            let deleted = match list_info(s, h, r_name.as_str()).await {
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    skip(
+                        out,
+                        format!("DeleteObject {r_path} (handle {:#x})", h.0),
+                        &msg,
+                    );
+                    false
+                }
+                Ok(_) => attempt(
+                    out,
+                    format!("DeleteObject {r_path} (handle {:#x})", h.0),
+                    limit,
+                    s.delete_object(h),
+                )
+                .await
+                .is_some(),
+            };
+            let mut nameless = Vec::new();
+            let still = match children(s, sid, Some(music.handle), &mut nameless).await {
+                Ok(list) => list.iter().any(|o| o.filename == r_name.as_str()),
+                Err(e) => {
+                    println!("  listing Music/ after the delete failed: {e:#}");
+                    true
+                }
+            };
+            println!(
+                "  Music/ after DeleteObject: {r_name} {}",
+                if still {
+                    "STILL LISTED"
+                } else {
+                    "gone from the listing"
+                }
+            );
+            if !deleted || still {
+                skip(
+                    out,
+                    what2,
+                    "R is not gone; sending a name that is on the watch can burn it (research check 9)",
+                );
+            } else {
+                println!(
+                    "  list R version 2 content: {}",
+                    escaped_lines(&r2_bytes).concat()
+                );
+                send(
+                    s,
+                    out,
+                    sid,
+                    music.handle,
+                    &r_path,
+                    FORMAT_M3U_PLAYLIST,
+                    &r2_bytes,
+                    true,
+                    limit,
+                )
+                .await;
+            }
+        }
+    }
+
+    println!();
+    println!("round 2, reading back:");
+    let mut nameless = Vec::new();
+    let in_music = children(s, sid, Some(music.handle), &mut nameless)
+        .await
+        .unwrap_or_else(|e| {
+            println!("  listing Music/ failed: {e:#}");
+            Vec::new()
+        });
+    if let Some(f) = look_folder(s, sid, &in_music, folder.as_str())
+        .await
+        .unwrap_or_else(|e| {
+            println!("  listing {folder}/ failed: {e:#}");
+            None
+        })
+    {
+        r2.look.folders.push(f);
+    }
+    for (label, name, sent) in [("N", &n_name, &n), ("R", &r_name, &r2_bytes)] {
+        let found = look_list(
+            s,
+            &in_music,
+            label,
+            name.as_str(),
+            Some(sent),
+            &r2.look.folders,
+            limit,
+            pause,
+        )
+        .await;
+        r2.look.lists.extend(found);
+    }
+    let refused: Vec<&StepRecord> = r2
+        .steps
+        .steps
+        .iter()
+        .filter(|s| s.answer != Answer::Ok)
+        .collect();
+    println!();
+    println!("steps not answered OK: {}", refused.len());
+    for st in refused {
+        println!("  {} -> {}", st.what, st.answer);
+    }
+    Ok(r2)
+}
+
+/// `gmm-probe playlist-test --round2`.
+pub async fn round2(opts: &Opts) -> Result<()> {
+    let stamp = stamp_now();
+    let tmp = tempfile::tempdir()?;
+    let tracks = timed("generate five 5 s MP3s with ffmpeg", || {
+        make_round2_tracks(tmp.path(), &stamp)
+    })?;
+    let (s, _info) = open_ptp(opts).await?;
+    let s = Arc::new(s);
+    let result = round2_on(&s, &stamp, &tracks, opts.timeout, READ_PAUSE).await;
+    if let Ok(s) = Arc::try_unwrap(s) {
+        let _ = s.close().await;
+    }
+    let r2 = result?;
+    print_summary(&stamp, &r2.look);
+    println!();
+    println!("next: unplug, let the watch index, look at the playlist menu for");
+    println!("      gmm-probe-{stamp}-pl2-N and -R: which tracks show, in which order, and what");
+    println!("      happens at the missing entry. Plug in again, then");
+    println!("      `gmm-probe playlist-test --look {stamp}`, and finally");
+    println!("      `gmm-probe delete-test --all-probe-files`.");
     Ok(())
 }
 
@@ -1494,24 +1996,26 @@ mod tests {
             .map(|e| e.unwrap().path())
             .collect();
 
-        let look = look_on(&s, STAMP, timeout).await.unwrap();
+        let look = look_on(&s, STAMP, timeout, Duration::ZERO).await.unwrap();
 
-        let folder = look.folder.expect("the track folder is listed");
+        assert_eq!(look.folders.len(), 1, "only the first run's folder");
+        let folder = &look.folders[0].entries;
         let mut names: Vec<&str> = folder.iter().map(|e| e.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["one.mp3", "three.mp3", "two.mp3"]);
         let entries: Vec<(u32, &str)> =
             folder.iter().map(|e| (e.handle, e.name.as_str())).collect();
         assert_eq!(duplicates(&entries), Vec::<String>::new());
-        let forms: Vec<Form> = look.lists.iter().map(|l| l.form).collect();
-        assert_eq!(forms, all);
-        for l in &look.lists {
-            let want = list_bytes(l.form, STAMP, TRACK_SECONDS).unwrap_or_default();
-            assert_eq!(l.bytes.as_deref(), Some(want.as_slice()), "{:?}", l.form);
-            assert_eq!(l.size, want.len() as u64, "{:?}", l.form);
+        let labels: Vec<&str> = look.lists.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(labels, ["A", "B", "C", "D"]);
+        for (l, form) in look.lists.iter().zip(all) {
+            let want = list_bytes(form, STAMP, TRACK_SECONDS).unwrap_or_default();
+            assert_eq!(l.bytes.as_deref(), Some(want.as_slice()), "{form:?}");
+            assert!(l.settled, "{form:?}");
+            assert_eq!(l.size, want.len() as u64, "{form:?}");
             // The virtual device has no references.
             let refs = l.refs.as_ref().unwrap_err();
-            assert!(refs.contains("0x2005"), "{:?}: {refs}", l.form);
+            assert!(refs.contains("0x2005"), "{form:?}: {refs}");
         }
         let after: Vec<_> = std::fs::read_dir(&music)
             .unwrap()
@@ -1536,5 +2040,221 @@ mod tests {
             "{err}"
         );
         assert!(!vw.exists(), "the virtual watch must not even be opened");
+    }
+
+    #[test]
+    fn round2_track_names_carry_the_hard_cases_and_one_is_120_characters() {
+        let names: Vec<&str> = round2_tracks().iter().map(|t| t.0).collect();
+        assert_eq!(
+            names,
+            [
+                "01 With Space.mp3",
+                "02 Rock & Roll (Live), Pt. 1.mp3",
+                "03 It's #1.mp3",
+                "04 Mot\u{f6}rhead \u{c7}a va.mp3",
+                "05 A Very Long Track Name With Filler Words To See How The Watch Copes With Long File Names In Its Playlists Too, Ok.mp3",
+            ]
+        );
+        assert_eq!(names[4].chars().count(), 120);
+        let titles: Vec<&str> = round2_tracks().iter().map(|t| t.1).collect();
+        assert_eq!(
+            titles,
+            ["R2 one", "R2 two", "R2 three", "R2 four", "R2 five"]
+        );
+    }
+
+    #[test]
+    fn round2_names_are_probe_names() {
+        assert_eq!(
+            round2_folder(STAMP).as_str(),
+            "gmm-probe-20261213-220000-pl2"
+        );
+        assert_eq!(
+            round2_list_name('N', STAMP).as_str(),
+            "gmm-probe-20261213-220000-pl2-N.m3u8"
+        );
+        assert_eq!(
+            round2_list_name('R', STAMP).as_str(),
+            "gmm-probe-20261213-220000-pl2-R.m3u8"
+        );
+    }
+
+    #[test]
+    fn list_n_is_form_a_with_the_missing_entry_third_and_utf8_names() {
+        let want = "Music/gmm-probe-20261213-220000-pl2/01 With Space.mp3\n\
+                    Music/gmm-probe-20261213-220000-pl2/02 Rock & Roll (Live), Pt. 1.mp3\n\
+                    Music/gmm-probe-20261213-220000-pl2/99 Not There.mp3\n\
+                    Music/gmm-probe-20261213-220000-pl2/03 It's #1.mp3\n\
+                    Music/gmm-probe-20261213-220000-pl2/04 Mot\u{f6}rhead \u{c7}a va.mp3\n\
+                    Music/gmm-probe-20261213-220000-pl2/05 A Very Long Track Name With Filler Words To See How The Watch Copes With Long File Names In Its Playlists Too, Ok.mp3\n";
+        let got = list_n_bytes(STAMP);
+        assert_eq!(String::from_utf8(got.clone()).unwrap(), want);
+        // The non-ASCII name as UTF-8 bytes, no byte-order mark.
+        let four: &[u8] = b"04 Mot\xc3\xb6rhead \xc3\x87a va.mp3\n";
+        assert!(got.windows(four.len()).any(|w| w == four));
+        assert!(!got.starts_with(&[0xEF, 0xBB, 0xBF]));
+    }
+
+    #[test]
+    fn list_r_has_two_versions_in_opposite_order() {
+        assert_eq!(
+            list_r_bytes(STAMP, 1),
+            b"Music/gmm-probe-20261213-220000-pl2/01 With Space.mp3\n\
+              Music/gmm-probe-20261213-220000-pl2/02 Rock & Roll (Live), Pt. 1.mp3\n"
+        );
+        assert_eq!(
+            list_r_bytes(STAMP, 2),
+            b"Music/gmm-probe-20261213-220000-pl2/02 Rock & Roll (Live), Pt. 1.mp3\n\
+              Music/gmm-probe-20261213-220000-pl2/01 With Space.mp3\n"
+        );
+    }
+
+    fn scripted(
+        reads: Vec<std::result::Result<&'static [u8], (usize, &'static str)>>,
+    ) -> impl FnMut() -> std::future::Ready<TryRead> {
+        let mut reads = std::collections::VecDeque::from(reads);
+        move || {
+            let r = reads.pop_front().expect("read more often than scripted");
+            std::future::ready(TryRead {
+                info: "info".to_string(),
+                result: r.map(|b| b.to_vec()).map_err(|(n, e)| (n, e.to_string())),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_stops_when_two_reads_in_a_row_agree() {
+        let got = read_until_settled(
+            scripted(vec![
+                Err((5, "Incomplete data container")),
+                Ok(b"aaa"),
+                Ok(b"bb"),
+                Ok(b"bb"),
+                Ok(b"cc"),
+            ]),
+            5,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(
+            got,
+            Settled {
+                lines: vec![
+                    "try 1: stopped after 5 B: Incomplete data container; info".to_string(),
+                    "try 2: 3 B, first complete read; info".to_string(),
+                    "try 3: 2 B, different from the try before; info".to_string(),
+                    "try 4: 2 B, same as the try before; info".to_string(),
+                ],
+                bytes: Some(b"bb".to_vec()),
+                settled: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn reading_gives_up_after_the_last_try() {
+        let got = read_until_settled(
+            scripted(vec![Ok(b"a"), Ok(b"b"), Err((1, "x")), Ok(b"b")]),
+            4,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(got.lines.len(), 4);
+        assert_eq!(
+            got.lines[3],
+            "try 4: 1 B, same as the last complete read, but not the try before; info"
+        );
+        assert_eq!(got.bytes, Some(b"b".to_vec()));
+        assert!(!got.settled);
+        let none = read_until_settled(scripted(vec![Err((0, "x"))]), 1, Duration::ZERO).await;
+        assert_eq!(none.bytes, None);
+        assert!(!none.settled);
+    }
+
+    #[tokio::test]
+    async fn round2_writes_real_names_replaces_r_and_look_and_delete_handle_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = virtual_session(dir.path()).await;
+        let audio = tempfile::tempdir().unwrap();
+        let tracks = make_round2_tracks(audio.path(), STAMP).unwrap();
+        let timeout = Duration::from_secs(10);
+
+        let r2 = round2_on(&s, STAMP, &tracks, timeout, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let music = dir.path().join("Music");
+        let folder = music.join("gmm-probe-20261213-220000-pl2");
+        for (file, _) in round2_tracks() {
+            let bytes = std::fs::read(folder.join(file)).unwrap();
+            assert!(bytes.starts_with(b"ID3"), "{file:?}");
+        }
+        assert_eq!(
+            std::fs::read(music.join("gmm-probe-20261213-220000-pl2-N.m3u8")).unwrap(),
+            list_n_bytes(STAMP)
+        );
+        // R was deleted and sent again: version 2 is what is there.
+        assert_eq!(
+            std::fs::read(music.join("gmm-probe-20261213-220000-pl2-R.m3u8")).unwrap(),
+            list_r_bytes(STAMP, 2)
+        );
+        assert_eq!(r2.steps.answer("DeleteObject"), Some(&Answer::Ok));
+        assert_eq!(
+            r2.steps
+                .answer("SendObjectInfo Music/gmm-probe-20261213-220000-pl2-R.m3u8 again"),
+            None,
+            "the second send is a plain SendObjectInfo step"
+        );
+        let r_sends = r2
+            .steps
+            .steps
+            .iter()
+            .filter(|st| {
+                st.what
+                    .starts_with("SendObjectInfo Music/gmm-probe-20261213-220000-pl2-R.m3u8")
+            })
+            .count();
+        assert_eq!(r_sends, 2);
+        let mut names: Vec<&str> = r2.look.folders[0]
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        names.sort();
+        let mut want: Vec<&str> = round2_tracks().iter().map(|t| t.0).collect();
+        want.sort();
+        assert_eq!(names, want);
+        let labels: Vec<&str> = r2.look.lists.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(labels, ["N", "R"]);
+        assert_eq!(r2.look.lists[0].bytes, Some(list_n_bytes(STAMP)));
+        assert_eq!(r2.look.lists[1].bytes, Some(list_r_bytes(STAMP, 2)));
+
+        // --look on a round-2 stamp finds the -pl2 folder and N and R, and nothing of round 1.
+        let look = look_on(&s, STAMP, timeout, Duration::ZERO).await.unwrap();
+        let folders: Vec<&str> = look.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(folders, ["gmm-probe-20261213-220000-pl2"]);
+        let labels: Vec<&str> = look.lists.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(labels, ["N", "R"]);
+
+        // The same stamp again is refused before anything is written.
+        let again = round2_on(&s, STAMP, &tracks, timeout, Duration::ZERO).await;
+        assert!(again
+            .unwrap_err()
+            .downcast_ref::<crate::transfer::GuardRefusal>()
+            .is_some());
+
+        // delete-test --all-probe-files removes all of it.
+        let opts = Opts {
+            timeout,
+            virtual_dir: Some(dir.path().into()),
+            use_prop_list: true,
+        };
+        crate::writes::delete_test(&opts, &[], true).await.unwrap();
+        let left: Vec<String> = std::fs::read_dir(&music)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("gmm-probe-"))
+            .collect();
+        assert_eq!(left, Vec::<String>::new());
     }
 }
