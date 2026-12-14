@@ -159,6 +159,18 @@ async fn an_album_opens_to_its_tracks_and_closes_again() {
 }
 
 /// Waits until the library list holds a row with `text`.
+/// Waits until no row is picked. After a copy the page lets go of the
+/// copied picks at once, but draws the list again only once it has read the
+/// watch again, a moment after the result shows.
+async fn wait_until_no_pick_is_left(ui: &Ui) {
+    ui.wait_until(
+        "no row is picked any more",
+        "document.querySelectorAll('#list [aria-pressed=\"true\"]').length === 0",
+        FIVE_SECONDS,
+    )
+    .await;
+}
+
 async fn wait_listed(ui: &Ui, text: &str) {
     ui.wait_until(
         &format!("the list shows {text:?}"),
@@ -568,10 +580,7 @@ async fn a_copy_shows_its_steps_then_the_result_and_the_items_show_as_on_the_wat
     .await;
     ui.wait_for_text("#watch", "Rain Song").await;
     ui.wait_for_text("#watch", "Fixture Book").await;
-    let pressed: Vec<String> = ui
-        .eval("[...document.querySelectorAll('#list [aria-pressed=\"true\"]')].map(b => b.dataset.id)")
-        .await;
-    assert!(pressed.is_empty(), "still picked: {pressed:?}");
+    wait_until_no_pick_is_left(&ui).await;
     ui.click_button("#tray", "Close").await;
     ui.wait_for_text("#tray", "Nothing picked yet.").await;
     ui.close().await;
@@ -1949,10 +1958,7 @@ async fn a_picked_playlist_whose_tracks_came_with_another_is_let_go_after_the_co
         FIVE_SECONDS,
     )
     .await;
-    let pressed: Vec<String> = ui
-        .eval("[...document.querySelectorAll('#list [aria-pressed=\"true\"]')].map(b => b.dataset.id)")
-        .await;
-    assert!(pressed.is_empty(), "still picked: {pressed:?}");
+    wait_until_no_pick_is_left(&ui).await;
     ui.close().await;
 }
 
