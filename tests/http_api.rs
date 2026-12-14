@@ -59,8 +59,8 @@ async fn the_pages_stylesheet_and_script_are_served_with_their_content_types() {
     let (css_status, css_type, css) = get(&app, "/style.css").await;
     let (js_status, js_type, js) = get(&app, "/app.js").await;
 
-    assert!(page.contains(r#"href="/style.css""#), "{page}");
-    assert!(page.contains(r#"src="/app.js""#), "{page}");
+    assert!(page.contains(r#"href="/style.css?v="#), "{page}");
+    assert!(page.contains(r#"src="/app.js?v="#), "{page}");
     assert_eq!(css_status, StatusCode::OK);
     assert!(css_type.unwrap().starts_with("text/css"));
     assert!(css.contains("--accent"), "{css}");

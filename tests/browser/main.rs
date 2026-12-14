@@ -1948,3 +1948,84 @@ async fn a_playlist_whose_list_is_not_on_the_watch_has_no_mark_however_many_trac
     assert_eq!(mark_of(&ui, "Half There").await, "");
     ui.close().await;
 }
+
+// ---------- a page older than the app ----------
+
+/// Counts the page's status calls in `window.__polls` from now on (until
+/// the page is loaded again).
+async fn count_status_polls(ui: &Ui) {
+    let _: bool = ui
+        .eval(
+            "(() => { window.__polls = 0; const f = window.fetch;
+               window.fetch = (...a) => { if (String(a[0]).includes('/api/status')) window.__polls++; return f(...a); };
+               return true; })()",
+        )
+        .await;
+}
+
+async fn set_mark(ui: &Ui) {
+    let _: bool = ui.eval("(window.__mark = true)").await;
+}
+
+const UPDATED: &str = "The app was updated.";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_nothing_ticked_a_page_older_than_the_app_reloads_itself_once() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "First Light").await;
+    set_mark(&ui).await;
+
+    ui.pretend_the_app_was_updated();
+
+    ui.wait_until(
+        "the page reloaded itself",
+        "window.__mark === undefined",
+        Duration::from_secs(10),
+    )
+    .await;
+    // Still not the app's build after one reload: the notice, never a second reload.
+    ui.wait_for_text("#libnotes", UPDATED).await;
+    set_mark(&ui).await;
+    count_status_polls(&ui).await;
+    ui.wait_until(
+        "three more status polls",
+        "window.__polls >= 3",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(ui.eval::<bool>("window.__mark === true").await);
+    let notice = ui.text("#libnotes").await;
+    assert!(
+        notice.contains("This page is still the old one. Reloading clears what is ticked."),
+        "{notice}"
+    );
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_something_ticked_a_page_older_than_the_app_says_so_and_reloads_on_reload() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.wait_for_text("#tray", "1 picked").await;
+    set_mark(&ui).await;
+
+    ui.pretend_the_app_was_updated();
+
+    ui.wait_for_text("#libnotes", UPDATED).await;
+    assert!(ui.eval::<bool>("window.__mark === true").await);
+    let pressed: Vec<String> = ui
+        .eval("[...document.querySelectorAll('#list [aria-pressed=\"true\"]')].map(b => b.dataset.id)")
+        .await;
+    assert_eq!(pressed, ["music:rain.mp3"]);
+    // By its selector: the click reloads the page, so nothing may run on
+    // the page after it.
+    ui.click(r#"#libnotes [data-act="reload"]"#).await;
+    ui.wait_until(
+        "the page reloaded",
+        "window.__mark === undefined",
+        Duration::from_secs(10),
+    )
+    .await;
+    ui.close().await;
+}

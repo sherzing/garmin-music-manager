@@ -2,6 +2,33 @@
 // network beyond this app. Words come from docs/product/glossary.md.
 'use strict';
 
+// ---------- the build of this page ----------
+// The app names the page's files with the build they belong to
+// (`/app.js?v=<build>`) and gives its own build in the status. A page whose
+// build differs is older than the app: with nothing ticked it reloads
+// itself, once per build; else it says so and offers Reload.
+const SCRIPT_BUILD = new URL(document.currentScript.src).searchParams.get('v');
+const RELOADED_KEY = 'gmm-reloaded-for';
+
+/** The build this tab last reloaded for; `undefined` when the session
+ * storage cannot be used, which counts as reloaded already. */
+function reloadedFor() {
+  try { return sessionStorage.getItem(RELOADED_KEY); } catch (_) { return undefined; }
+}
+
+/** Remembers that this tab reloads for `build`; false when it cannot. */
+function rememberReload(build) {
+  try { sessionStorage.setItem(RELOADED_KEY, build); return true; } catch (_) { return false; }
+}
+
+/** Whether to reload for the app's newer `build` without asking: nothing
+ * ticked, and not reloaded for it before. */
+function reloadsByItself(build) {
+  if (S.picks.size) return false;
+  const done = reloadedFor();
+  return done !== undefined && done !== build && rememberReload(build);
+}
+
 // ---------- talking to the app ----------
 // One function per call. Every change is a POST with a JSON body: the app
 // refuses anything else (the guard against other web pages).
@@ -48,6 +75,7 @@ const api = {
 // ---------- state ----------
 const S = {
   status: null,     // the last /api/status
+  newBuild: null,   // the app's build when it is not this page's
   watchFiles: null, // the last /api/watch/files
   filters: {q: '', kind: 'all', place: 'everything', listening: 'any'},
   units: [],        // the pick units the last listing gave
@@ -728,6 +756,10 @@ const allFolders = st => ['music', 'podcasts', 'audiobooks', 'playlists'].flatMa
 function renderLibNotes() {
   const st = S.status;
   let html = '';
+  if (S.newBuild) {
+    html += `<div class="problem"><p class="msg warn"><strong>The app was updated.</strong> This page is still the old one. Reloading clears what is ticked.</p>
+      <button class="btn" data-act="reload">Reload</button></div>`;
+  }
   if (!st.config.found && st.config.note) {
     const [first, ...rest] = st.config.note.split('. ');
     html += `<div class="problem"><p class="msg"><strong>${esc(first)}.</strong> ${esc(rest.join('. '))}</p></div>`;
@@ -774,6 +806,12 @@ async function refreshWatchFiles() {
 }
 
 async function onStatus(status) {
+  // A script with no build counts as older than any app that names one.
+  S.newBuild = status.build && status.build !== SCRIPT_BUILD ? status.build : null;
+  if (S.newBuild && reloadsByItself(S.newBuild)) {
+    location.reload();
+    return;
+  }
   S.status = status;
   renderLibNotes();
   let relist = false;
@@ -876,6 +914,10 @@ const actions = {
   'retry-watch': b => api.retryWatch(b.dataset.path),
   'wake-watch': b => api.wakeWatch(b.dataset.path),
   rescan: () => api.rescan(),
+  reload() {
+    rememberReload(S.newBuild);
+    location.reload();
+  },
   async expand(b) {
     const id = b.dataset.id, unit = S.units.find(u => u.id === id);
     if (!unit) return;

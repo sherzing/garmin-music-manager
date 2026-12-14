@@ -24,6 +24,7 @@ Words as in `docs/product/glossary.md`. Facts about the watch: `research.md` in 
 - **PV4** A playlist with more than 200 tracks gets a warning line, on its row and in the copy plan. It can still be copied.
 - **PV5** While the watch stays plugged in after a list was written, it lists each track of the list twice. The app counts and shows such a file once.
 - **PV6** A file on the watch that is a track of a playlist in the library is not shown as "not in the library", also when its file lies outside the music folders (D-77).
+- **PV7** A page that is older than the app behind it (left open across an update, or kept by the browser) reloads itself once when nothing is ticked. With something ticked it says "The app was updated" and offers Reload; the ticks stay until then. It never reloads twice for the same build (D-78).
 
 ### Copy
 

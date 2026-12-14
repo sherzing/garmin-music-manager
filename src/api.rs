@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -27,9 +27,57 @@ const UI_PAGE: &str = include_str!("../ui/index.html");
 const UI_STYLE: &str = include_str!("../ui/style.css");
 const UI_SCRIPT: &str = include_str!("../ui/app.js");
 
-/// One embedded UI file with its content type.
+/// The build of the page: FNV-1a 64-bit over the three page files, a zero
+/// byte between them, as 16 lower-case hex characters. A page whose script
+/// names another build is older than the app.
+static BUILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{:016x}",
+        fnv1a64(&[
+            UI_PAGE.as_bytes(),
+            UI_STYLE.as_bytes(),
+            UI_SCRIPT.as_bytes()
+        ])
+    )
+});
+
+/// FNV-1a, 64 bits, over `parts` with a zero byte between them.
+fn fnv1a64(parts: &[&[u8]]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for (i, part) in parts.iter().enumerate() {
+        let separator: &[u8] = if i == 0 { &[] } else { &[0] };
+        for &byte in separator.iter().chain(part.iter()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
+
+/// `index.html` with the addresses of the style and the script naming the
+/// build, so a browser that kept an older one fetches them anew.
+static STAMPED_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let stamp = |page: String, address: &str| {
+        let plain = format!("\"{address}\"");
+        assert!(page.contains(&plain), "index.html names {address}");
+        page.replace(&plain, &format!("\"{address}?v={}\"", *BUILD))
+    };
+    stamp(stamp(UI_PAGE.to_string(), "/style.css"), "/app.js")
+});
+
+/// One embedded UI file with its content type. The browser checks it again
+/// each time (`no-cache`), so a page it kept is not older than the app.
 fn ui_file(content_type: &'static str, body: &'static str) -> Response {
-    ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 pub(crate) struct AppState {
@@ -43,7 +91,10 @@ pub(crate) struct AppState {
 
 pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
     Router::new()
-        .route("/", get(|| async { Html(UI_PAGE) }))
+        .route(
+            "/",
+            get(|| async { ui_file("text/html; charset=utf-8", STAMPED_PAGE.as_str()) }),
+        )
         .route(
             "/style.css",
             get(|| async { ui_file("text/css; charset=utf-8", UI_STYLE) }),
@@ -70,6 +121,8 @@ pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
 #[derive(Serialize)]
 struct Status {
     version: &'static str,
+    /// The build of the page this app serves.
+    build: &'static str,
     config: ConfigStatus,
     library: LibraryStatus,
     scan: ScanStatus,
@@ -139,6 +192,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
     let progress = state.scanner.progress();
     Json(Status {
         version: env!("CARGO_PKG_VERSION"),
+        build: BUILD.as_str(),
         config: ConfigStatus {
             path: state.config.path.clone(),
             found: state.config.found,

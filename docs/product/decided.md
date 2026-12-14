@@ -2,6 +2,7 @@
 
 _Every decision, newest first. Format: `D-<n> <date> [me|data:src|assumed|inferred] <decision> — <why> (bead <id>)`_
 
+- D-78 2026-12-14 [assumed] A page that is older than the app behind it reloads itself once when nothing is ticked; with something ticked it says "The app was updated" and offers Reload, and it never reloads twice for the same build — I tried slice 02 in a tab opened before the update and saw no Playlists kind and no playlist rows, although the app was the new one (bead garmin-music-manager-qk8.8)
 - D-77 2026-12-14 [assumed] A file on the watch that matches a track of a playlist in the library counts as in the library, also when the track's file lies outside the music folders — the app copied it for that playlist, and the label "not in the library" on it made a search look as if it found only loose files (bead garmin-music-manager-qk8.9)
 - D-76 2026-12-13 [assumed] The intent for slice 02 as drafted in `docs/sdlc/02-playlists/intent.md` is taken as accepted — it is built from my own round-1 answers; round 2, Q15, was put to me and not answered yet (epic garmin-music-manager-qk8)
 - D-75 2026-12-13 [assumed] A playlist with more than 200 tracks gets a warning and can still be copied — public reports of watches freezing at 250 to 300 entries; this watch's limit is not known (round 2, Q14, not answered yet; epic garmin-music-manager-qk8)

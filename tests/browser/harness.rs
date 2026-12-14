@@ -144,6 +144,8 @@ pub struct Ui {
     browser: Browser,
     browser_events: tokio::task::JoinHandle<()>,
     server: tokio::task::JoinHandle<()>,
+    /// Once set, the status names another build than the page's.
+    updated: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Given back last, once the browser is gone.
     _slot: Slot,
 }
@@ -227,7 +229,11 @@ impl Ui {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let router = app.router();
+        let updated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let router = app.router().layer(axum::middleware::from_fn_with_state(
+            updated.clone(),
+            another_build_once_updated,
+        ));
         let store = app.store();
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
@@ -281,6 +287,7 @@ impl Ui {
             browser,
             browser_events,
             server,
+            updated,
             _slot: slot,
         }
     }
@@ -447,6 +454,14 @@ impl Ui {
         self.page.execute(up.build().unwrap()).await.unwrap();
     }
 
+    /// From now on the status names another build than the page's, as if
+    /// the app had been replaced by a newer one while the page was open.
+    /// Everything else passes through untouched.
+    pub fn pretend_the_app_was_updated(&self) {
+        self.updated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Stops the app's HTTP server, as if the program had ended; the page
     /// stays open.
     pub fn stop_app(&self) {
@@ -490,4 +505,29 @@ impl Ui {
 /// `text` as a JavaScript string literal.
 pub fn js_string(text: &str) -> String {
     serde_json::to_string(text).unwrap()
+}
+
+/// The build the status names once the app is pretended to be updated.
+pub const ANOTHER_BUILD: &str = "0123456789abcdef";
+
+/// Passes every request through; once `updated` is set, swaps the `build`
+/// in the answer of GET /api/status for [`ANOTHER_BUILD`].
+async fn another_build_once_updated(
+    axum::extract::State(updated): axum::extract::State<
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    >,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_status = request.uri().path() == "/api/status";
+    let response = next.run(request).await;
+    if !is_status || !updated.load(std::sync::atomic::Ordering::SeqCst) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let mut status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    status["build"] = ANOTHER_BUILD.into();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from(status.to_string()))
 }
