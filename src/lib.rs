@@ -29,7 +29,7 @@ use crate::store::Store;
 use crate::watch::keeper::Keeper;
 use crate::watch::{Watch, WatchTiming};
 
-pub use crate::log::Log;
+pub use crate::log::{Log, stderr_line};
 
 /// The folders of this computer the app uses outside the library.
 #[derive(Clone, Debug)]
@@ -164,7 +164,9 @@ impl App {
         let cleaning = store.clone();
         let on_open = Box::new(move |session: &mut dyn crate::watch::Session| {
             if let Err(error) = copy::clean_up(session, &cleaning, &crate::watch::Stop::new()) {
-                eprintln!("gmm: cannot remove the part of a file an unplug left: {error}");
+                crate::log::stderr_line(&format!(
+                    "gmm: cannot remove the part of a file an unplug left: {error}"
+                ));
             }
         });
         let keeper = Keeper::start(Box::new(watch), timing, on_open, log.clone());
@@ -182,6 +184,7 @@ impl App {
                 copier: Default::default(),
                 tools,
                 log,
+                resume_within: timing.resume_within,
             }),
             guard,
             listen,

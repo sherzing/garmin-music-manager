@@ -354,7 +354,10 @@ impl Places {
              and the copy record are kept in {}, on this computer only.",
             path.display()
         ));
-        eprintln!("gmm: {}", self.note.as_deref().unwrap_or_default());
+        crate::log::stderr_line(&format!(
+            "gmm: {}",
+            self.note.as_deref().unwrap_or_default()
+        ));
         true
     }
 }

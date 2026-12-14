@@ -89,6 +89,8 @@ pub(crate) struct AppState {
     pub tools: crate::copy::Tools,
     /// Where the lines about copies go.
     pub log: crate::Log,
+    /// How long a copy the connection broke waits for the watch.
+    pub resume_within: std::time::Duration,
 }
 
 pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {

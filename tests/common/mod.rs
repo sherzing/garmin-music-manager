@@ -323,6 +323,11 @@ pub fn fast_watch_timing() -> WatchTiming {
             limit: std::time::Duration::from_secs(20),
             as_sent_after: 3,
         },
+        // A break of a moment is ridden out; a watch not back within this
+        // shows as unplugged.
+        ride_out: std::time::Duration::from_millis(150),
+        ride_out_step: std::time::Duration::from_millis(5),
+        resume_within: std::time::Duration::from_millis(500),
     }
 }
 

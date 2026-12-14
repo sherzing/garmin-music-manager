@@ -925,6 +925,12 @@ pub struct Report {
     pub unplug: Option<String>,
     /// Why the copy stopped part-way or did not start.
     pub reason: Option<String>,
+    /// How often the connection to the watch broke during the copy and the
+    /// copy went on by itself afterwards (decision D-81).
+    pub breaks: usize,
+    /// Whether the copy waits for the watch to come back after the
+    /// connection broke.
+    pub waiting_for_watch: bool,
 }
 
 impl Report {
@@ -996,8 +1002,34 @@ impl Progress {
         self.update(|r| refuse(r, why));
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.is_stopped()
+    }
+
+    /// Shows the copy as waiting for the watch to come back.
+    pub(crate) fn wait_for_watch(&self) {
+        self.update(|r| {
+            r.waiting_for_watch = true;
+            settle(r);
+        });
+    }
+
+    /// Shows the copy as going on after a break, and gives how many files
+    /// are left to copy.
+    pub(crate) fn went_on(&self) -> usize {
+        let mut left = 0;
+        self.update(|r| {
+            r.waiting_for_watch = false;
+            r.breaks += 1;
+            left = r
+                .items
+                .iter()
+                .flat_map(|i| &i.files)
+                .filter(|f| f.step == Step::Waiting)
+                .count();
+            settle(r);
+        });
+        left
     }
 
     fn update(&self, change: impl FnOnce(&mut Report)) {
@@ -1009,6 +1041,8 @@ impl Progress {
 /// Copies `picks` onto the watch held in `session`, keeping `progress` up
 /// to date, and adds each file to the copy record in `store` as soon as it
 /// is checked on the watch. Gives the result, which `progress` also holds.
+/// A copy the watch went away from ends here; the app instead waits for the
+/// watch and goes on ([`begin`], [`go_on`]).
 pub fn run(
     library: &Library,
     picks: &[String],
@@ -1017,8 +1051,37 @@ pub fn run(
     tools: &Tools,
     progress: &Progress,
 ) -> Report {
+    let Some(plan) = begin(library, picks, session, store, tools, progress) else {
+        return progress.report();
+    };
+    if let PartEnd::Cut(error) = go_on(&plan, session, store, tools, progress) {
+        stop_cut(progress, &error);
+    }
+    progress.report()
+}
+
+/// How one part of a copy ended.
+#[derive(Debug)]
+pub(crate) enum PartEnd {
+    /// The copy is over: done, cancelled, or stopped by the watch.
+    Over,
+    /// The watch went away (unplugged): the files left are still waiting,
+    /// and the copy can go on once the watch is back.
+    Cut(WatchError),
+}
+
+/// Starts a copy of `picks`: looks at the watch, plans, and shows the plan
+/// as about to run in `progress`. `None` when it is refused (the reason is
+/// in `progress`).
+pub(crate) fn begin(
+    library: &Library,
+    picks: &[String],
+    session: &mut dyn Session,
+    store: &crate::store::Store,
+    tools: &Tools,
+    progress: &Progress,
+) -> Option<Plan> {
     let stop = Stop::new();
-    crate::convert::remove_left_over(&tools.temp_folder);
     // A failed clean-up leaves the note of the send under way for the next
     // time; the look below tells whether the watch is there.
     let _ = clean_up(session, store, &stop);
@@ -1031,12 +1094,12 @@ pub fn run(
         Ok(plan) => plan,
         Err(why) => {
             progress.update(|r| refuse(r, why));
-            return progress.report();
+            return None;
         }
     };
     if !plan.fits {
         progress.update(|r| refuse(r, plan.message.clone()));
-        return progress.report();
+        return None;
     }
     progress.update(|r| start(r, &plan));
     // A list found on the watch with exactly a playlist's tracks becomes
@@ -1048,9 +1111,38 @@ pub fn run(
             written_at: now_secs(),
         };
         if let Err(error) = store.add_list(&list) {
-            eprintln!("gmm: cannot keep the record of lists: {error}");
+            crate::log::stderr_line(&format!("gmm: cannot keep the record of lists: {error}"));
         }
     }
+    Some(plan)
+}
+
+/// Whether the watch went away with `error`, so a copy can wait for it.
+pub(crate) fn is_cut(error: &WatchError) -> bool {
+    matches!(error, WatchError::Unplugged | WatchError::NoWatch)
+}
+
+/// Copies what is still waiting of `plan` (begun with [`begin`]): its files
+/// not copied yet, then the lists. Ends the copy, unless the watch went
+/// away: then the file it was on is waiting again.
+pub(crate) fn go_on(
+    plan: &Plan,
+    session: &mut dyn Session,
+    store: &crate::store::Store,
+    tools: &Tools,
+    progress: &Progress,
+) -> PartEnd {
+    let stop = Stop::new();
+    crate::convert::remove_left_over(&tools.temp_folder);
+    let _ = clean_up(session, store, &stop);
+    let waiting = progress.report();
+    let is_waiting = |at: At| {
+        waiting
+            .items
+            .get(at.item)
+            .and_then(|i| i.files.get(at.file))
+            .is_some_and(|f| f.step == Step::Waiting)
+    };
     let mut copier = Copier {
         session,
         store,
@@ -1062,7 +1154,8 @@ pub fn run(
     let mut end = RunState::Done;
     'items: for (item, planned) in plan.items.iter().enumerate() {
         for (file, planned_file) in planned.files.iter().enumerate() {
-            if !matches!(planned_file.action, Action::Copy | Action::Convert) {
+            let at = At { item, file };
+            if !matches!(planned_file.action, Action::Copy | Action::Convert) || !is_waiting(at) {
                 continue;
             }
             if progress.is_cancelled() {
@@ -1076,38 +1169,76 @@ pub fn run(
                 end = RunState::Cancelled;
                 break 'items;
             }
-            let at = At { item, file };
             if let Err(broke) = copier.copy_file(planned.kind, planned_file, at) {
-                let why = reason(&broke);
-                progress.update(|r| {
-                    for file in r.items.iter_mut().flat_map(|i| &mut i.files) {
-                        if file.step == Step::Waiting {
-                            file.step = Step::Failed;
-                            file.why = Some(why.clone());
-                        }
-                    }
-                    r.reason = Some(broke.to_string());
-                });
-                end = RunState::Stopped;
-                break 'items;
+                if is_cut(&broke) {
+                    // Sent again from the start once the watch is back; the
+                    // part it got is removed when the watch is opened.
+                    progress.update(|r| {
+                        let file = &mut r.items[at.item].files[at.file];
+                        file.step = Step::Waiting;
+                        file.why = None;
+                        settle(r);
+                    });
+                    return PartEnd::Cut(broke);
+                }
+                stop_cut(progress, &broke);
+                return PartEnd::Over;
             }
         }
     }
     if end == RunState::Done {
-        end = copier.write_lists(&plan);
-    } else {
-        let why = if end == RunState::Cancelled {
-            "the copy was cancelled before the playlist"
-        } else {
-            "the copy broke off before the playlist"
+        end = match copier.write_lists(plan) {
+            Ok(end) => end,
+            Err(broke) if is_cut(&broke) => return PartEnd::Cut(broke),
+            Err(broke) => {
+                stop_cut(progress, &broke);
+                return PartEnd::Over;
+            }
         };
-        progress.update(|r| not_written(r, why, end != RunState::Cancelled));
+    } else {
+        progress.update(|r| not_written(r, "the copy was cancelled before the playlist", false));
     }
     progress.update(|r| {
         r.state = end;
         settle(r);
     });
-    progress.report()
+    PartEnd::Over
+}
+
+/// Ends a copy that waits for the watch as cancelled: what is still
+/// waiting is not copied, and its lists are not written.
+pub(crate) fn cancel_waiting(progress: &Progress) {
+    progress.update(|r| {
+        for file in r.items.iter_mut().flat_map(|i| &mut i.files) {
+            if file.step == Step::Waiting {
+                file.step = Step::NotCopied;
+            }
+        }
+        not_written(r, "the copy was cancelled before the playlist", false);
+        r.waiting_for_watch = false;
+        r.state = RunState::Cancelled;
+        settle(r);
+    });
+}
+
+/// Ends a copy the watch went away from (or that it broke off otherwise)
+/// as stopped: the files still waiting failed with the reason, and the
+/// lists still waiting are not written.
+pub(crate) fn stop_cut(progress: &Progress, error: &WatchError) {
+    let why = reason(error);
+    progress.update(|r| {
+        for file in r.items.iter_mut().flat_map(|i| &mut i.files) {
+            if file.step == Step::Waiting {
+                file.step = Step::Failed;
+                file.why = Some(why.clone());
+            }
+        }
+        r.reason = Some(error.to_string());
+        not_written(r, "the copy broke off before the playlist", true);
+        r.waiting_for_watch = false;
+        r.state = RunState::Stopped;
+        settle(r);
+    });
 }
 
 /// Marks every list still waiting as not written because of `why`.
@@ -1164,7 +1295,7 @@ pub fn clean_up(
             session.delete(object.handle, stop)?;
         }
         if let Err(error) = store.end_send(&sending.watch_path, SendEnd::LeftAlone) {
-            eprintln!("gmm: cannot keep the copy record: {error}");
+            crate::log::stderr_line(&format!("gmm: cannot keep the copy record: {error}"));
         }
         return Ok(());
     }
@@ -1189,7 +1320,7 @@ pub fn clean_up(
         },
     };
     if let Err(error) = store.end_send(&sending.watch_path, end) {
-        eprintln!("gmm: cannot keep the copy record: {error}");
+        crate::log::stderr_line(&format!("gmm: cannot keep the copy record: {error}"));
     }
     Ok(())
 }
@@ -1443,10 +1574,10 @@ impl Copier<'_> {
             Err(why) => {
                 // The kind tag helps the watch file it; without it the file
                 // still lands in the folder for its kind.
-                eprintln!(
+                crate::log::stderr_line(&format!(
                     "gmm: sending {} without the kind tag: {why}",
                     planned.path.display()
-                );
+                ));
                 Ok(as_it_is(None))
             }
         }
@@ -1479,7 +1610,10 @@ impl Copier<'_> {
             .converter
             .repair(&planned.path, &planned.format, genre, &temp)
             .map_err(|why| {
-                eprintln!("gmm: cannot repair {}: {why}", planned.path.display());
+                crate::log::stderr_line(&format!(
+                    "gmm: cannot repair {}: {why}",
+                    planned.path.display()
+                ));
             })
             .is_ok()
             && crate::library::tags::reads_as_audio(temp.path(), &planned.format);
@@ -1500,16 +1634,19 @@ impl Copier<'_> {
     /// Writes the lists of the planned playlists, after their tracks
     /// (spec PC2 to PC4). Gives how the copy ends: done, cancelled, or
     /// stopped when the watch went away.
-    fn write_lists(&mut self, plan: &Plan) -> RunState {
+    fn write_lists(&mut self, plan: &Plan) -> Result<RunState, WatchError> {
         for (at, planned) in plan.playlists.iter().enumerate() {
-            if !matches!(planned.list, ListAction::Write | ListAction::Replace) {
+            // Only the lists still waiting: a part before this one may have
+            // written some already.
+            let waiting = self.progress.report().playlists[at].list == ListStep::Waiting;
+            if !matches!(planned.list, ListAction::Write | ListAction::Replace) || !waiting {
                 continue;
             }
             if self.progress.is_cancelled() {
                 self.progress.update(|r| {
                     not_written(r, "the copy was cancelled before the playlist", false)
                 });
-                return RunState::Cancelled;
+                return Ok(RunState::Cancelled);
             }
             // Each track entry that is on the watch now, in order, as the
             // file it is there.
@@ -1558,6 +1695,20 @@ impl Copier<'_> {
                 Ok(end) => (end, None),
                 Err((end, error)) => (end, Some(error)),
             };
+            let sent = !matches!(end, ListEnd::NotWritten(_));
+            if let Some(error) = broke {
+                // Written again once the watch is back, unless it was sent
+                // already (then it is this program's own, not checked).
+                self.set_list(at, |p| {
+                    if sent {
+                        p.list = ListStep::NotChecked;
+                        p.why = Some("it could not be read back to check it".to_string());
+                    } else {
+                        p.list = ListStep::Waiting;
+                    }
+                });
+                return Err(error);
+            }
             self.set_list(at, |p| match end {
                 ListEnd::Written => p.list = ListStep::Written,
                 ListEnd::Dropped(dropped, dropped_lines) => {
@@ -1575,15 +1726,8 @@ impl Copier<'_> {
                     p.retry = true;
                 }
             });
-            if let Some(error) = broke {
-                self.progress.update(|r| {
-                    not_written(r, "the copy broke off before the playlist", true);
-                    r.reason = Some(error.to_string());
-                });
-                return RunState::Stopped;
-            }
         }
-        RunState::Done
+        Ok(RunState::Done)
     }
 
     /// Writes one list: deletes the one this program wrote before when it
@@ -1600,15 +1744,16 @@ impl Copier<'_> {
         let broken = |error: WatchError| (ListEnd::NotWritten(reason(&error)), error);
         let not_written = |why: String| Ok(ListEnd::NotWritten(why));
         if let Some(old) = &planned.replaces {
-            // Only ever a list the record says this program wrote.
-            if !self.store.kept().wrote_list(old) {
-                return not_written(
-                    "a playlist of that name on the watch was not put there by this tool"
-                        .to_string(),
-                );
-            }
+            // A part of the copy before a break may have removed it already.
             match find(self.session, old, &self.stop) {
                 Ok(Some(object)) if !object.is_folder => {
+                    // Only ever a list the record says this program wrote.
+                    if !self.store.kept().wrote_list(old) {
+                        return not_written(
+                            "a playlist of that name on the watch was not put there by this tool"
+                                .to_string(),
+                        );
+                    }
                     if let Err(error) = self.session.delete(object.handle, &self.stop) {
                         if breaks(&error) {
                             return Err(broken(error));
@@ -1624,7 +1769,7 @@ impl Copier<'_> {
                 Err(error) => return not_written(reason(&error)),
             }
             if let Err(error) = self.store.remove_list(old) {
-                eprintln!("gmm: cannot keep the record of lists: {error}");
+                crate::log::stderr_line(&format!("gmm: cannot keep the record of lists: {error}"));
             }
         }
         let (folder, folder_path) = self.folder(Kind::Music, &[]).map_err(broken)?;
@@ -1760,7 +1905,7 @@ impl Copier<'_> {
     /// stop the copy: the file on the watch still matches by its tags.
     fn note(&self, watch_path: &str, end: SendEnd) {
         if let Err(error) = self.store.end_send(watch_path, end) {
-            eprintln!("gmm: cannot keep the copy record: {error}");
+            crate::log::stderr_line(&format!("gmm: cannot keep the copy record: {error}"));
         }
     }
 
@@ -2188,9 +2333,29 @@ fn line(report: &Report) -> String {
         .flat_map(|i| &i.files)
         .filter(|f| f.step == Step::NeedsConverting)
         .count();
+    if report.waiting_for_watch {
+        return WAITING_FOR_WATCH.to_string();
+    }
     if report.state == RunState::Running {
         return format!("Copying: {} of {} copied.", report.copied, report.of);
     }
+    let mut line = result_line(report, already, converting);
+    if report.breaks > 0 {
+        let times = if report.breaks == 1 { "time" } else { "times" };
+        line.push_str(&format!(
+            " The connection broke {} {times}; the copy went on by itself.",
+            report.breaks
+        ));
+    }
+    line
+}
+
+/// The line while a copy waits for the watch after a break.
+const WAITING_FOR_WATCH: &str =
+    "The connection to the watch broke. Waiting for the watch to come back.";
+
+/// `7 of 9 copied.` and what was skipped, for a copy that is over.
+fn result_line(report: &Report, already: usize, converting: usize) -> String {
     let playlists_already = report
         .playlists
         .iter()

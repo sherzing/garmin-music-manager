@@ -120,7 +120,7 @@ async fn start(State(state): State<Arc<AppState>>, Json(picks): Json<Picks>) -> 
     start_copy(&state, picks.ids)
 }
 
-fn start_copy(state: &AppState, ids: Vec<String>) -> Response {
+fn start_copy(state: &Arc<AppState>, ids: Vec<String>) -> Response {
     let mut current = state.copier.current.lock().unwrap();
     if current.running {
         return copy_refused(
@@ -158,28 +158,124 @@ fn start_copy(state: &AppState, ids: Vec<String>) -> Response {
         running: true,
     };
     drop(current);
-    let library = state.scanner.library();
-    let store = state.store.clone();
-    let tools = state.tools.clone();
-    let shared = state.copier.current.clone();
-    let job_progress = progress.clone();
-    let log = state.log.clone();
-    state.keeper.run_job(Box::new(move |session| {
-        match session {
-            Ok(session) => {
-                copy::run(&library, &ids, session, &store, &tools, &job_progress);
-            }
-            Err(error) => job_progress.refuse(error.to_string()),
-        }
-        Box::new(move || {
-            log.line(format!(
-                "gmm: copy ended: {}",
-                ended(&job_progress.report())
-            ));
-            shared.lock().unwrap().running = false;
-        })
-    }));
+    let copy = Arc::new(OneCopy {
+        library: state.scanner.library(),
+        ids,
+        progress: progress.clone(),
+        plan: Mutex::new(None),
+    });
+    run_part(state.clone(), copy);
     (StatusCode::ACCEPTED, Json(progress.report())).into_response()
+}
+
+/// How often the copy goes on by itself after the connection broke.
+const GOES_ON: usize = 3;
+
+/// One copy, through all its parts: a break in the connection ends a part,
+/// and the copy goes on with the next once the watch is back (D-81).
+struct OneCopy {
+    library: Arc<crate::library::Library>,
+    ids: Vec<String>,
+    progress: Progress,
+    /// Made by the first part, against the watch as it was then.
+    plan: Mutex<Option<copy::Plan>>,
+}
+
+/// Runs the next part of `copy` on the watch keeper's thread. What happens
+/// after it runs there too, once the keeper has looked at the watch again
+/// (and taken it again after a break of a moment).
+fn run_part(state: Arc<AppState>, copy: Arc<OneCopy>) {
+    let keeper_state = state.clone();
+    keeper_state.keeper.run_job(Box::new(move |session| {
+        let end = {
+            let mut plan = copy.plan.lock().unwrap();
+            match session {
+                Ok(session) => {
+                    if plan.is_none() {
+                        *plan = copy::begin(
+                            &copy.library,
+                            &copy.ids,
+                            session,
+                            &state.store,
+                            &state.tools,
+                            &copy.progress,
+                        );
+                    }
+                    match plan.as_ref() {
+                        Some(plan) => {
+                            copy::go_on(plan, session, &state.store, &state.tools, &copy.progress)
+                        }
+                        None => copy::PartEnd::Over,
+                    }
+                }
+                Err(error) if plan.is_some() && copy::is_cut(&error) => copy::PartEnd::Cut(error),
+                Err(error) if plan.is_some() => {
+                    copy::stop_cut(&copy.progress, &error);
+                    copy::PartEnd::Over
+                }
+                Err(error) => {
+                    copy.progress.refuse(error.to_string());
+                    copy::PartEnd::Over
+                }
+            }
+        };
+        Box::new(move || after_part(state, copy, end))
+    }));
+}
+
+/// After a part: the copy is over, or it waits for the watch (on a thread
+/// of its own, so the keeper is free to take the watch again).
+fn after_part(state: Arc<AppState>, copy: Arc<OneCopy>, end: copy::PartEnd) {
+    let copy::PartEnd::Cut(error) = end else {
+        return finish(&state, &copy);
+    };
+    let breaks = copy.progress.report().breaks;
+    if breaks >= GOES_ON {
+        copy::stop_cut(&copy.progress, &error);
+        return finish(&state, &copy);
+    }
+    copy.progress.wait_for_watch();
+    state.log.line(format!(
+        "gmm: copy waiting: the connection to the watch broke ({} of {GOES_ON})",
+        breaks + 1
+    ));
+    std::thread::Builder::new()
+        .name("copy waiting for the watch".to_string())
+        .spawn(move || wait_for_the_watch(state, copy, error))
+        .expect("can start a thread");
+}
+
+/// Waits for the watch to be plugged in again, then goes on with the copy;
+/// ends it when it is cancelled, or the watch is not back in time.
+fn wait_for_the_watch(state: Arc<AppState>, copy: Arc<OneCopy>, error: crate::watch::WatchError) {
+    let since = std::time::Instant::now();
+    loop {
+        if copy.progress.is_cancelled() {
+            copy::cancel_waiting(&copy.progress);
+            return finish(&state, &copy);
+        }
+        if matches!(state.keeper.seen(), Seen::PluggedIn(_)) {
+            let left = copy.progress.went_on();
+            state
+                .log
+                .line(format!("gmm: copy went on: {left} file(s) left"));
+            return run_part(state, copy);
+        }
+        if since.elapsed() >= state.resume_within {
+            copy::stop_cut(&copy.progress, &error);
+            return finish(&state, &copy);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Ends the copy: the log gets its result, and the page sees it as over.
+fn finish(state: &AppState, copy: &OneCopy) {
+    state.log.line(format!(
+        "gmm: copy ended: {}",
+        ended(&copy.progress.report())
+    ));
+    state.copier.current.lock().unwrap().running = false;
 }
 
 /// How a copy ended, for the log: the report's result line, and the

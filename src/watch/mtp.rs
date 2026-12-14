@@ -156,11 +156,11 @@ fn the_watch(devices: &[UsbDevice]) -> Option<UsbDevice> {
     let first = offering.next()?;
     let others = offering.count();
     if others > 0 {
-        eprintln!(
+        crate::log::stderr_line(&format!(
             "gmm: {} Garmin devices show MTP on USB; opening the first ({})",
             others + 1,
             describe(first)
-        );
+        ));
     }
     Some(first.clone())
 }
@@ -331,11 +331,13 @@ fn wake_on_usb() -> Result<(), String> {
             });
         match done {
             Ok(()) => {
-                eprintln!("gmm: asked the watch to start again (USB reset)");
+                crate::log::stderr_line("gmm: asked the watch to start again (USB reset)");
                 reset = true;
             }
             Err(why) => {
-                eprintln!("gmm: could not ask the watch to start again: {why}");
+                crate::log::stderr_line(&format!(
+                    "gmm: could not ask the watch to start again: {why}"
+                ));
                 failed.get_or_insert(why);
             }
         }

@@ -198,7 +198,9 @@ fn run(
                         wake_failed = None;
                     }
                     Err(why) => {
-                        eprintln!("gmm: the watch could not be started again: {why}");
+                        crate::log::stderr_line(&format!(
+                            "gmm: the watch could not be started again: {why}"
+                        ));
                         woken_at = None;
                         wake_failed = Some(why);
                     }
@@ -206,6 +208,7 @@ fn run(
             }
             wake = None;
         }
+        let was_held = held.is_some();
         let looked = match (held.take(), wake.take()) {
             (held, Some(Call::Job(job))) => {
                 let session = match held {
@@ -246,6 +249,13 @@ fn run(
                     })
                     .map(|on_watch| (session, on_watch))
             }
+        };
+        // A held watch lost as unplugged: often the connection broke for a
+        // moment and the watch is back on USB at once, so the keeper takes
+        // it again before it shows anything.
+        let looked = match looked {
+            Err(WatchError::Unplugged) if was_held => ride_out(&open, &timing, &log),
+            looked => looked,
         };
         if !matches!(looked, Err(WatchError::NotOffering)) {
             not_offering_since = None;
@@ -294,6 +304,47 @@ fn run(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+    }
+}
+
+/// Takes the watch again after a held one was lost as unplugged: opens it
+/// and looks at it at once and then every [`WatchTiming::ride_out_step`],
+/// until it is back or [`WatchTiming::ride_out`] is over (then it is
+/// unplugged).
+fn ride_out(
+    open: &dyn Fn() -> Result<Box<dyn Session>, WatchError>,
+    timing: &WatchTiming,
+    log: &crate::Log,
+) -> Result<(Box<dyn Session>, Arc<OnWatch>), WatchError> {
+    let lost_at = Instant::now();
+    loop {
+        let again = open().and_then(|mut session| {
+            let on_watch = Arc::new(look(session.as_mut())?);
+            Ok((session, on_watch))
+        });
+        match again {
+            Ok(back) => {
+                log.line(format!(
+                    "gmm: the connection to the watch broke for a moment ({} ms); it is back",
+                    lost_at.elapsed().as_millis()
+                ));
+                return Ok(back);
+            }
+            // Not yet: right after a break the device may not be ready, and
+            // an open can be refused or not answered.
+            Err(
+                WatchError::NoWatch
+                | WatchError::Unplugged
+                | WatchError::Refused(_)
+                | WatchError::NotAnswering,
+            ) => {
+                if lost_at.elapsed() >= timing.ride_out {
+                    return Err(WatchError::Unplugged);
+                }
+                std::thread::sleep(timing.ride_out_step);
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 

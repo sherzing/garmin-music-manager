@@ -122,6 +122,9 @@ async fn a_copy_broken_by_an_unplug_ends_with_its_result_and_the_reason() {
         lines_starting(&log, "gmm: copy "),
         [
             "gmm: copy started: 3 item(s), 3 file(s), 0 list(s)",
+            // It waits for the watch first (D-81); the watch is not back in
+            // time.
+            "gmm: copy waiting: the connection to the watch broke (1 of 3)",
             "gmm: copy ended: 1 of 3 copied. The watch was unplugged.",
         ]
     );

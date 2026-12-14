@@ -213,6 +213,16 @@ pub struct WatchTiming {
     pub after_wake: Duration,
     /// How the copy reads back a list it sent.
     pub list_check: ListCheck,
+    /// How long the app tries to take a held watch again after it was lost
+    /// as unplugged, before it shows it as unplugged: the connection at the
+    /// plug breaks for a few milliseconds now and then, and the watch is
+    /// back at once (decision D-81).
+    pub ride_out: Duration,
+    /// How long it waits between those tries.
+    pub ride_out_step: Duration,
+    /// How long a copy the connection broke waits for the watch to be
+    /// plugged in again before it ends (decision D-81).
+    pub resume_within: Duration,
 }
 
 /// How the copy reads back a list it sent (spec PC4). The watch rewrites a
@@ -251,6 +261,11 @@ impl Default for WatchTiming {
             not_offering_grace: Duration::from_secs(90),
             after_wake: Duration::from_secs(90),
             list_check: ListCheck::default(),
+            // With the poll, a pulled cable still shows within 5 s (spec
+            // W5); the breaks measured lasted 4 to 8 ms.
+            ride_out: Duration::from_millis(2500),
+            ride_out_step: Duration::from_millis(200),
+            resume_within: Duration::from_secs(120),
         }
     }
 }
@@ -577,5 +592,15 @@ mod timing_tests {
 
         assert!(timing.not_offering_grace >= measured + room);
         assert!(timing.after_wake >= measured + room);
+    }
+
+    #[test]
+    fn a_pulled_cable_still_shows_as_unplugged_within_five_seconds() {
+        // Spec W5: a watch that is unplugged shows so within 5 s. It is
+        // noticed at the next look, and then the ride-out runs first.
+        let timing = WatchTiming::default();
+        assert!(timing.poll + timing.ride_out <= Duration::from_secs(5));
+        // Room for the open refused right after a break of a moment.
+        assert!(timing.ride_out >= 5 * timing.ride_out_step);
     }
 }

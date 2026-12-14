@@ -49,27 +49,31 @@ async fn main() -> ExitCode {
 
 async fn serve(config: Option<PathBuf>, simulated_watch: Option<PathBuf>) -> ExitCode {
     let Some(config) = config.or_else(garmin_music_manager::config::default_path) else {
-        eprintln!("gmm: no home folder is set. Name the config file with --config or GMM_CONFIG.");
+        garmin_music_manager::stderr_line(
+            "gmm: no home folder is set. Name the config file with --config or GMM_CONFIG.",
+        );
         return ExitCode::FAILURE;
     };
     let watch: Box<dyn Watch> = match simulated_watch {
         None => {
-            eprintln!("gmm: looking for the Garmin watch on USB (MTP mode)");
+            garmin_music_manager::stderr_line(
+                "gmm: looking for the Garmin watch on USB (MTP mode)",
+            );
             Box::new(MtpWatch::new())
         }
         Some(folder) => match SimulatedWatch::new(&folder) {
             Ok(watch) => {
-                eprintln!(
+                garmin_music_manager::stderr_line(&format!(
                     "gmm: using a simulated watch in {}, not a real one",
                     folder.display()
-                );
+                ));
                 Box::new(watch)
             }
             Err(error) => {
-                eprintln!(
+                garmin_music_manager::stderr_line(&format!(
                     "gmm: cannot keep a simulated watch in {}: {error}",
                     folder.display()
-                );
+                ));
                 return ExitCode::FAILURE;
             }
         },
@@ -77,25 +81,31 @@ async fn serve(config: Option<PathBuf>, simulated_watch: Option<PathBuf>) -> Exi
     let app = match App::from_config_file(&config, watch) {
         Ok(app) => app,
         Err(error) => {
-            eprintln!("gmm: {error}");
+            garmin_music_manager::stderr_line(&format!("gmm: {error}"));
             return ExitCode::FAILURE;
         }
     };
     if let Some(note) = app.config_note() {
-        eprintln!("gmm: {note}");
+        garmin_music_manager::stderr_line(&format!("gmm: {note}"));
     }
     let server = match app.bind().await {
         Ok(server) => server,
         Err(error) => {
-            eprintln!("gmm: cannot listen on {}: {error}", app.listen_address());
+            garmin_music_manager::stderr_line(&format!(
+                "gmm: cannot listen on {}: {error}",
+                app.listen_address()
+            ));
             return ExitCode::FAILURE;
         }
     };
-    eprintln!("gmm: serving on http://{}/", server.local_address());
+    garmin_music_manager::stderr_line(&format!(
+        "gmm: serving on http://{}/",
+        server.local_address()
+    ));
     match server.run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("gmm: the server stopped: {error}");
+            garmin_music_manager::stderr_line(&format!("gmm: the server stopped: {error}"));
             ExitCode::FAILURE
         }
     }

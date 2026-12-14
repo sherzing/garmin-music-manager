@@ -766,6 +766,48 @@ async fn a_copy_broken_part_way_says_n_of_m_copied_and_retry_copies_the_rest() {
     ui.close().await;
 }
 
+/// Decision D-81: a copy the connection cut waits for the watch, the tray
+/// says so, and once the watch is back the copy goes on by itself to its
+/// result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_the_connection_cut_waits_for_the_watch_and_goes_on_by_itself() {
+    let ui = Ui::open(Setup {
+        resume_within: Some(Duration::from_secs(30)),
+        ..Setup::default()
+    })
+    .await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(
+        &ui,
+        &["music:rain.mp3", "audiobook:Book", "podcast:Show/chat.mp3"],
+    )
+    .await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    // rain.mp3 (1467 bytes) arrives; the book's file is cut off, and the
+    // watch stays away until it is plugged in again.
+    ui.watch.unplug_after_bytes(1467 + 1000);
+
+    ui.click_button("#tray", "Copy to the watch").await;
+
+    ui.wait_for_text(
+        "#tray",
+        "The connection to the watch broke. Waiting for the watch to come back.",
+    )
+    .await;
+    ui.wait_for_text("#tray", "Cancel after this file").await;
+    ui.watch.plug_in();
+    ui.wait_for_text("#tray", "3 of 3 copied.").await;
+    let tray = ui.text("#tray").await;
+    assert!(
+        tray.contains("The connection broke 1 time; the copy went on by itself."),
+        "{tray}"
+    );
+    assert!(!tray.contains("Waiting for the watch"), "{tray}");
+    assert_eq!(step_of(&ui, "Fixture Book").await, "done");
+    ui.close().await;
+}
+
 /// Spec C7: Cancel stops after the file being copied; what was copied stays
 /// and the tray says so.
 #[tokio::test(flavor = "multi_thread")]

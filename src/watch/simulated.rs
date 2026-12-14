@@ -79,6 +79,10 @@ struct Switches {
     held_by_us: Option<u64>,
     /// Pull the cable once this many more bytes have been sent.
     unplug_after: Option<u64>,
+    /// Whether that is a break of a moment: the watch is there again at
+    /// once. Then the next break, if any, counts from there.
+    breaking: bool,
+    more_breaks: std::collections::VecDeque<u64>,
     not_answering: bool,
     drop_next_send: bool,
     /// The next send keeps only this many bytes and says it went well.
@@ -96,6 +100,10 @@ struct Switches {
     break_off_rewrite_read: bool,
     /// Every read of a list file is refused.
     lists_unreadable: bool,
+    /// The first open after each break of the connection is refused.
+    refusing_first_open_after_a_break: bool,
+    /// The next open is refused (set by a break while the above is on).
+    refuse_next_open: bool,
     /// Lists sent from now on are rewritten this many reads later than at
     /// their second read.
     list_rewrites_put_off: u32,
@@ -106,6 +114,7 @@ impl Switches {
         self.unplugged = true;
         self.unplugs += 1;
         self.unplug_after = None;
+        self.refuse_next_open = self.refusing_first_open_after_a_break;
     }
 }
 
@@ -186,11 +195,47 @@ impl SimulatedWatch {
         self.switches(Switches::pull_the_cable);
     }
 
+    /// Breaks the connection for a moment, as the plug does now and then for
+    /// a few milliseconds: the session open now fails with
+    /// [`WatchError::Unplugged`], and the watch is there again at the next
+    /// open.
+    pub fn break_the_connection(&self) {
+        self.switches(|s| {
+            s.pull_the_cable();
+            s.unplugged = false;
+        });
+    }
+
+    /// From now on the first open after each break of the connection (or
+    /// pull of the cable) is refused with an I/O error, as the real watch's
+    /// was right after a break: the device was not ready yet. The open
+    /// after it works.
+    pub fn refuse_the_first_open_after_a_break(&self) {
+        self.switches(|s| s.refusing_first_open_after_a_break = true);
+    }
+
+    /// Breaks the connection for a moment once `bytes[0]` more bytes have
+    /// reached the watch in sends, then again once `bytes[1]` more have
+    /// after that, and so on: each time the send that is running fails with
+    /// [`WatchError::Unplugged`] and leaves the part it got, and the watch
+    /// is there again at the next open.
+    pub fn break_the_connection_after_bytes(&self, bytes: &[u64]) {
+        self.switches(|s| {
+            let mut breaks: std::collections::VecDeque<u64> = bytes.iter().copied().collect();
+            s.unplug_after = breaks.pop_front();
+            s.breaking = s.unplug_after.is_some();
+            s.more_breaks = breaks;
+        });
+    }
+
     /// Pulls the cable once `bytes` more bytes have reached the watch in
     /// sends; the send that is running then fails with
     /// [`WatchError::Unplugged`] and leaves the part it got.
     pub fn unplug_after_bytes(&self, bytes: u64) {
-        self.switches(|s| s.unplug_after = Some(bytes));
+        self.switches(|s| {
+            s.unplug_after = Some(bytes);
+            s.breaking = false;
+        });
     }
 
     /// The watch stops answering (or answers again): every operation then
@@ -357,6 +402,11 @@ impl Watch for SimulatedWatch {
         if switches.not_offering {
             return Err(WatchError::NotOffering);
         }
+        if std::mem::take(&mut switches.refuse_next_open) {
+            return Err(WatchError::Refused(Refusal::Other(
+                "I/O error: failed to create IOKit PlugInInterface for device".into(),
+            )));
+        }
         if switches.held_elsewhere || switches.held_by_us == Some(switches.unplugs) {
             return Err(WatchError::HeldElsewhere);
         }
@@ -408,7 +458,13 @@ impl SimulatedSession {
         }
         match switches.unplug_after {
             Some(budget) if budget < n as u64 => {
+                let breaking = switches.breaking;
                 switches.pull_the_cable();
+                if breaking {
+                    switches.unplugged = false;
+                    switches.unplug_after = switches.more_breaks.pop_front();
+                    switches.breaking = switches.unplug_after.is_some();
+                }
                 (budget as usize, true)
             }
             Some(budget) => {

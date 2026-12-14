@@ -108,6 +108,9 @@ pub struct Setup {
     /// How long the app waits calmly for a watch not offering its music
     /// storage before it says what to do; none by default.
     pub not_offering_grace: Duration,
+    /// How long a copy the connection broke waits for the watch; the fast
+    /// timing's by default.
+    pub resume_within: Option<Duration>,
     pub width: u32,
     pub height: u32,
 }
@@ -128,6 +131,7 @@ impl Default for Setup {
             capacity: 32_000_000_000,
             prepare: None,
             not_offering_grace: Duration::ZERO,
+            resume_within: None,
             width: 1440,
             height: 900,
         }
@@ -223,6 +227,9 @@ impl Ui {
             common::places(dir.path()),
             garmin_music_manager::watch::WatchTiming {
                 not_offering_grace: setup.not_offering_grace,
+                resume_within: setup
+                    .resume_within
+                    .unwrap_or(common::fast_watch_timing().resume_within),
                 ..common::fast_watch_timing()
             },
         )

@@ -94,10 +94,10 @@ fn run(
         if let Some(folder) = &cache_folder
             && let Err(error) = library.save_index(folder)
         {
-            eprintln!(
+            crate::log::stderr_line(&format!(
                 "gmm: cannot keep the library index in {}: {error}",
                 folder.display()
-            );
+            ));
         }
         *shared.library.write().unwrap() = Arc::new(library);
         {

@@ -602,7 +602,9 @@ function copyView(c) {
 function copyLine(c) {
   const unplug = c.unplug ? ` ${esc(c.unplug)}` : '';
   switch (c.state) {
-    case 'running': return '';
+    // Waiting for the watch after the connection broke: the copy goes on
+    // by itself once it is back.
+    case 'running': return c.waiting_for_watch ? `<p class="msg warn">${esc(c.line)}</p>` : '';
     // No unplug hint here: Retry comes first, and the hint follows the copy
     // that finishes.
     case 'stopped': return `<p class="msg bad"><strong>${esc(c.line)}</strong> ${esc(c.reason || '')}</p>`;

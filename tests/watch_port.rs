@@ -559,6 +559,33 @@ mod simulated_watch {
     }
 
     #[test]
+    fn a_connection_broken_for_a_moment_cuts_the_session_and_the_watch_opens_again_at_once() {
+        let w = simulated();
+        let mut session = w.open();
+
+        w.sim().break_the_connection();
+
+        assert_eq!(session.space(&Stop::new()), Err(WatchError::Unplugged));
+        assert!(w.watch.open(w.limits).is_ok(), "the watch is there again");
+    }
+
+    #[test]
+    fn the_first_open_after_a_break_can_be_refused_and_the_next_one_works() {
+        let w = simulated();
+        w.sim().refuse_the_first_open_after_a_break();
+        let session = w.open();
+
+        w.sim().break_the_connection();
+        drop(session);
+
+        assert!(matches!(
+            w.watch.open(w.limits).err(),
+            Some(WatchError::Refused(_))
+        ));
+        assert!(w.watch.open(w.limits).is_ok(), "the next open works");
+    }
+
+    #[test]
     fn a_watch_held_by_another_program_cannot_be_opened_until_it_lets_go() {
         let w = simulated();
         w.sim().hold_elsewhere(true);
@@ -626,6 +653,41 @@ mod simulated_watch {
 
         drop(first);
         assert!(w.watch.open(w.limits).is_ok());
+    }
+
+    #[test]
+    fn connections_broken_part_way_through_sends_cut_each_send_and_the_watch_is_back_at_once() {
+        let w = simulated();
+        w.sim().break_the_connection_after_bytes(&[3000, 1000]);
+
+        let mut sends = Vec::new();
+        for name in ["one.mp3", "two.mp3", "three.mp3"] {
+            let mut session = w.open();
+            let music = top_folder(session.as_mut(), "Music");
+            sends.push(
+                session
+                    .send(music, name, 10_000, &mut &data(10_000)[..], &Stop::new())
+                    .map(|_| ()),
+            );
+        }
+
+        assert_eq!(
+            sends,
+            [
+                Err(WatchError::Unplugged),
+                Err(WatchError::Unplugged),
+                Ok(())
+            ]
+        );
+        let size = |name: &str| {
+            std::fs::metadata(w.sim().folder().join("Music").join(name))
+                .unwrap()
+                .len()
+        };
+        assert_eq!(
+            (size("one.mp3"), size("two.mp3"), size("three.mp3")),
+            (3000, 1000, 10_000)
+        );
     }
 
     #[test]
