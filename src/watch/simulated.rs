@@ -107,6 +107,13 @@ struct Switches {
     /// Lists sent from now on are rewritten this many reads later than at
     /// their second read.
     list_rewrites_put_off: u32,
+    /// Deletes wait before they delete until this is off again.
+    holding_deletes: bool,
+    /// A delete waits now.
+    holding_a_delete: bool,
+    /// Pull the cable at the delete after this many more deletes; whether
+    /// that is a break of a moment.
+    unplug_after_deletes: Option<(u32, bool)>,
 }
 
 impl Switches {
@@ -254,6 +261,32 @@ impl SimulatedWatch {
     /// bytes: the file on the watch has the wrong size.
     pub fn cut_next_send(&self, bytes: u64) {
         self.switches(|s| s.cut_next_send = Some(bytes));
+    }
+
+    /// Holds every delete before it deletes (or lets them go). A held
+    /// delete still ends when it is stopped or the cable is pulled. For
+    /// tests that need a removal caught mid-way.
+    pub fn hold_deletes(&self, on: bool) {
+        self.switches(|s| s.holding_deletes = on);
+    }
+
+    /// Whether a delete waits now, held by [`SimulatedWatch::hold_deletes`].
+    pub fn holding_a_delete(&self) -> bool {
+        self.inner.state.lock().unwrap().switches.holding_a_delete
+    }
+
+    /// Breaks the connection for a moment at the delete after `deletes`
+    /// more deletes (of files or folders): that delete fails with
+    /// [`WatchError::Unplugged`] and deletes nothing, and the watch is
+    /// there again at the next open.
+    pub fn break_the_connection_after_deletes(&self, deletes: u32) {
+        self.switches(|s| s.unplug_after_deletes = Some((deletes, true)));
+    }
+
+    /// Pulls the cable at the delete after `deletes` more deletes: that
+    /// delete fails with [`WatchError::Unplugged`] and deletes nothing.
+    pub fn unplug_after_deletes(&self, deletes: u32) {
+        self.switches(|s| s.unplug_after_deletes = Some((deletes, false)));
     }
 
     /// Holds every send before its first byte (or lets them go): a slow
@@ -713,7 +746,31 @@ impl Session for SimulatedSession {
 
     fn delete(&mut self, object: Handle, stop: &Stop) -> Result<(), WatchError> {
         self.alive(stop)?;
+        let held = |on: bool| self.inner.state.lock().unwrap().switches.holding_a_delete = on;
+        while self.inner.state.lock().unwrap().switches.holding_deletes {
+            held(true);
+            if stop.is_stopped() {
+                held(false);
+                return Err(WatchError::Stopped);
+            }
+            if let Err(error) = self.alive(stop) {
+                held(false);
+                return Err(error);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        held(false);
         let mut state = self.inner.state.lock().unwrap();
+        match state.switches.unplug_after_deletes {
+            Some((0, breaking)) => {
+                state.switches.pull_the_cable();
+                state.switches.unplugged = !breaking;
+                state.switches.unplug_after_deletes = None;
+                return Err(WatchError::Unplugged);
+            }
+            Some((n, breaking)) => state.switches.unplug_after_deletes = Some((n - 1, breaking)),
+            None => {}
+        }
         let rel = match state.path_of(object) {
             Some(rel) if object != Handle::TOP => rel,
             _ => return Err(WatchError::Refused(Refusal::NotFound)),

@@ -771,3 +771,35 @@ fn the_copy_record_no_longer_counts_a_removed_file_and_the_listening_state_stays
         garmin_music_manager::store::Listening::Finished
     );
 }
+
+#[test]
+fn a_folder_the_watch_refuses_to_list_while_tidying_up_is_skipped_and_the_removal_still_ends_as_done()
+ {
+    let s = setup();
+    s.copy(&[ALBUM, RAIN]);
+    let sim = s.watch.sim().clone();
+
+    let report = s.remove_hooked(&ids(&[ALBUM, RAIN]), move |session| {
+        session.on_delete(move |name| {
+            // Every file is on its way off; then the watch will not list the
+            // album's folder any more.
+            if name == "rain.mp3" {
+                sim.refuse_to_list("Music/Fixture Band/First Light");
+            }
+            None
+        })
+    });
+
+    assert_eq!(report.state, RunState::Done, "{}", report.line);
+    assert_eq!(report.totals.removed, 3);
+    assert!(
+        report.line.starts_with("3 of 3 removed. "),
+        "{}",
+        report.line
+    );
+    assert_eq!(
+        report.folders,
+        ["Music/Other Band/Second Wind", "Music/Other Band"]
+    );
+    assert!(s.on_watch().is_empty());
+}

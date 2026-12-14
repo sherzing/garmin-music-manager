@@ -83,6 +83,9 @@ pub enum ListAction {
     TakeOff,
     /// It came from elsewhere: it is left as it is.
     LeaveAsItIs,
+    /// This program wrote it, and it cannot be read now: whether it names
+    /// a file about to go is not known. It is left as it is.
+    NotRead,
 }
 
 /// A list on the watch that names a file about to go (spec RP3).
@@ -331,7 +334,7 @@ pub fn plan(
                     l.keep.join("\t")
                 )),
                 ListAction::TakeOff => Some(format!("take off\t{}", l.watch_path)),
-                ListAction::LeaveAsItIs => None,
+                ListAction::LeaveAsItIs | ListAction::NotRead => None,
             })),
     );
     let message = if files == 0 {
@@ -356,6 +359,11 @@ pub fn plan(
     })
 }
 
+/// What the plan and the result say of a list this program wrote that
+/// cannot be read now.
+const NOT_READ: &str = "This playlist could not be read, so the app cannot tell whether it \
+                        names any of these. It is left as it is.";
+
 /// The lists on the watch, other than those at `going`, that name a file
 /// at `going` (spec RP3), by path. A list this program wrote is written
 /// again without those files, or taken off when none of its tracks would be
@@ -366,6 +374,21 @@ fn touched_lists(now: &WatchNow, kept: &Kept, going: &[&str]) -> Vec<PlannedList
     let mut lists = Vec::new();
     for list in &now.playlists {
         if going.contains(&list.path.to_lowercase()) {
+            continue;
+        }
+        if !list.content.readable {
+            if kept.wrote_list(&list.path) && !going.is_empty() {
+                lists.push(PlannedList {
+                    watch_path: list.path.clone(),
+                    name: list.name.clone(),
+                    action: ListAction::NotRead,
+                    names: 0,
+                    line: NOT_READ.to_string(),
+                    size: list.size,
+                    keep: Vec::new(),
+                    named: Vec::new(),
+                });
+            }
             continue;
         }
         let (named, keep): (Vec<&String>, Vec<&String>) = list
@@ -552,6 +575,10 @@ pub struct ListReport {
     pub line: String,
     #[serde(skip)]
     size: u64,
+    /// Whether a list that could not be written again is no longer on the
+    /// watch: the old one was deleted before the new one failed to arrive.
+    #[serde(skip)]
+    gone: bool,
 }
 
 /// Files to remove and done.
@@ -607,6 +634,19 @@ impl Progress {
         self.report.lock().unwrap().clone()
     }
 
+    /// The progress of a removal of `plan` that waits to start: running,
+    /// with every file and list waiting.
+    pub fn waiting(plan: &Plan) -> Progress {
+        let progress = Progress::default();
+        progress.update(|r| start(r, plan));
+        progress
+    }
+
+    /// Ends the removal before it started, refused for `why`.
+    pub fn refuse(&self, why: String) {
+        self.update(|r| refuse(r, why));
+    }
+
     /// Asks the removal to stop after the file it is on (spec RR8).
     pub fn cancel(&self) {
         self.cancelled.stop();
@@ -660,14 +700,14 @@ pub fn run(
     // Lists first (spec RR1): every list this program wrote that names a
     // file about to go is written again without it, or taken off.
     for (at, list) in plan.lists.iter().enumerate() {
-        if list.action == ListAction::LeaveAsItIs {
+        if matches!(list.action, ListAction::LeaveAsItIs | ListAction::NotRead) {
             continue;
         }
         if progress.cancelled.is_stopped() {
             return cancel(&mut remover, progress);
         }
         match remover.list_again(list, list_check) {
-            Ok((step, why)) => progress.update(|r| {
+            Ok(ListAgain { step, why, gone }) => progress.update(|r| {
                 if step == ListStep::NotWritten {
                     let because = format!(
                         "the playlist {} could not be written again without it",
@@ -687,6 +727,7 @@ pub fn run(
                 }
                 r.lists[at].step = step;
                 r.lists[at].why = why;
+                r.lists[at].gone = gone;
             }),
             Err(error) => {
                 progress.update(|r| stop_cut(r, &error));
@@ -765,6 +806,25 @@ struct Remover<'a> {
     stop: Stop,
     /// Folders found so far, by their path in lower case.
     folders: HashMap<String, Option<Handle>>,
+}
+
+/// How writing a list again ended.
+struct ListAgain {
+    step: ListStep,
+    why: Option<String>,
+    /// Not written again, and no longer on the watch: the old one was
+    /// deleted before the new one failed to arrive.
+    gone: bool,
+}
+
+impl ListAgain {
+    fn ended(step: ListStep, why: Option<String>) -> ListAgain {
+        ListAgain {
+            step,
+            why,
+            gone: false,
+        }
+    }
 }
 
 impl Remover<'_> {
@@ -878,31 +938,44 @@ impl Remover<'_> {
         above.sort_by_key(|f| std::cmp::Reverse(f.matches('/').count()));
         let mut removed = Vec::new();
         for path in above {
-            let Some((parent_path, name)) = path.rsplit_once('/') else {
-                continue;
-            };
-            let in_kind_folder = path
-                .split('/')
-                .next()
-                .is_some_and(|top| KIND_FOLDERS.contains(&top.to_lowercase().as_str()));
-            let (Some(parent), Some(folder)) = (self.folder(parent_path)?, self.folder(&path)?)
-            else {
-                continue;
-            };
-            if !in_kind_folder || !self.session.list(folder, &self.stop)?.is_empty() {
-                continue;
-            }
-            match self.session.delete(folder, &self.stop) {
-                Ok(()) | Err(WatchError::Refused(_)) => {}
+            // A folder the watch refuses to list or remove is skipped: the
+            // files are gone already. Only a break ends the run.
+            match self.remove_folder_if_empty(&path) {
+                Ok(true) => removed.push(path),
+                Ok(false) | Err(WatchError::Refused(_)) => {}
                 Err(error) => return Err(error),
-            }
-            let is_it = |o: &Object| o.is_folder && o.name.eq_ignore_ascii_case(name);
-            if !self.session.list(parent, &self.stop)?.iter().any(is_it) {
-                self.folders.insert(path.to_lowercase(), None);
-                removed.push(path);
             }
         }
         Ok(removed)
+    }
+
+    /// Removes the folder at `path` when a listing shows it empty, and
+    /// looks for it again by listing its parent. Gives whether it is gone.
+    /// Only ever a folder below one of the watch's folders for the kinds.
+    fn remove_folder_if_empty(&mut self, path: &str) -> Result<bool, WatchError> {
+        let Some((parent_path, name)) = path.rsplit_once('/') else {
+            return Ok(false);
+        };
+        let in_kind_folder = path
+            .split('/')
+            .next()
+            .is_some_and(|top| KIND_FOLDERS.contains(&top.to_lowercase().as_str()));
+        if !in_kind_folder {
+            return Ok(false);
+        }
+        let (Some(parent), Some(folder)) = (self.folder(parent_path)?, self.folder(path)?) else {
+            return Ok(false);
+        };
+        if !self.session.list(folder, &self.stop)?.is_empty() {
+            return Ok(false);
+        }
+        self.session.delete(folder, &self.stop)?;
+        let is_it = |o: &Object| o.is_folder && o.name.eq_ignore_ascii_case(name);
+        if self.session.list(parent, &self.stop)?.iter().any(is_it) {
+            return Ok(false);
+        }
+        self.folders.insert(path.to_lowercase(), None);
+        Ok(true)
     }
 }
 
@@ -915,11 +988,13 @@ impl Remover<'_> {
         &mut self,
         list: &PlannedList,
         check: ListCheck,
-    ) -> Result<(ListStep, Option<String>), WatchError> {
+    ) -> Result<ListAgain, WatchError> {
         if list.action == ListAction::TakeOff {
             return Ok(match self.remove_file(&list.watch_path)? {
-                (Step::Removed | Step::AlreadyGone, _) => (ListStep::TakenOff, None),
-                (_, why) => (ListStep::NotWritten, why),
+                (Step::Removed | Step::AlreadyGone, _) => {
+                    ListAgain::ended(ListStep::TakenOff, None)
+                }
+                (_, why) => ListAgain::ended(ListStep::NotWritten, why),
             });
         }
         let playlist_id = self
@@ -930,14 +1005,14 @@ impl Remover<'_> {
             .find(|l| l.watch_path.eq_ignore_ascii_case(&list.watch_path))
             .map(|l| l.playlist_id.clone());
         let Some(playlist_id) = playlist_id else {
-            return Ok((
+            return Ok(ListAgain::ended(
                 ListStep::NotWritten,
                 Some("the record of lists no longer names it".to_string()),
             ));
         };
         let top = list.watch_path.split('/').next().unwrap_or("Music");
         let Some(music) = self.folder(top)? else {
-            return Ok((
+            return Ok(ListAgain::ended(
                 ListStep::NotWritten,
                 Some("the music folder is not there".to_string()),
             ));
@@ -962,12 +1037,20 @@ impl Remover<'_> {
             |_| {},
         );
         Ok(match written {
-            Ok(ListEnd::Written | ListEnd::Dropped(..)) => (ListStep::WrittenAgain, None),
-            Ok(ListEnd::NotChecked) => (
+            Ok(ListEnd::Written | ListEnd::Dropped(..)) => {
+                ListAgain::ended(ListStep::WrittenAgain, None)
+            }
+            Ok(ListEnd::NotChecked) => ListAgain::ended(
                 ListStep::WrittenAgain,
                 Some("it could not be read back to check it".to_string()),
             ),
-            Ok(ListEnd::NotWritten(why)) => (ListStep::NotWritten, Some(why)),
+            Ok(ListEnd::NotWritten(why)) => ListAgain {
+                step: ListStep::NotWritten,
+                why: Some(why),
+                // Writing it again deletes the old one first (as the copy
+                // does): it may be gone now.
+                gone: find(self.session, &list.watch_path, &self.stop)?.is_none(),
+            },
             Err((_, error)) => return Err(error),
         })
     }
@@ -1016,12 +1099,13 @@ fn start(report: &mut Report, plan: &Plan) {
                 action: l.action,
                 names: l.names,
                 step: match l.action {
-                    ListAction::LeaveAsItIs => ListStep::LeftAsItIs,
+                    ListAction::LeaveAsItIs | ListAction::NotRead => ListStep::LeftAsItIs,
                     _ => ListStep::Waiting,
                 },
                 why: None,
                 line: String::new(),
                 size: l.size,
+                gone: false,
             })
             .collect(),
         totals: Totals {
@@ -1058,9 +1142,13 @@ fn leave_waiting(report: &mut Report) {
     }
 }
 
+/// Nothing was removed: the report holds only why.
 fn refuse(report: &mut Report, why: String) {
-    report.state = RunState::Refused;
-    report.reason = Some(why);
+    *report = Report {
+        state: RunState::Refused,
+        reason: Some(why),
+        ..Report::default()
+    };
 }
 
 /// Whether a file of this step is off the watch.
@@ -1124,9 +1212,14 @@ fn list_line(list: &ListReport) -> String {
         (ListStep::NotWritten, ListAction::TakeOff) => {
             format!("Could not be taken off ({why}), so the tracks it names stay.")
         }
+        (ListStep::NotWritten, _) if list.gone => format!(
+            "Could not be written again ({why}). It is no longer on the watch, and the tracks \
+             it named stay. Copy the playlist again to bring it back."
+        ),
         (ListStep::NotWritten, _) => {
             format!("Could not be written again ({why}), so the tracks it names stay.")
         }
+        (_, ListAction::NotRead) => NOT_READ.to_string(),
         (ListStep::LeftAsItIs, ListAction::LeaveAsItIs) => {
             format!("Names {} of these and is left as it is.", list.names)
         }

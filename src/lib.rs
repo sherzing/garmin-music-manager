@@ -12,6 +12,7 @@ mod listing;
 mod log;
 mod on_watch;
 pub mod remove;
+mod remove_api;
 mod scanner;
 pub mod store;
 pub mod watch;
@@ -183,6 +184,8 @@ impl App {
                 keeper,
                 store,
                 copier: Default::default(),
+                remover: Default::default(),
+                starting: Default::default(),
                 tools,
                 log,
                 resume_within: timing.resume_within,

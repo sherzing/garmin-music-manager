@@ -529,9 +529,10 @@ fn when_a_list_cannot_be_written_again_the_tracks_it_names_stay_and_the_result_s
     assert_eq!(road_trip.step, remove::ListStep::NotWritten);
     assert_eq!(
         road_trip.line,
-        "Could not be written again (the watch refused: the watch is busy), so the tracks \
-         it names stay."
+        "Could not be written again (the watch refused: the watch is busy). It is no longer \
+         on the watch, and the tracks it named stay. Copy the playlist again to bring it back."
     );
+    assert_eq!(s.watch_bytes(ROAD_TRIP_ON_WATCH), None);
     let evening = &report.items[0];
     assert_eq!(evening.step, remove::Step::Left);
     assert_eq!(
@@ -578,4 +579,50 @@ fn a_list_the_watch_rewrites_in_its_own_form_between_the_plan_and_the_removal_is
 
     assert_eq!(plan.lists[0].action, remove::ListAction::TakeOff);
     assert_eq!(report.state, RunState::Done, "{}", report.line);
+}
+
+#[test]
+fn a_list_this_tool_wrote_that_cannot_be_read_now_is_named_in_the_plan_and_does_not_hold_the_removal_back()
+ {
+    let s = three_lists();
+    s.watch.sim().refuse_to_read_lists(true);
+    let road_trip = s.watch_bytes(ROAD_TRIP_ON_WATCH).unwrap();
+
+    let plan = s.plan(&ids(&[EVENING_ID]));
+
+    let unread = "This playlist could not be read, so the app cannot tell whether it names any \
+                  of these. It is left as it is.";
+    let lists: Vec<(&str, remove::ListAction, &str)> = plan
+        .lists
+        .iter()
+        .map(|l| (l.watch_path.as_str(), l.action, l.line.as_str()))
+        .collect();
+    // The list from elsewhere that cannot be read gets no line.
+    assert_eq!(
+        lists,
+        [
+            ("Music/Morning.m3u8", remove::ListAction::NotRead, unread),
+            (ROAD_TRIP_ON_WATCH, remove::ListAction::NotRead, unread),
+        ]
+    );
+    assert_eq!(plan.files, 1);
+
+    let report = s.remove(&ids(&[EVENING_ID]));
+
+    assert_eq!(report.state, RunState::Done, "{}", report.line);
+    assert_eq!(report.lists[1].step, remove::ListStep::LeftAsItIs);
+    assert_eq!(report.lists[1].line, unread);
+    assert_eq!(s.watch_bytes(ROAD_TRIP_ON_WATCH).unwrap(), road_trip);
+    assert_eq!(s.audio_on_watch(), [MORNING_ON_WATCH, RAIN_ON_WATCH]);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_is_no_part_of_the_key() {
+    let s = setup_with(|share| list(share, "Road Trip.m3u8", &[RAIN]));
+    s.copy(&[ROAD_TRIP, EVENING_ID]);
+    let readable = s.plan(&ids(&[EVENING_ID])).key;
+
+    s.watch.sim().refuse_to_read_lists(true);
+
+    assert_eq!(s.plan(&ids(&[EVENING_ID])).key, readable);
 }

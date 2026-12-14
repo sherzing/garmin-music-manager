@@ -56,6 +56,12 @@ impl Copier {
         }
         report
     }
+
+    /// Whether a copy runs, or waits for the watch to come back: then a
+    /// removal is refused (spec RP5).
+    pub(crate) fn is_running(&self) -> bool {
+        self.current.lock().unwrap().running
+    }
 }
 
 #[derive(Deserialize)]
@@ -121,6 +127,7 @@ async fn start(State(state): State<Arc<AppState>>, Json(picks): Json<Picks>) -> 
 }
 
 fn start_copy(state: &Arc<AppState>, ids: Vec<String>) -> Response {
+    let _one_job = state.starting.lock().unwrap();
     let mut current = state.copier.current.lock().unwrap();
     if current.running {
         return copy_refused(
@@ -128,6 +135,9 @@ fn start_copy(state: &Arc<AppState>, ids: Vec<String>) -> Response {
             StatusCode::CONFLICT,
             "A copy is running. Wait for it to end, or cancel it.",
         );
+    }
+    if state.remover.is_running() {
+        return copy_refused(state, StatusCode::CONFLICT, crate::remove_api::REMOVAL_RUNS);
     }
     if ids.is_empty() {
         return copy_refused(state, StatusCode::BAD_REQUEST, "Nothing picked.");
@@ -302,6 +312,13 @@ async fn cancel(State(state): State<Arc<AppState>>) -> Response {
 /// Copies the picks that failed in the last copy again. What was copied
 /// then is on the watch and is skipped.
 async fn retry(State(state): State<Arc<AppState>>) -> Response {
+    if state.remover.is_running() {
+        return copy_refused(
+            &state,
+            StatusCode::CONFLICT,
+            crate::remove_api::REMOVAL_RUNS,
+        );
+    }
     let failed = state.copier.report().failed_ids();
     if failed.is_empty() {
         return copy_refused(

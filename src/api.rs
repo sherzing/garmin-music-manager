@@ -86,6 +86,10 @@ pub(crate) struct AppState {
     pub keeper: Keeper,
     pub store: Arc<Store>,
     pub copier: crate::copy_api::Copier,
+    pub remover: crate::remove_api::Remover,
+    /// Held while a copy or a removal starts, so only one job takes the
+    /// watch (spec RP5).
+    pub starting: std::sync::Mutex<()>,
     pub tools: crate::copy::Tools,
     /// Where the lines about copies go.
     pub log: crate::Log,
@@ -118,6 +122,7 @@ pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
         .route("/api/listening/step", post(listening_step))
         .route("/api/listening/set", post(listening_set))
         .merge(crate::copy_api::routes())
+        .merge(crate::remove_api::routes())
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(guard, guard::check))
 }
@@ -133,6 +138,8 @@ struct Status {
     watch: serde_json::Value,
     state_file: crate::store::WhereKept,
     convert: ConvertStatus,
+    /// Whether a removal runs: Copy is off then (spec RP5).
+    removing: bool,
 }
 
 /// Whether files the watch cannot play can be converted (spec P2), so the
@@ -225,6 +232,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
         },
         watch: watch_status(&state.keeper.seen(), state.keeper.is_simulated()),
         state_file: state.store.where_kept(),
+        removing: state.remover.is_running(),
         convert: ConvertStatus {
             available: state.tools.converter.ffmpeg().is_some(),
             ffmpeg: state.tools.converter.ffmpeg().map(PathBuf::from),
