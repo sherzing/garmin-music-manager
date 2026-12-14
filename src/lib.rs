@@ -9,6 +9,7 @@ mod copy_api;
 mod guard;
 pub mod library;
 mod listing;
+mod log;
 mod on_watch;
 mod scanner;
 pub mod store;
@@ -27,6 +28,8 @@ use crate::scanner::Scanner;
 use crate::store::Store;
 use crate::watch::keeper::Keeper;
 use crate::watch::{Watch, WatchTiming};
+
+pub use crate::log::Log;
 
 /// The folders of this computer the app uses outside the library.
 #[derive(Clone, Debug)]
@@ -131,6 +134,18 @@ impl App {
         places: Places,
         timing: WatchTiming,
     ) -> Result<App, StartError> {
+        App::with_log(path, watch, places, timing, Log::stderr())
+    }
+
+    /// Like [`App::with_timing`], with the lines about the watch and about
+    /// copies written to `log`.
+    pub fn with_log(
+        path: &Path,
+        watch: impl Watch,
+        places: Places,
+        timing: WatchTiming,
+        log: Log,
+    ) -> Result<App, StartError> {
         let config = Config::load(path, places.home.as_deref()).map_err(StartError::Config)?;
         let server = &config.config.server;
         let address: IpAddr = server
@@ -152,7 +167,7 @@ impl App {
                 eprintln!("gmm: cannot remove the part of a file an unplug left: {error}");
             }
         });
-        let keeper = Keeper::start(Box::new(watch), timing, on_open);
+        let keeper = Keeper::start(Box::new(watch), timing, on_open, log.clone());
         let tools = copy::Tools {
             converter: convert::Converter::find(&config.config.convert),
             temp_folder: places.temp_folder.clone(),
@@ -166,6 +181,7 @@ impl App {
                 store,
                 copier: Default::default(),
                 tools,
+                log,
             }),
             guard,
             listen,

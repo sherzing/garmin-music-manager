@@ -29,7 +29,7 @@ use mtp_rs::{
 use tokio::runtime::Runtime;
 
 use super::{
-    Handle, Limits, Object, ObjectTags, Refusal, Session, Space, Stop, Watch, WatchError,
+    Handle, Limits, Object, ObjectTags, OnUsbNow, Refusal, Session, Space, Stop, Watch, WatchError,
     check_name,
 };
 
@@ -131,12 +131,53 @@ fn is_the_watch(vendor: u16, reason: MtpMatchReason) -> bool {
         )
 }
 
-/// A USB device as the system lists it, without opening it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A USB device as the system lists it, without opening it. Its serial
+/// number is never kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UsbDevice {
     vendor: u16,
+    product_id: u16,
+    /// The product string (the model name), when the listing has it.
+    product: Option<String>,
+    /// Each interface's class and its name, when it has one.
+    interfaces: Vec<(u8, Option<String>)>,
     /// It shows an MTP interface (as [`is_the_watch`] asks for).
     offers_mtp: bool,
+}
+
+/// What the listing shows of the watch: the Garmin device that offers MTP,
+/// else the first Garmin device, described for the log.
+fn on_usb_now(devices: &[UsbDevice]) -> OnUsbNow {
+    let garmin = || devices.iter().filter(|d| d.vendor == GARMIN);
+    match garmin().find(|d| d.offers_mtp).or_else(|| garmin().next()) {
+        None => OnUsbNow::Gone,
+        Some(device) => OnUsbNow::Garmin {
+            product_id: device.product_id,
+            offers_mtp: device.offers_mtp,
+            description: describe(device),
+        },
+    }
+}
+
+/// A device for the log, such as `091e:50a1 "tactix 8"; interfaces: ff
+/// "MTP", 02`: its vendor and product id, its product string (`?` when it
+/// has none), and each interface's class with its name, when it has one.
+fn describe(device: &UsbDevice) -> String {
+    let interfaces: Vec<String> = device
+        .interfaces
+        .iter()
+        .map(|(class, name)| match name {
+            Some(name) => format!("{class:02x} \"{name}\""),
+            None => format!("{class:02x}"),
+        })
+        .collect();
+    format!(
+        "{:04x}:{:04x} \"{}\"; interfaces: {}",
+        device.vendor,
+        device.product_id,
+        device.product.as_deref().unwrap_or("?"),
+        interfaces.join(", ")
+    )
 }
 
 /// What is on USB, as far as the watch goes.
@@ -185,7 +226,7 @@ fn offers_mtp(device: Class, interfaces: &[(Class, Option<&str>)]) -> bool {
 
 /// Whether a wake may reset `device`: only a Garmin device that offers no
 /// MTP. Never the watch while it offers its storage, never another vendor's.
-fn may_wake(device: UsbDevice) -> bool {
+fn may_wake(device: &UsbDevice) -> bool {
     device.vendor == GARMIN && !device.offers_mtp
 }
 
@@ -209,6 +250,12 @@ fn usb_devices() -> Vec<(UsbDevice, nusb::DeviceInfo)> {
                 .collect();
             let device = UsbDevice {
                 vendor: info.vendor_id(),
+                product_id: info.product_id(),
+                product: info.product_string().map(str::to_string),
+                interfaces: interfaces
+                    .iter()
+                    .map(|&((class, _, _), name)| (class, name.map(str::to_string)))
+                    .collect(),
                 offers_mtp: offers_mtp(
                     (info.class(), info.subclass(), info.protocol()),
                     &interfaces,
@@ -232,7 +279,7 @@ fn wake_on_usb() -> Result<(), String> {
     let mut failed = None;
     let mut reset = false;
     for (device, info) in usb_devices() {
-        if !may_wake(device) {
+        if !may_wake(&device) {
             continue;
         }
         let done = info
@@ -320,6 +367,10 @@ impl Watch for MtpWatch {
             runtime,
             _hold: hold,
         }))
+    }
+
+    fn on_usb_now(&self) -> Option<OnUsbNow> {
+        self.usb.as_ref().map(|list| on_usb_now(&list()))
     }
 
     /// Resets the Garmin devices on USB that offer no MTP. Not while this
@@ -805,6 +856,7 @@ mod tests {
         UsbDevice {
             vendor: GARMIN,
             offers_mtp,
+            ..UsbDevice::default()
         }
     }
 
@@ -813,14 +865,16 @@ mod tests {
         let phone = UsbDevice {
             vendor: 0x18d1,
             offers_mtp: true,
+            ..UsbDevice::default()
         };
         let keyboard = UsbDevice {
             vendor: 0x046d,
             offers_mtp: false,
+            ..UsbDevice::default()
         };
 
         assert_eq!(on_usb(&[]), OnUsb::NoWatch);
-        assert_eq!(on_usb(&[phone, keyboard]), OnUsb::NoWatch);
+        assert_eq!(on_usb(&[phone, keyboard.clone()]), OnUsb::NoWatch);
         assert_eq!(on_usb(&[keyboard, garmin(false)]), OnUsb::NotOffering);
         assert_eq!(on_usb(&[garmin(true)]), OnUsb::Watch);
         // One that offers MTP is the watch, whatever else is there.
@@ -832,16 +886,18 @@ mod tests {
         let phone_without_mtp = UsbDevice {
             vendor: 0x18d1,
             offers_mtp: false,
+            ..UsbDevice::default()
         };
         let phone = UsbDevice {
             vendor: 0x18d1,
             offers_mtp: true,
+            ..UsbDevice::default()
         };
 
-        assert!(may_wake(garmin(false)));
-        assert!(!may_wake(garmin(true)), "the watch offering MTP");
-        assert!(!may_wake(phone_without_mtp));
-        assert!(!may_wake(phone));
+        assert!(may_wake(&garmin(false)));
+        assert!(!may_wake(&garmin(true)), "the watch offering MTP");
+        assert!(!may_wake(&phone_without_mtp));
+        assert!(!may_wake(&phone));
     }
 
     #[test]
@@ -861,6 +917,53 @@ mod tests {
         // A device of another class is not looked into, as mtp-rs does.
         assert!(!offers_mtp((2, 0, 0), &[(VENDOR, Some("MTP"))]));
         assert!(!offers_mtp(COMPOSITE, &[(VENDOR, Some("MTP device"))]));
+    }
+
+    #[test]
+    fn what_is_on_usb_is_described_from_the_listing_alone_without_a_serial_number() {
+        // What is kept of a listed device has no field for a serial number,
+        // so none can reach a description.
+        let keyboard = UsbDevice {
+            vendor: 0x046d,
+            product_id: 0xc31c,
+            product: Some("Keyboard".into()),
+            interfaces: vec![(0x03, None)],
+            offers_mtp: false,
+        };
+        let starting = UsbDevice {
+            vendor: GARMIN,
+            product_id: 0x0003,
+            product: None,
+            interfaces: vec![(0xff, None)],
+            offers_mtp: false,
+        };
+        let offering = UsbDevice {
+            vendor: GARMIN,
+            product_id: 0x50a1,
+            product: Some("tactix 8".into()),
+            interfaces: vec![(0xff, Some("MTP".into())), (0x02, None)],
+            offers_mtp: true,
+        };
+
+        assert_eq!(on_usb_now(&[]), OnUsbNow::Gone);
+        assert_eq!(on_usb_now(std::slice::from_ref(&keyboard)), OnUsbNow::Gone);
+        assert_eq!(
+            on_usb_now(&[keyboard.clone(), starting.clone()]),
+            OnUsbNow::Garmin {
+                product_id: 0x0003,
+                offers_mtp: false,
+                description: r#"091e:0003 "?"; interfaces: ff"#.into(),
+            }
+        );
+        assert_eq!(
+            on_usb_now(&[starting, keyboard, offering]),
+            OnUsbNow::Garmin {
+                product_id: 0x50a1,
+                offers_mtp: true,
+                description: r#"091e:50a1 "tactix 8"; interfaces: ff "MTP", 02"#.into(),
+            },
+            "the one that offers MTP is the watch"
+        );
     }
 
     /// The watch on USB with `devices` listed, and whether its opener (the
@@ -899,6 +1002,7 @@ mod tests {
         let phone = UsbDevice {
             vendor: 0x18d1,
             offers_mtp: true,
+            ..UsbDevice::default()
         };
         let (watch, opened) = on_usb_with(vec![phone]);
 

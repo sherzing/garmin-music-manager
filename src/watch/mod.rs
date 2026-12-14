@@ -52,6 +52,29 @@ pub trait Watch: Send + Sync + 'static {
     fn is_simulated(&self) -> bool {
         false
     }
+
+    /// What the system's own USB listing shows of the watch now, read
+    /// without opening anything, for the log. `None` when this watch has
+    /// no USB listing to look at (a simulated watch).
+    fn on_usb_now(&self) -> Option<OnUsbNow> {
+        None
+    }
+}
+
+/// What the system's USB listing shows of the watch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnUsbNow {
+    /// No Garmin device on USB.
+    Gone,
+    /// A Garmin device: the one that offers MTP, else the first.
+    Garmin {
+        product_id: u16,
+        offers_mtp: bool,
+        /// Its vendor and product id, product string and interfaces, such
+        /// as `091e:50a1 "tactix 8"; interfaces: ff "MTP", 02`. Never its
+        /// serial number.
+        description: String,
+    },
 }
 
 impl<W: Watch + ?Sized> Watch for Box<W> {
@@ -65,6 +88,10 @@ impl<W: Watch + ?Sized> Watch for Box<W> {
 
     fn is_simulated(&self) -> bool {
         (**self).is_simulated()
+    }
+
+    fn on_usb_now(&self) -> Option<OnUsbNow> {
+        (**self).on_usb_now()
     }
 }
 

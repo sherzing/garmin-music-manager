@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::{
-    Session, Space, Stop, Watch, WatchError, WatchFile, WatchPlaylist, WatchTiming, audio_files,
+    OnUsbNow, Session, Space, Stop, Watch, WatchError, WatchFile, WatchPlaylist, WatchTiming,
+    audio_files,
 };
 
 /// What the keeper last saw.
@@ -84,7 +85,12 @@ pub(crate) struct Keeper {
 }
 
 impl Keeper {
-    pub fn start(watch: Box<dyn Watch>, timing: WatchTiming, on_open: OnOpen) -> Keeper {
+    pub fn start(
+        watch: Box<dyn Watch>,
+        timing: WatchTiming,
+        on_open: OnOpen,
+        log: crate::Log,
+    ) -> Keeper {
         let shared = Arc::new(Shared {
             seen: Mutex::new(Seen::Looking),
         });
@@ -93,7 +99,7 @@ impl Keeper {
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("watch keeper".to_string())
-            .spawn(move || run(thread_shared, watch, timing, on_open, woken))
+            .spawn(move || run(thread_shared, watch, timing, on_open, woken, log))
             .expect("can start the watch keeper thread");
         Keeper {
             shared,
@@ -136,11 +142,28 @@ fn run(
     timing: WatchTiming,
     on_open: OnOpen,
     woken: mpsc::Receiver<Call>,
+    log: crate::Log,
 ) {
+    // The last line written for a watch not offering its storage: while it
+    // stays so, a new line only when what USB shows of it changed.
+    let last_not_offering: std::cell::RefCell<Option<String>> = Default::default();
     let set = |seen: Seen| {
         let mut last = shared.seen.lock().unwrap();
-        if std::mem::discriminant(&*last) != std::mem::discriminant(&seen) {
-            log(&seen);
+        let changed = std::mem::discriminant(&*last) != std::mem::discriminant(&seen);
+        if changed || matches!(seen, Seen::NotOffering { .. }) {
+            let on_usb = watch.on_usb_now();
+            if let Some(line) = line_for(&seen, on_usb.as_ref()) {
+                let mut last_line = last_not_offering.borrow_mut();
+                if matches!(seen, Seen::NotOffering { .. }) {
+                    if changed || last_line.as_deref() != Some(line.as_str()) {
+                        log.line(line.clone());
+                    }
+                    *last_line = Some(line);
+                } else {
+                    *last_line = None;
+                    log.line(line);
+                }
+            }
         }
         *last = seen;
     };
@@ -305,23 +328,55 @@ fn look(session: &mut dyn Session) -> Result<OnWatch, WatchError> {
     })
 }
 
-/// One line on stderr when the watch's state changes. Only the watch's name
-/// and counts: nothing read from the watch's identity file.
-fn log(seen: &Seen) {
-    match seen {
-        Seen::Looking => {}
-        Seen::None => eprintln!("gmm: no watch found"),
+/// The log line when the watch's state changes to `seen`. Only the watch's
+/// name and counts: nothing read from the watch's identity file.
+/// `on_usb` is what the system's USB listing shows now, when the watch has
+/// one.
+fn line_for(seen: &Seen, on_usb: Option<&OnUsbNow>) -> Option<String> {
+    Some(match seen {
+        Seen::Looking => return None,
+        Seen::None => "gmm: no watch found".to_string(),
         Seen::NotOffering { .. } => {
-            eprintln!("gmm: a Garmin watch is plugged in but not offering its music storage")
+            let line = "gmm: a Garmin watch is plugged in but not offering its music storage";
+            match on_usb {
+                Some(OnUsbNow::Garmin { description, .. }) => {
+                    format!("{line} (on USB: {description})")
+                }
+                Some(OnUsbNow::Gone) => format!("{line} (gone from USB)"),
+                None => line.to_string(),
+            }
         }
-        Seen::Held => eprintln!("gmm: another program holds the watch"),
-        Seen::Unplugged => eprintln!("gmm: the watch was unplugged"),
-        Seen::NotAnswering => eprintln!("gmm: the watch stopped answering; let go of it"),
-        Seen::Failed(why) => eprintln!("gmm: the watch: {why}"),
-        Seen::PluggedIn(on_watch) => eprintln!(
-            "gmm: watch plugged in: {}, {} audio files",
-            on_watch.name,
-            on_watch.files.len()
-        ),
+        Seen::Held => "gmm: another program holds the watch".to_string(),
+        Seen::Unplugged => lost_line("gmm: the watch was unplugged", on_usb),
+        Seen::NotAnswering => lost_line("gmm: the watch stopped answering; let go of it", on_usb),
+        Seen::Failed(why) => lost_line(&format!("gmm: the watch: {why}"), on_usb),
+        Seen::PluggedIn(on_watch) => {
+            let line = format!(
+                "gmm: watch plugged in: {}, {} audio files",
+                on_watch.name,
+                on_watch.files.len()
+            );
+            match on_usb {
+                Some(OnUsbNow::Garmin { product_id, .. }) => {
+                    format!("{line}; on USB: 091e:{product_id:04x}")
+                }
+                _ => line,
+            }
+        }
+    })
+}
+
+/// The line for a watch that was lost, with what USB shows at that moment:
+/// whether it left USB or is still there.
+fn lost_line(line: &str, on_usb: Option<&OnUsbNow>) -> String {
+    match on_usb {
+        None => line.to_string(),
+        Some(OnUsbNow::Gone) => format!("{line} (gone from USB)"),
+        Some(OnUsbNow::Garmin {
+            offers_mtp: true, ..
+        }) => format!("{line} (still on USB, offering MTP)"),
+        Some(OnUsbNow::Garmin {
+            offers_mtp: false, ..
+        }) => format!("{line} (still on USB, not offering MTP)"),
     }
 }

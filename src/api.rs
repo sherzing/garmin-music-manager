@@ -87,6 +87,8 @@ pub(crate) struct AppState {
     pub store: Arc<Store>,
     pub copier: crate::copy_api::Copier,
     pub tools: crate::copy::Tools,
+    /// Where the lines about copies go.
+    pub log: crate::Log,
 }
 
 pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {

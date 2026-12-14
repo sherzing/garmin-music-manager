@@ -81,14 +81,15 @@ fn watch_now(seen: &Seen) -> Option<WatchNow> {
     }
 }
 
-/// The plan for `ids` against the library and the watch as last seen.
-fn plan_for(state: &AppState, ids: &[String]) -> Result<copy::Plan, Response> {
+/// The plan for `ids` against the library and the watch as last seen, or
+/// why there is none.
+fn plan_for(state: &AppState, ids: &[String]) -> Result<copy::Plan, (StatusCode, String)> {
     let Some(now) = watch_now(&state.keeper.seen()) else {
-        return Err(refused(StatusCode::CONFLICT, NO_WATCH));
+        return Err((StatusCode::CONFLICT, NO_WATCH.to_string()));
     };
     let library = state.scanner.library();
     copy::plan(&library, ids, &now, &state.store.kept(), &state.tools)
-        .map_err(|e| refused(StatusCode::NOT_FOUND, e.to_string()))
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))
 }
 
 /// What a copy of the picks would do. Never touches the watch: it plans
@@ -96,8 +97,14 @@ fn plan_for(state: &AppState, ids: &[String]) -> Result<copy::Plan, Response> {
 async fn plan(State(state): State<Arc<AppState>>, Json(picks): Json<Picks>) -> Response {
     match plan_for(&state, &picks.ids) {
         Ok(plan) => Json(plan).into_response(),
-        Err(refusal) => refusal,
+        Err((status, why)) => refused(status, why),
     }
+}
+
+/// A copy that does not start: the page is told why, and so is the log.
+fn copy_refused(state: &AppState, status: StatusCode, why: &str) -> Response {
+    state.log.line(format!("gmm: copy refused: {why}"));
+    refused(status, why)
 }
 
 /// The copy that runs now, or the last one (`"state": "idle"` before the
@@ -116,25 +123,35 @@ async fn start(State(state): State<Arc<AppState>>, Json(picks): Json<Picks>) -> 
 fn start_copy(state: &AppState, ids: Vec<String>) -> Response {
     let mut current = state.copier.current.lock().unwrap();
     if current.running {
-        return refused(
+        return copy_refused(
+            state,
             StatusCode::CONFLICT,
             "A copy is running. Wait for it to end, or cancel it.",
         );
     }
     if ids.is_empty() {
-        return refused(StatusCode::BAD_REQUEST, "Nothing picked.");
+        return copy_refused(state, StatusCode::BAD_REQUEST, "Nothing picked.");
     }
     let plan = match plan_for(state, &ids) {
         Ok(plan) => plan,
-        Err(refusal) => return refusal,
+        Err((status, why)) => return copy_refused(state, status, &why),
     };
     if !plan.fits {
+        state
+            .log
+            .line(format!("gmm: copy refused: {}", plan.message));
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": plan.message, "plan": plan })),
         )
             .into_response();
     }
+    state.log.line(format!(
+        "gmm: copy started: {} item(s), {} file(s), {} list(s)",
+        plan.items.len(),
+        plan.files,
+        plan.lists
+    ));
     let progress = Progress::waiting(&plan);
     *current = Current {
         progress: progress.clone(),
@@ -146,6 +163,7 @@ fn start_copy(state: &AppState, ids: Vec<String>) -> Response {
     let tools = state.tools.clone();
     let shared = state.copier.current.clone();
     let job_progress = progress.clone();
+    let log = state.log.clone();
     state.keeper.run_job(Box::new(move |session| {
         match session {
             Ok(session) => {
@@ -153,9 +171,24 @@ fn start_copy(state: &AppState, ids: Vec<String>) -> Response {
             }
             Err(error) => job_progress.refuse(error.to_string()),
         }
-        Box::new(move || shared.lock().unwrap().running = false)
+        Box::new(move || {
+            log.line(format!(
+                "gmm: copy ended: {}",
+                ended(&job_progress.report())
+            ));
+            shared.lock().unwrap().running = false;
+        })
     }));
     (StatusCode::ACCEPTED, Json(progress.report())).into_response()
+}
+
+/// How a copy ended, for the log: the report's result line, and the
+/// reason it gives when that is not the line itself.
+fn ended(report: &Report) -> String {
+    match &report.reason {
+        Some(reason) if *reason != report.line => format!("{} {reason}", report.line),
+        _ => report.line.clone(),
+    }
 }
 
 /// Stops the running copy after the file it is on.
@@ -175,7 +208,11 @@ async fn cancel(State(state): State<Arc<AppState>>) -> Response {
 async fn retry(State(state): State<Arc<AppState>>) -> Response {
     let failed = state.copier.report().failed_ids();
     if failed.is_empty() {
-        return refused(StatusCode::CONFLICT, "Nothing to retry: no pick failed.");
+        return copy_refused(
+            &state,
+            StatusCode::CONFLICT,
+            "Nothing to retry: no pick failed.",
+        );
     }
     start_copy(&state, failed)
 }
