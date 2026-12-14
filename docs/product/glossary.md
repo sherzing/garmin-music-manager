@@ -28,6 +28,10 @@ _Avoid_: not in MTP mode, stuck, not mounted
 Asking a watch that is not offering its music storage to start its cable connection again, so that it does. Only ever done because I pressed the button.
 _Avoid_: reset, reconnect, restart the watch
 
+**Break**:
+The connection to the watch is lost for a moment and the watch is back at once, without me pulling the cable. The app shows nothing, and a copy goes on by itself.
+_Avoid_: disconnect, drop, glitch
+
 **Simulated watch**:
 A folder on the computer that stands in for the watch, for trying the app and for tests. The page marks it as simulated.
 _Avoid_: fake watch, mock, virtual watch
