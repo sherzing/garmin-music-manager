@@ -2077,3 +2077,721 @@ async fn with_something_ticked_a_page_older_than_the_app_says_so_and_reloads_on_
     .await;
     ui.close().await;
 }
+
+// ---------- removing from the watch (slice 03) ----------
+
+const ALBUM: &str = "music:Band/First Light";
+
+/// The text of the tray's removal part.
+async fn remove_part(ui: &Ui) -> String {
+    ui.text("#tray-remove").await
+}
+
+/// Waits until the tray's button `text` is there and off.
+async fn wait_button_off(ui: &Ui, text: &str) {
+    ui.wait_until(
+        &format!("the tray's button {text:?} is off"),
+        &format!(
+            "[...document.querySelectorAll('#tray button')].some(b => b.innerText.trim() === {} && b.disabled)",
+            harness::js_string(text)
+        ),
+        Duration::from_secs(10),
+    )
+    .await;
+}
+
+/// Spec RV1: one tick serves copy and remove. The album is partly on the
+/// watch (its first track, put there by another tool): the tray offers
+/// both, each with its own numbers, and Copy copies only what is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partly_there_album_offers_copy_and_remove_each_with_its_own_numbers() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+
+    pick(&ui, &[ALBUM]).await;
+
+    // Each file takes 32 KiB on the watch: 32,768 bytes.
+    ui.wait_for_text("#tray-remove", "1 file to remove. 32.8 kB comes free.")
+        .await;
+    ui.wait_for_text("#tray-line", "1 picked · 32.8 kB").await;
+    ui.wait_for_text("#tray-line", "free after the copy.").await;
+    let removal = remove_part(&ui).await;
+    assert!(removal.contains("First Light"), "{removal}");
+    assert!(removal.contains("free after the removal."), "{removal}");
+    assert!(
+        !removal.contains("free after the copy"),
+        "the removal part says the copy's numbers: {removal}"
+    );
+    wait_button_on(&ui, "Copy to the watch").await;
+    wait_button_on(&ui, "Remove from the watch").await;
+
+    // Copy copies the missing track only, and removes nothing.
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 1 copied.").await;
+    assert!(
+        ui.watch
+            .folder()
+            .join("Music/Band/First Light/morning.mp3")
+            .exists(),
+        "the copy removed the track that was there"
+    );
+    ui.close().await;
+}
+
+/// Whether the file at `path` (from the top of the watch) is on the watch.
+fn on_the_watch(ui: &Ui, path: &str) -> bool {
+    ui.watch.folder().join(path).exists()
+}
+
+const MORNING_ON_WATCH: &str = "Music/Band/First Light/morning.mp3";
+
+/// Spec RP4: removing takes two presses; a change of the ticks goes back
+/// to the first; a watch that changed in between gets nothing removed, the
+/// tray says so, shows the plan looked at again and is back at the first
+/// press.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_takes_two_presses_and_a_watch_that_changed_in_between_gets_nothing_removed() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(&ui, &[ALBUM]).await;
+    wait_button_on(&ui, "Remove from the watch").await;
+
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+
+    ui.wait_for_text(
+        "#tray-remove",
+        "Remove 1 file from the watch? This cannot be undone on the watch.",
+    )
+    .await;
+    wait_button_on(&ui, "Yes, remove 1 file").await;
+    assert!(on_the_watch(&ui, MORNING_ON_WATCH));
+    // A change of the ticks goes back to the first press.
+    pick(&ui, &["music:rain.mp3"]).await;
+    wait_button_on(&ui, "Remove from the watch").await;
+    assert!(!remove_part(&ui).await.contains("Yes, remove"));
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    wait_button_on(&ui, "Yes, remove 1 file").await;
+    // Behind the app's back, the watch gets the album's second track.
+    common::put(
+        ui.watch.folder(),
+        "Music/Band/First Light/evening.mp3",
+        "evening.mp3",
+    );
+
+    ui.click_button("#tray-remove", "Yes, remove 1 file").await;
+
+    ui.wait_for_text("#tray-remove", "The watch changed. Look again.")
+        .await;
+    ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    wait_button_on(&ui, "Remove from the watch").await;
+    assert!(on_the_watch(&ui, MORNING_ON_WATCH));
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.click_button("#tray-remove", "Yes, remove 2 files").await;
+    ui.wait_for_text("#tray", "2 of 2 removed.").await;
+    assert!(!on_the_watch(&ui, MORNING_ON_WATCH));
+    assert!(!on_the_watch(&ui, "Music/Band/First Light/evening.mp3"));
+    ui.close().await;
+}
+
+/// The ids of the ticked rows of the library list.
+async fn ticked_ids(ui: &Ui) -> Vec<String> {
+    ui.eval("[...document.querySelectorAll('#list [data-act=\"pick\"][aria-pressed=\"true\"]')].map(b => b.dataset.id)")
+        .await
+}
+
+/// Ticks `ids`, presses Remove and then Yes.
+async fn remove_ticked(ui: &Ui, ids: &[&str], files: &str) {
+    pick(ui, ids).await;
+    wait_button_on(ui, "Remove from the watch").await;
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.click_button("#tray-remove", &format!("Yes, remove {files}"))
+        .await;
+}
+
+/// Waits until the simulated watch holds a delete (10 s at most).
+async fn wait_for_a_held_delete(ui: &Ui) {
+    for _ in 0..200 {
+        if ui.watch.holding_a_delete() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the watch was asked for no delete within 10 s");
+}
+
+/// Spec RR2 and RR3: the removal shows its steps with Cancel while it runs,
+/// then the result; the ticks of what is gone are let go, the rest stays
+/// ticked, and the rows and the watch pane show what is on the watch now,
+/// without a reload.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_shows_its_steps_then_the_result_and_the_rows_show_as_not_on_the_watch() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Episode One").await;
+    set_mark(&ui).await;
+    ui.watch.hold_deletes(true);
+
+    remove_ticked(
+        &ui,
+        &[ALBUM, "podcast:Show/ep.mp3", "music:rain.mp3"],
+        "2 files",
+    )
+    .await;
+
+    wait_for_a_held_delete(&ui).await;
+    ui.wait_for_text("#tray", "0 of 2").await;
+    ui.wait_for_text("#tray", "Cancel after this file").await;
+    assert_eq!(step_of(&ui, "First Light").await, "waiting");
+    let ticking_off: bool = ui
+        .eval("document.querySelector('#list [data-act=\"pick\"][data-id=\"audiobook:Book\"]').disabled")
+        .await;
+    assert!(ticking_off, "a row can be ticked while the removal runs");
+    // The watch pane's ticks are off too, and dimmed like the library's.
+    let pane: (bool, String) = ui
+        .eval(&format!(
+            "(b => [b.disabled, getComputedStyle(b.querySelector('.box')).opacity])(document.querySelector({}))",
+            harness::js_string(&pane_tick(MIXTAPE_ON_WATCH))
+        ))
+        .await;
+    assert_eq!(
+        pane,
+        (true, "0.5".to_string()),
+        "the watch pane's tick while the removal runs"
+    );
+    ui.watch.hold_deletes(false);
+    ui.wait_for_text("#tray", "2 of 2 removed.").await;
+    ui.wait_for_text("#tray", "free now.").await;
+    assert_eq!(step_of(&ui, "First Light").await, "removed");
+    assert_eq!(step_of(&ui, "Episode One").await, "removed");
+    ui.wait_until(
+        "only rain.mp3 is still ticked",
+        "(ids => ids.length === 1 && ids[0] === 'music:rain.mp3')([...document.querySelectorAll('#list [data-act=\"pick\"][aria-pressed=\"true\"]')].map(b => b.dataset.id))",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert_eq!(mark_of(&ui, "First Light").await, "");
+    assert_eq!(mark_of(&ui, "Episode One").await, "");
+    ui.wait_until(
+        "the watch pane no longer lists the episode",
+        "!document.querySelector('#watch').innerText.includes('Episode One')",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert!(!on_the_watch(&ui, MORNING_ON_WATCH));
+    assert!(
+        ui.eval::<bool>("window.__mark === true").await,
+        "the page reloaded"
+    );
+    assert_eq!(ticked_ids(&ui).await, ["music:rain.mp3"]);
+    ui.close().await;
+}
+
+/// Spec RR8: Cancel stops after the file being removed; what is gone stays
+/// gone, the result says how many are left, and what is left stays ticked.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_after_the_file_being_removed_and_what_is_left_stays_ticked() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Episode One").await;
+    ui.watch.hold_deletes(true);
+    remove_ticked(&ui, &[ALBUM, "podcast:Show/ep.mp3"], "2 files").await;
+    wait_for_a_held_delete(&ui).await;
+
+    ui.click_button("#tray", "Cancel after this file").await;
+
+    ui.wait_for_text("#tray", "Stopping after this file").await;
+    ui.watch.hold_deletes(false);
+    ui.wait_for_text("#tray", "Cancelled. 1 of 2 removed, 1 left.")
+        .await;
+    assert_eq!(step_of(&ui, "First Light").await, "removed");
+    assert_eq!(step_of(&ui, "Episode One").await, "left on the watch");
+    ui.wait_until(
+        "only the episode is still ticked",
+        "(ids => ids.length === 1 && ids[0] === 'podcast:Show/ep.mp3')([...document.querySelectorAll('#list [data-act=\"pick\"][aria-pressed=\"true\"]')].map(b => b.dataset.id))",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert!(!on_the_watch(&ui, MORNING_ON_WATCH));
+    assert!(on_the_watch(&ui, "Podcasts/Show/episode.mp3"));
+    // Closed, the tray offers to remove what is left.
+    ui.click_button("#tray", "Close").await;
+    ui.wait_for_text("#tray-remove", "1 file to remove.").await;
+    assert!(remove_part(&ui).await.contains("Episode One"));
+    ui.close().await;
+}
+
+const MIXTAPE_ON_WATCH: &str = "Music/Other/mixtape.ogg";
+const GYM_ON_WATCH: &str = "Music/Gym.m3u";
+
+/// The default setup, and on the watch a list another tool wrote, `Gym`,
+/// that names the file that is not in the library.
+fn with_a_list_from_elsewhere() -> Setup {
+    Setup {
+        prepare: Some(Box::new(
+            |watch: &garmin_music_manager::watch::simulated::SimulatedWatch| {
+                std::fs::write(
+                    watch.folder().join(GYM_ON_WATCH),
+                    format!("0:/{}\r\n", MIXTAPE_ON_WATCH.to_uppercase()),
+                )
+                .unwrap();
+            },
+        )),
+        ..Setup::default()
+    }
+}
+
+/// The selector of the watch pane's tick of `path`.
+fn pane_tick(path: &str) -> String {
+    format!(
+        "#watch [data-act=\"pick-watch\"][data-id={}]",
+        harness::js_string(path)
+    )
+}
+
+/// The watch paths of the ticks in the watch pane, ticked or not, in order.
+async fn pane_ticks(ui: &Ui, pressed: bool) -> Vec<String> {
+    ui.eval(&format!(
+        "[...document.querySelectorAll('#watch [data-act=\"pick-watch\"]')].filter(b => b.getAttribute('aria-pressed') === '{pressed}' || {all}).map(b => b.dataset.id)",
+        all = !pressed
+    ))
+    .await
+}
+
+/// Spec RV4: in the watch pane a file that is not in the library and a
+/// playlist each have a tick, kept apart from the library's ticks, and
+/// what they tick is in the removal part. A page older than the app counts
+/// them as ticked (spec PV7 of slice 02).
+#[tokio::test(flavor = "multi_thread")]
+async fn in_the_watch_pane_a_file_not_in_the_library_and_a_playlist_each_have_a_tick() {
+    let ui = Ui::open(with_a_list_from_elsewhere()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Gym").await;
+
+    // Files that are in the library are ticked in the library, not here.
+    assert_eq!(
+        pane_ticks(&ui, false).await,
+        [MIXTAPE_ON_WATCH, GYM_ON_WATCH]
+    );
+    ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
+    ui.click(&pane_tick(GYM_ON_WATCH)).await;
+
+    ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+        .await;
+    let removal = remove_part(&ui).await;
+    assert!(removal.contains("mixtape.ogg"), "{removal}");
+    assert!(removal.contains("Gym"), "{removal}");
+    assert_eq!(
+        pane_ticks(&ui, true).await,
+        [MIXTAPE_ON_WATCH, GYM_ON_WATCH]
+    );
+    assert!(ticked_ids(&ui).await.is_empty());
+    set_mark(&ui).await;
+    ui.pretend_the_app_was_updated();
+    ui.wait_for_text("#libnotes", UPDATED).await;
+    assert!(ui.eval::<bool>("window.__mark === true").await);
+    ui.close().await;
+}
+
+/// Whether the tick of "The watch holds the only copy" is set; `None` when
+/// the tray has none.
+async fn only_copy_tick(ui: &Ui) -> Option<bool> {
+    let pressed = ui
+        .eval::<String>(
+            "(b => b ? b.getAttribute('aria-pressed') : '')(document.querySelector('#tray-remove [data-act=\"only-copies\"]'))",
+        )
+        .await;
+    (!pressed.is_empty()).then(|| pressed == "true")
+}
+
+/// Spec RP2, RP3: what only the watch holds is listed apart with its own
+/// tick, off at first; without it, it stays and the rest still goes. The
+/// tick goes back to off when the watch-pane ticks change and after a
+/// removal. A list from elsewhere that names a file about to go gets its
+/// line.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_only_the_watch_holds_goes_only_with_its_own_tick() {
+    let ui = Ui::open(with_a_list_from_elsewhere()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Gym").await;
+    pick(&ui, &[ALBUM]).await;
+    ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
+
+    ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+        .await;
+    ui.wait_for_text("#tray-remove", "1 file to remove.").await;
+    assert_eq!(only_copy_tick(&ui).await, Some(false));
+    let removal = remove_part(&ui).await;
+    assert!(
+        removal.contains("Folders left empty are removed too."),
+        "{removal}"
+    );
+    ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
+    ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    ui.wait_for_text(
+        "#tray-remove",
+        "Gym: Names 1 of these and is left as it is.",
+    )
+    .await;
+    assert_eq!(only_copy_tick(&ui).await, Some(true));
+    // A change of the watch-pane ticks sets it back to off.
+    ui.click(&pane_tick(GYM_ON_WATCH)).await;
+    ui.wait_until(
+        "the only-copy tick is off again",
+        "document.querySelector('#tray-remove [data-act=\"only-copies\"][aria-pressed=\"false\"]')",
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.click(&pane_tick(GYM_ON_WATCH)).await;
+    ui.wait_for_text("#tray-remove", "1 file to remove.").await;
+
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.click_button("#tray-remove", "Yes, remove 1 file").await;
+
+    ui.wait_for_text("#tray", "1 of 1 removed.").await;
+    assert!(!on_the_watch(&ui, MORNING_ON_WATCH));
+    assert!(on_the_watch(&ui, MIXTAPE_ON_WATCH));
+    ui.click_button("#tray", "Close").await;
+    ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+        .await;
+    assert_eq!(pane_ticks(&ui, true).await, [MIXTAPE_ON_WATCH]);
+    assert_eq!(only_copy_tick(&ui).await, Some(false));
+    ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
+    ui.wait_for_text("#tray-remove", "1 file to remove.").await;
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.click_button("#tray-remove", "Yes, remove 1 file").await;
+    ui.wait_for_text("#tray", "1 of 1 removed.").await;
+    assert!(!on_the_watch(&ui, MIXTAPE_ON_WATCH));
+    ui.wait_until(
+        "the watch pane no longer lists the file",
+        "!document.querySelector('#watch').innerText.includes('mixtape')",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert!(pane_ticks(&ui, true).await.is_empty());
+    ui.close().await;
+}
+
+/// Spec RV3: one button ticks every episode and book that is finished and
+/// on the watch, whatever the filters show, and the tray lists them by
+/// name. With no watch it is off.
+#[tokio::test(flavor = "multi_thread")]
+async fn pick_all_finished_on_the_watch_ticks_them_whatever_the_filters_show() {
+    let mut on_watch = Setup::default().on_watch;
+    on_watch.push(("Audiobooks/Book/01.m4b".into(), "book.m4b"));
+    let ui = Ui::open(Setup {
+        on_watch,
+        ..Setup::default()
+    })
+    .await;
+    // Finished: the episode and the book on the watch, and an episode
+    // that is not on the watch.
+    ui.store
+        .set(
+            &[
+                "podcast:Show/ep.mp3".to_string(),
+                "podcast:Show/chat.mp3".to_string(),
+                "audiobook:Book".to_string(),
+            ],
+            garmin_music_manager::store::Listening::Finished,
+        )
+        .unwrap();
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Fixture Book").await;
+    // Only music is shown.
+    ui.click_button("#filters", "Music").await;
+    wait_not_listed(&ui, "Fixture Book").await;
+
+    ui.click_button("#filters", "Pick all finished on the watch")
+        .await;
+
+    ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    let removal = remove_part(&ui).await;
+    assert!(removal.contains("Episode One"), "{removal}");
+    assert!(removal.contains("Fixture Book"), "{removal}");
+    assert!(!removal.contains("chat"), "{removal}");
+    ui.click_button("#filters", "All").await;
+    wait_listed(&ui, "Fixture Book").await;
+    let mut ticked = ticked_ids(&ui).await;
+    ticked.sort();
+    assert_eq!(ticked, ["audiobook:Book", "podcast:Show/ep.mp3"]);
+    ui.watch.unplug();
+    ui.wait_until(
+        "the button is off with no watch",
+        "[...document.querySelectorAll('#filters button')].some(b => b.innerText.trim() === 'Pick all finished on the watch' && b.disabled)",
+        Duration::from_secs(10),
+    )
+    .await;
+    ui.close().await;
+}
+
+/// Sends `body` to `path` from the page, as another window of the app
+/// would; gives the answer's status code.
+async fn post_from_another_window(ui: &Ui, path: &str, body: &str) -> u16 {
+    ui.eval(&format!(
+        "fetch({}, {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: {}}}).then(r => r.status)",
+        harness::js_string(path),
+        harness::js_string(body)
+    ))
+    .await
+}
+
+/// Whether the tray has an on button `text`.
+async fn button_on(ui: &Ui, text: &str) -> bool {
+    ui.eval(&format!(
+        "[...document.querySelectorAll('#tray button')].some(b => b.innerText.trim() === {} && !b.disabled)",
+        harness::js_string(text)
+    ))
+    .await
+}
+
+/// Spec RP5: a copy running (here one another window started) or no
+/// watch: Remove is off and the line says why. A removal another window
+/// started shows in the tray, and Copy is off while it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_is_off_with_the_reason_while_a_copy_runs_or_with_no_watch() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(&ui, &[ALBUM]).await;
+    wait_button_on(&ui, "Remove from the watch").await;
+    ui.watch.hold_sends(true);
+
+    let started =
+        post_from_another_window(&ui, "/api/copy", r#"{"ids": ["music:rain.mp3"]}"#).await;
+
+    assert_eq!(started, 202);
+    ui.wait_for_text(
+        "#tray-remove",
+        "A copy is running. Remove is off until it ends.",
+    )
+    .await;
+    wait_button_off(&ui, "Remove from the watch").await;
+    ui.watch.hold_sends(false);
+    wait_button_on(&ui, "Remove from the watch").await;
+
+    // A removal from another window: this page follows it, and Copy is off.
+    ui.watch.hold_deletes(true);
+    let plan: serde_json::Value = ui
+        .eval(r#"fetch('/api/remove/plan', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{"ids": ["music:Band/First Light"]}'}).then(r => r.json())"#)
+        .await;
+    let body = serde_json::json!({"ids": [ALBUM], "key": plan["key"]}).to_string();
+    assert_eq!(
+        post_from_another_window(&ui, "/api/remove", &body).await,
+        202
+    );
+    ui.wait_for_text("#tray", "Cancel after this file").await;
+    assert!(!button_on(&ui, "Copy to the watch").await);
+    ui.watch.hold_deletes(false);
+    ui.wait_for_text("#tray", "1 of 1 removed.").await;
+    ui.click_button("#tray", "Close").await;
+
+    // No watch.
+    pick(&ui, &["podcast:Show/ep.mp3"]).await;
+    wait_button_on(&ui, "Remove from the watch").await;
+    ui.watch.unplug();
+    ui.wait_for_text("#tray-remove", "Plug in the watch to remove.")
+        .await;
+    wait_button_off(&ui, "Remove from the watch").await;
+    ui.close().await;
+}
+
+/// Spec RR5: an unplug during a removal stops it; the result says how many
+/// were removed and how many are left, and what is left stays ticked, ready
+/// to be removed once the watch is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unplug_stops_the_removal_and_what_is_left_stays_ticked() {
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Episode One").await;
+    ui.watch.unplug_after_deletes(1);
+
+    remove_ticked(&ui, &[ALBUM, "podcast:Show/ep.mp3"], "2 files").await;
+
+    ui.wait_for_text("#tray", "1 of 2 removed, 1 left.").await;
+    let tray = ui.text("#tray").await;
+    assert!(tray.contains("Stopped: "), "{tray}");
+    assert!(tray.contains("What is left stays ticked."), "{tray}");
+    assert_eq!(step_of(&ui, "First Light").await, "removed");
+    assert_eq!(step_of(&ui, "Episode One").await, "left on the watch");
+    ui.wait_until(
+        "only the episode is still ticked",
+        "(ids => ids.length === 1 && ids[0] === 'podcast:Show/ep.mp3')([...document.querySelectorAll('#list [data-act=\"pick\"][aria-pressed=\"true\"]')].map(b => b.dataset.id))",
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.watch.plug_in();
+    ui.wait_for_text("#watch", "Episode One").await;
+    ui.click_button("#tray", "Close").await;
+    ui.wait_for_text("#tray-remove", "1 file to remove.").await;
+    wait_button_on(&ui, "Remove from the watch").await;
+    ui.close().await;
+}
+
+/// Spec RV2: with the place filter on "On the watch" the list is what is on
+/// the watch, an episode shows its listening state there, and every row
+/// can be ticked for removing, the file that is not in the library too.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_the_watch_lists_what_is_there_with_the_listening_state_and_every_row_can_be_ticked() {
+    let ui = Ui::open(Setup::default()).await;
+    ui.store
+        .set(
+            &["podcast:Show/ep.mp3".to_string()],
+            garmin_music_manager::store::Listening::Finished,
+        )
+        .unwrap();
+    wait_listed(&ui, "Rain Song").await;
+
+    ui.click_button("#filters", "On the watch").await;
+
+    wait_not_listed(&ui, "Rain Song").await;
+    assert_eq!(
+        listening_shown(&ui, "podcast:Show/ep.mp3").await,
+        "finished"
+    );
+    for listed in ["First Light", "Episode One", "mixtape"] {
+        assert!(position(&ui, listed).await.is_some(), "{listed}");
+    }
+    pick(&ui, &[ALBUM, "podcast:Show/ep.mp3"]).await;
+    ui.click(&format!(
+        "#list [data-act=\"pick-watch\"][data-id={}]",
+        harness::js_string(MIXTAPE_ON_WATCH)
+    ))
+    .await;
+    ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+        .await;
+    // The file not in the library is ticked in the watch pane too: one tick.
+    assert_eq!(pane_ticks(&ui, true).await, [MIXTAPE_ON_WATCH]);
+    ui.close().await;
+}
+
+/// Spec RR2: a file the watch refuses to delete is named with the reason,
+/// and the others still go. The watch's folder `Music/Other` is made
+/// read-only, so the simulated watch cannot delete the file in it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_watch_refuses_to_delete_is_named_with_the_reason_and_the_rest_goes() {
+    use std::os::unix::fs::PermissionsExt;
+    let ui = Ui::open(Setup::default()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "mixtape").await;
+    let other = ui.watch.folder().join("Music/Other");
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
+    pick(&ui, &[ALBUM]).await;
+    ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
+    ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+        .await;
+    ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
+
+    ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.click_button("#tray-remove", "Yes, remove 2 files").await;
+
+    ui.wait_for_text("#tray", "1 of 2 removed. 1 refused by the watch.")
+        .await;
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(step_of(&ui, "First Light").await, "removed");
+    let refused = step_of(&ui, "mixtape.ogg").await;
+    assert!(
+        refused.starts_with("the watch") || refused.contains("refused"),
+        "{refused}"
+    );
+    assert!(on_the_watch(&ui, MIXTAPE_ON_WATCH));
+    // What the watch refused stays ticked.
+    ui.wait_until(
+        "the file the watch refused is still ticked",
+        &format!(
+            "document.querySelector({}).getAttribute('aria-pressed') === 'true'",
+            harness::js_string(&pane_tick(MIXTAPE_ON_WATCH))
+        ),
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.close().await;
+}
+
+/// Not a check: saves the tray in the states of a removal for the review.
+/// Run with `cargo test --test browser -- --ignored --exact
+/// screenshots_of_removing_for_the_review`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the review screenshots under docs/"]
+async fn screenshots_of_removing_for_the_review() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/sdlc/03-remove-from-watch/screenshots");
+    let mut setup = with_a_list_from_elsewhere();
+    setup
+        .on_watch
+        .push(("Audiobooks/Book/01.m4b".into(), "book.m4b"));
+    setup.width = 1280;
+    setup.height = 800;
+    let ui = Ui::open(setup).await;
+    ui.store
+        .set(
+            &[
+                "podcast:Show/ep.mp3".to_string(),
+                "audiobook:Book".to_string(),
+            ],
+            garmin_music_manager::store::Listening::Finished,
+        )
+        .unwrap();
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Gym").await;
+
+    // both: a partly-there album and a track not on the watch.
+    pick(&ui, &[ALBUM, "music:rain.mp3"]).await;
+    ui.wait_for_text("#tray-remove", "1 file to remove.").await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.screenshot(&folder.join("1-copy-and-remove.png")).await;
+    // only copies, with their tick set, and a list from elsewhere touched.
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
+    ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+        .await;
+    ui.screenshot(&folder.join("2-only-copy-off.png")).await;
+    ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
+    ui.wait_for_text("#tray-remove", "Gym: Names 1 of these")
+        .await;
+    ui.screenshot(&folder.join("3-only-copy-on.png")).await;
+    // the second press.
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.wait_for_text("#tray-remove", "This cannot be undone")
+        .await;
+    ui.screenshot(&folder.join("4-second-press.png")).await;
+    // running, then the result with a file the watch refused.
+    let other = ui.watch.folder().join("Music/Other");
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
+    ui.watch.hold_deletes(true);
+    ui.click_button("#tray-remove", "Yes, remove 2 files").await;
+    wait_for_a_held_delete(&ui).await;
+    ui.wait_for_text("#tray", "Cancel after this file").await;
+    ui.screenshot(&folder.join("5-running.png")).await;
+    ui.watch.hold_deletes(false);
+    ui.wait_for_text("#tray", "refused by the watch").await;
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ui.screenshot(&folder.join("6-result.png")).await;
+    ui.click_button("#tray", "Close").await;
+    // pick all finished on the watch.
+    ui.click_button("#tray", "Clear").await;
+    ui.click_button("#filters", "Pick all finished on the watch")
+        .await;
+    ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    ui.screenshot(&folder.join("7-all-finished.png")).await;
+    // no watch.
+    ui.watch.unplug();
+    ui.wait_for_text("#tray-remove", "Plug in the watch to remove.")
+        .await;
+    ui.screenshot(&folder.join("8-no-watch.png")).await;
+    ui.close().await;
+}

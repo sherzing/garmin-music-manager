@@ -107,7 +107,7 @@ span.bad{color:var(--bad)}
 .A>.panel:first-child{position:sticky;top:20px;max-height:calc(100vh - 40px);overflow:auto}
 .A .tray{position:sticky;bottom:0;background:var(--panel);padding-bottom:4px;margin-bottom:-4px}
 .A .wl .row{grid-template-columns:minmax(0,1fr) 74px;gap:10px}
-.A .wl .row .nopick{padding-left:0}
+.A .wl .row .nopick{padding-left:26px} /* lined up with the rows that have a tick */
 .A .wl .row.wlist{grid-template-columns:minmax(0,1fr)}
 details>summary.label{cursor:pointer;list-style:none;border-radius:4px}
 details>summary.label::-webkit-details-marker{display:none}
@@ -120,3 +120,21 @@ details>summary.label:hover{color:var(--muted)}
   .A{grid-template-columns:1fr}
   .A .filters{grid-template-columns:1fr}
 }
+
+/* The removal part of the tray (slice 03) */
+#tray-remove.apart:not(:empty){border-top:1px dashed var(--line);margin-top:10px;padding-top:10px}
+#tray-remove .msg{padding:0 0 6px}
+#tray-remove .going{margin:4px 0 8px;max-height:9.5em;overflow:auto}
+#tray-remove .only{margin:0 0 8px}
+#tray-remove .only .going{margin-top:0}
+.A .wl .row .pick{padding:6px 0}
+#tray-remove .opt.tick{justify-content:flex-start;gap:12px;width:auto;padding-left:0}
+#tray-remove .opt.tick::after{content:none}
+#tray-remove .opt.tick[aria-pressed="true"] .box{background:var(--accent);border-color:var(--accent)}
+#tray-remove .note{margin:0 0 6px}
+.opt.pickall{margin-top:6px;border:1px solid var(--line);justify-content:center;text-align:center}
+.opt.pickall::after{content:none}
+/* The tray never takes more than about half the window: it scrolls inside
+   itself, and the rows with its buttons stay in view at its foot. */
+.A .tray{max-height:55vh;overflow:auto;overscroll-behavior:contain;scroll-padding-bottom:64px}
+#tray-remove .trayline,#tray.job>.trayline{position:sticky;bottom:0;background:var(--panel);padding:6px 0 4px}

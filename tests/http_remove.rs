@@ -396,6 +396,29 @@ async fn a_removal_is_refused_while_a_copy_runs() {
     );
 }
 
+/// Spec RP5: the status says a copy runs (or waits for the watch), so the
+/// page can turn Remove off and say why, also for a copy another window
+/// started.
+#[tokio::test]
+async fn the_status_says_a_copy_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    let switches = watch.clone();
+    let (app, _log) = app_with_copies(dir.path(), watch, fast_watch_timing()).await;
+    let (_, before) = get_json(&app, "/api/status").await;
+    switches.hold_sends(true);
+    post_body(&app, "/api/copy", json!({ "ids": ["podcast:Show/ep.mp3"] })).await;
+
+    let (_, status) = get_json(&app, "/api/status").await;
+    switches.hold_sends(false);
+    wait_for("/api/copy", &app, |c| c["state"] != "running").await;
+    let (_, after) = get_json(&app, "/api/status").await;
+
+    assert_eq!(before["copying"], false, "{before}");
+    assert_eq!(status["copying"], true, "{status}");
+    assert_eq!(after["copying"], false, "{after}");
+}
+
 /// Spec RP5: also while a copy the connection broke waits for the watch.
 #[tokio::test]
 async fn a_removal_is_refused_while_a_copy_waits_for_the_watch_to_come_back() {

@@ -24,7 +24,7 @@ function rememberReload(build) {
 /** Whether to reload for the app's newer `build` without asking: nothing
  * ticked, and not reloaded for it before. */
 function reloadsByItself(build) {
-  if (S.picks.size) return false;
+  if (ticked()) return false;
   const done = reloadedFor();
   return done !== undefined && done !== build && rememberReload(build);
 }
@@ -60,6 +60,9 @@ const api = {
     if (f.listening !== 'any') p.set('listening', f.listening);
     return api.get(`/api/library?${p}`);
   },
+  /** Every episode and book that is finished and on the watch, whatever
+   * the filters show. */
+  finishedOnWatch: () => api.get(`/api/library?${new URLSearchParams({q: '', kind: 'all', place: 'on_watch', listening: 'finished'})}`),
   rescan: () => api.post('/api/library/rescan'),
   album: id => api.get(`/api/library/album?id=${encodeURIComponent(id)}`),
   playlist: id => api.get(`/api/library/playlist?id=${encodeURIComponent(id)}`),
@@ -70,6 +73,10 @@ const api = {
   retryCopy: () => api.post('/api/copy/retry'),
   step: id => api.post('/api/listening/step', {id}),
   setListening: (ids, listening) => api.post('/api/listening/set', {ids, listening}),
+  removalPlan: picks => api.post('/api/remove/plan', picks),
+  startRemoval: (picks, key) => api.post('/api/remove', {...picks, key}),
+  removalNow: () => api.get('/api/remove'),
+  cancelRemoval: () => api.post('/api/remove/cancel'),
 };
 
 // ---------- state ----------
@@ -84,16 +91,27 @@ const S = {
   expanded: new Set(), // albums opened to their tracks; shows closed (see isOpen)
   albums: new Map(),   // album id -> its tracks, once fetched
   playlists: new Map(), // playlist id -> its entries, once fetched
-  picks: new Set(),    // ids of picked albums, tracks, episodes and books
+  picks: new Set(),    // ids of picked albums, tracks, episodes, books and playlists
+  watchPicks: new Set(), // watch paths ticked in the watch pane: files not in the library, and lists
+  onlyCopies: false,   // the tick of "The watch holds the only copy": off at first
   plan: null,          // the last /api/copy/plan, for the picks in planFor
   planFor: '',
   planError: '',
   copy: null,          // the copy the tray shows (the last /api/copy), until Close
   cancelling: false,
+  removalPlan: null,   // the last /api/remove/plan, for the picks in removalPlanFor
+  removalPlanFor: '',
+  removalPlanError: '',
+  confirming: '',      // the second press is offered for this plan key and these picks
+  removalNote: '',     // "The watch changed. Look again.", until the next press or tick
+  removal: null,       // the removal the tray shows (the last /api/remove), until Close
+  stopping: false,
   problems: new Map(), // what failed -> the error's text: one line each
   folds: new Map(),    // kind -> whether its watch section is open, once the user chose
 };
 const plugged = () => !!(S.status && S.status.watch.state === 'plugged_in');
+/** Whether anything is ticked: in the library or in the watch pane. */
+const ticked = () => S.picks.size + S.watchPicks.size > 0;
 /** Whether the kind chosen has a listening state: music and playlists have none. */
 const hasListening = () => S.filters.kind !== 'music' && S.filters.kind !== 'playlists';
 
@@ -169,10 +187,23 @@ function unreadable(w) {
   return `<p class="msg warn"><strong>${n} on the watch could not be read: ${folders.map(esc).join(', ')}</strong></p>`;
 }
 
+/** A tick in the watch pane, by watch path (spec RV4): kept apart from
+ * the library's ticks. `text` is the row's title and line. */
+function watchTick(path, text) {
+  const picked = S.watchPicks.has(path);
+  return `<button class="pick" data-act="pick-watch" data-id="${esc(path)}" aria-pressed="${picked}"${busy() ? ' disabled' : ''}>
+    <span class="box"></span><span>${text}</span></button>`;
+}
+
 function watchRow(f) {
   const by = f.kind === 'music' ? [f.artist, f.album] : [f.album || f.artist];
   const sub = by.filter(Boolean).map(esc).concat(f.in_library ? [] : ['not in the library']).join(' · ');
-  return `<div class="row"><span class="nopick"><span class="t">${esc(f.title || fileName(f.path))}</span><span class="sub">${sub || '&nbsp;'}</span></span>
+  const text = `<span class="t">${esc(f.title || fileName(f.path))}</span><span class="sub">${sub || '&nbsp;'}</span>`;
+  // A file in the library is ticked in the library; one that is not, here.
+  if (!f.in_library) {
+    return `<div class="row${S.watchPicks.has(f.path) ? ' picked' : ''}${busy() ? ' onw' : ''}">${watchTick(f.path, text)}<span class="meta">${size(f.size)}</span></div>`;
+  }
+  return `<div class="row"><span class="nopick">${text}</span>
     <span class="meta">${size(f.size)}</span></div>`;
 }
 
@@ -181,7 +212,7 @@ function watchRow(f) {
 function watchListRow(l) {
   const sub = (l.readable ? [plural(l.tracks, 'track', 'tracks')] : ['cannot be read'])
     .concat(l.ours ? [] : ['not put there by this tool']).join(' · ');
-  return `<div class="row wlist"><span class="nopick"><span class="t">${esc(l.name)}</span><span class="sub">${esc(sub)}</span></span></div>`;
+  return `<div class="row wlist${S.watchPicks.has(l.path) ? ' picked' : ''}${busy() ? ' onw' : ''}">${watchTick(l.path, `<span class="t">${esc(l.name)}</span><span class="sub">${esc(sub)}</span>`)}</div>`;
 }
 
 function watchProblem(w) {
@@ -244,7 +275,9 @@ function renderFilters() {
   for (const f of FILTERS) {
     draw(box.querySelector(`[data-group="${f.group}"]`), `<p class="label">${f.label}</p>${
       Object.entries(f.options).map(([value, name]) =>
-        `<button class="opt" data-act="filter" data-group="${f.group}" data-value="${value}" aria-pressed="${S.filters[f.group] === value}"${f.off && f.off() ? ' disabled' : ''}>${name}</button>`).join('')}`);
+        `<button class="opt" data-act="filter" data-group="${f.group}" data-value="${value}" aria-pressed="${S.filters[f.group] === value}"${f.off && f.off() ? ' disabled' : ''}>${name}</button>`).join('')}${
+      // Ticks what is done with, for removing it (spec RV3); not a filter.
+      f.group === 'listening' ? `<button class="opt pickall" data-act="pick-finished"${!plugged() || busy() ? ' disabled' : ''}>Pick all finished on the watch</button>` : ''}`);
   }
 }
 
@@ -358,10 +391,14 @@ function rowHtml(r) {
       break;
   }
   const inPickedAlbum = !!(r.album && S.picks.has(r.album.id));
-  const locked = placed === 'yes' || inPickedAlbum || copying();
-  const picked = S.picks.has(u.id) || inPickedAlbum;
+  // What is on the watch is ticked too, for removing it (spec RV1).
+  const locked = inPickedAlbum || busy();
+  // A file on the watch that is not in the library is ticked by its watch
+  // path, as in the watch pane: the same tick.
+  const foreign = r.type === 'foreign';
+  const picked = foreign ? S.watchPicks.has(u.path) : S.picks.has(u.id) || inPickedAlbum;
   return `<div class="row${r.child ? ' child' : ''}${picked ? ' picked' : ''}${locked ? ' onw' : ''}" role="listitem">
-    <button class="pick" data-act="pick" data-id="${esc(u.id || '')}" aria-pressed="${picked}"${locked || r.type === 'foreign' ? ' disabled' : ''}>
+    <button class="pick" data-act="${foreign ? 'pick-watch' : 'pick'}" data-id="${esc((foreign ? u.path : u.id) || '')}" aria-pressed="${picked}"${locked ? ' disabled' : ''}>
     <span class="box"></span><span><span class="t">${esc(title)}</span><span class="sub">${sub || '&nbsp;'}</span></span></button>
     <span class="meta">${bytes == null ? '' : size(bytes)}</span>${third || '<span></span>'}${mark ?? where(placed, why)}</div>`;
 }
@@ -499,23 +536,39 @@ async function loadLibrary(fresh = false) {
 const picksKey = () => JSON.stringify([...S.picks]);
 /** The plan for the picks as they are now, or null while it is asked for. */
 const currentPlan = () => (S.plan && S.planFor === picksKey() ? S.plan : null);
+/** What a removal takes: the library ticks, the watch-pane ticks and the
+ * tick of "The watch holds the only copy". */
+const removalPicks = () => ({ids: [...S.picks], watch_paths: [...S.watchPicks], only_copies: S.onlyCopies});
+const removalKey = () => JSON.stringify(removalPicks());
+/** The removal plan for the ticks as they are now, or null while it is asked for. */
+const currentRemovalPlan = () => (S.removalPlan && S.removalPlanFor === removalKey() ? S.removalPlan : null);
 
 const PLAN_DEBOUNCE_MS = 120;
 let planTimer = 0, planAsked = 0;
-/** Asks for the plan of the picks, lightly debounced: a quick run of clicks sends one. */
+/**
+ * Asks for both plans of the ticks, lightly debounced: a quick run of
+ * clicks sends one of each. The copy's plan for the library ticks, the
+ * removal's for those and the watch-pane ticks (spec RV1).
+ */
 function askPlan() {
   clearTimeout(planTimer);
   S.planError = '';
-  if (S.picks.size && plugged()) {
-    planTimer = setTimeout(async () => {
-      const key = picksKey(), mine = ++planAsked;
-      try {
-        const plan = await api.plan(JSON.parse(key));
-        if (mine === planAsked) { S.plan = plan; S.planFor = key; }
-      } catch (e) {
-        if (mine === planAsked) S.planError = e.message;
+  S.removalPlanError = '';
+  if (ticked() && plugged()) {
+    planTimer = setTimeout(() => {
+      const key = picksKey(), rkey = removalKey(), mine = ++planAsked;
+      if (S.picks.size) {
+        api.plan(JSON.parse(key)).then(plan => {
+          if (mine === planAsked) { S.plan = plan; S.planFor = key; }
+        }, e => {
+          if (mine === planAsked) S.planError = e.message;
+        }).then(renderTray);
       }
-      renderTray();
+      api.removalPlan(JSON.parse(rkey)).then(plan => {
+        if (mine === planAsked) { S.removalPlan = plan; S.removalPlanFor = rkey; }
+      }, e => {
+        if (mine === planAsked) S.removalPlanError = e.message;
+      }).then(renderTray);
     }, PLAN_DEBOUNCE_MS);
   }
   renderTray();
@@ -555,6 +608,7 @@ function planLine() {
   let head = `${n} picked`, line, off = true;
   if (!plugged()) line = 'Plug in the watch to copy.';
   else if (!n) line = 'Nothing picked yet.';
+  else if (S.status && S.status.removing) line = esc(REMOVAL_RUNS);
   else if (S.planError) line = `<span class="bad">${esc(S.planError)}</span>`;
   else if (!plan) line = 'Working out the size\u2026';
   else {
@@ -570,9 +624,125 @@ function planLine() {
   return {html: `<p class="msg"><strong>${head}</strong><br>${line}</p>`, off};
 }
 
+// ---------- the removal part of the tray ----------
+// For the ticks that are on the watch: what goes by name, the numbers, what
+// only the watch holds, the playlists touched, then Remove, which takes two
+// presses (spec RP1 to RP4).
+const NO_WATCH_TO_REMOVE = 'Plug in the watch to remove.';
+const NOT_OFFERING_TO_REMOVE = 'The watch does not offer its music storage yet, so nothing can be removed.';
+const COPY_RUNS = 'A copy is running. Remove is off until it ends.';
+const REMOVAL_RUNS = 'A removal is running. Copy is off until it ends.';
+const WATCH_CHANGED = 'The watch changed. Look again.';
+
+/** Whether the removal part shows: the plan has something on the watch,
+ * or something only the watch holds that its tick may add. */
+const removalShown = plan => !!(plan && (plan.files || plan.only_copies.items.length));
+
+/** Why Remove is off, or '' when it is not. */
+function removalOff() {
+  const w = S.status && S.status.watch;
+  if (w && w.state === 'not_offering') return NOT_OFFERING_TO_REMOVE;
+  if (!plugged()) return NO_WATCH_TO_REMOVE;
+  if (copying() || (S.status && S.status.copying)) return COPY_RUNS;
+  return '';
+}
+
+/** One line per item that goes: its name and how many files. */
+const goingItems = items => `<div class="steps going">${items.map(i => `<div class="step"><span class="name">${esc(i.name)}</span>
+  <span class="s">${plural(i.files.length, 'file', 'files')}</span></div>`).join('')}</div>`;
+
+function removalPart(plan, clear) {
+  const files = plan.files;
+  let html = '<p class="label">Remove from the watch</p>';
+  html += files
+    ? `<p class="msg"><strong>${esc(plan.message)}</strong><br>${size(plan.free_after)} free after the removal.</p>`
+    : '<p class="msg"><strong>Nothing to remove yet.</strong> What is ticked is held only by the watch: tick it below to remove it.</p>';
+  if (plan.items.length) html += goingItems(plan.items);
+  const only = plan.only_copies.items;
+  if (only.length) {
+    // What exists only on the watch is pointed out before it goes (spec RP2).
+    // Off at first: without it, these stay and the rest still goes.
+    html += `<div class="only"><p class="msg warn"><strong>The watch holds the only copy</strong></p>${goingItems(only)}
+      <button class="opt tick" data-act="only-copies" aria-pressed="${S.onlyCopies}"><span class="box"></span>Remove these too: there is no copy in the library</button></div>`;
+  }
+  // The playlists on the watch that name a file about to go, as the plan words it (spec RP3).
+  html += (plan.lists || []).map(l => `<p class="note playlist"><span class="name">${esc(l.name)}:</span> ${esc(l.line)}</p>`).join('');
+  // The plan cannot list them: they are known only once the files are gone.
+  if (files) html += '<p class="note">Folders left empty are removed too.</p>';
+  const off = removalOff();
+  let line = '', acts;
+  if (!off && files && confirming(plan)) {
+    // The second press, in place of the first (spec RP4).
+    line = `<p class="msg"><strong>Remove ${plural(files, 'file', 'files')} from the watch?</strong> This cannot be undone on the watch.</p>`;
+    acts = `<button class="btn plain" data-act="remove-back">Back</button>
+      <button class="btn" data-act="remove-yes">Yes, remove ${plural(files, 'file', 'files')}</button>`;
+  } else {
+    if (off) line = `<p class="msg">${esc(off)}</p>`;
+    else if (S.removalNote) line = `<p class="msg warn"><strong>${esc(S.removalNote)}</strong></p>`;
+    acts = `${clear}<button class="btn" data-act="remove"${off || !files ? ' disabled' : ''}>Remove from the watch</button>`;
+  }
+  html += `<div class="trayline"><div class="rline">${line}</div><div class="acts">${acts}</div></div>`;
+  return html;
+}
+
+/** Whether the second press is offered for `plan`: only for the plan and
+ * the ticks it was offered for; any change goes back to the first press. */
+const confirmKey = plan => `${plan.key} ${removalKey()}`;
+const confirming = plan => S.confirming === confirmKey(plan);
+
+// A removal shows in the tray from its start until Close: each item with
+// its step, the total as a level bar, the playlists touched, then the result.
+const REMOVAL_LABEL = {running: 'Removing', done: 'Removal finished', cancelled: 'Removal cancelled', stopped: 'Removal stopped', refused: 'Removal did not start'};
+const REMOVAL_STEP = {waiting: 'waiting', removed: 'removed', already_gone: 'already gone', refused: 'refused', left: 'left on the watch'};
+const REMOVAL_TONE = {removed: 'done', already_gone: 'done', refused: 'failed'};
+
+function removalView(r) {
+  const t = r.totals;
+  const share = t.bytes ? t.bytes_done / t.bytes : t.files ? t.removed / t.files : 0;
+  // A reason names the step already ("the watch refused: ..."): it stands alone.
+  const stepText = x => (x.step === 'refused' && x.why ? esc(x.why) : esc(REMOVAL_STEP[x.step] || x.step) + (x.why ? `: ${esc(x.why)}` : ''));
+  const steps = r.items.map(i => `<div class="step"><span class="name">${esc(i.name)}</span>
+    <span class="s ${REMOVAL_TONE[i.step] || ''}">${stepText(i)}</span></div>`
+    // A file the watch refused, by name, under an item of several files.
+    + (i.files.length > 1 ? i.files.filter(f => f.step === 'refused').map(f => `<div class="step file"><span class="name">${esc(fileName(f.watch_path))}</span>
+    <span class="s failed">${stepText(f)}</span></div>`).join('') : '')).join('');
+  const lists = (r.lists || []).map(l => (l.step === 'not_written'
+    ? `<p class="msg warn"><strong>${esc(l.name)}:</strong> ${esc(l.line)}</p>`
+    : `<p class="note playlist"><span class="name">${esc(l.name)}:</span> ${esc(l.line)}</p>`)).join('');
+  return `<p class="label">${REMOVAL_LABEL[r.state] || 'Removal'} <span>${t.removed} of ${t.files}</span></p>
+    <div class="bar" role="progressbar" aria-label="Removed" aria-valuemin="0" aria-valuemax="${t.files}" aria-valuenow="${t.removed}"><i class="add" style="width:${(100 * share).toFixed(1)}%"></i></div>
+    <div class="steps">${steps}</div>${lists}`;
+}
+
+/** The result line of a removal that is over: the app's words. */
+function removalLine(r) {
+  const folders = r.folders && r.folders.length
+    ? ` <span class="note">${r.folders.length === 1 ? '1 folder' : `${r.folders.length} folders`} left empty removed too.</span>` : '';
+  switch (r.state) {
+    case 'running': return '';
+    case 'stopped': return `<p class="msg bad"><strong>${esc(r.line)}</strong> What is left stays ticked.</p>`;
+    case 'refused': return `<p class="msg bad"><strong>The removal did not start.</strong> ${esc(r.line)}</p>`;
+    case 'cancelled': return `<p class="msg"><strong>${esc(r.line)}</strong> What was removed stays removed; what is left stays ticked.${folders}</p>`;
+    default: return `<p class="msg"><strong>${esc(r.line)}</strong>${folders}</p>`;
+  }
+}
+
+function removalActs(r) {
+  if (r.state === 'running') {
+    return S.stopping
+      ? '<button class="btn plain" data-act="cancel-removal" disabled>Stopping after this file\u2026</button>'
+      : '<button class="btn plain" data-act="cancel-removal">Cancel after this file</button>';
+  }
+  return '<span></span><button class="btn plain" data-act="close-removal">Close</button>';
+}
+
 // A copy shows in the tray from its start until Close: each picked item
 // with its step, the total as a level bar, then the result.
 const copying = () => !!(S.copy && S.copy.state === 'running');
+/** Whether a removal this page follows runs. */
+const removing = () => !!(S.removal && S.removal.state === 'running');
+/** While a copy or a removal runs, ticking is off. */
+const busy = () => copying() || removing();
 const STEP_WORDS = {
   waiting: 'waiting', converting: 'converting', copying: 'copying', checking: 'checking', done: 'done',
   failed: 'failed', not_copied: 'not copied', already_on_watch: 'already on the watch', needs_converting: 'needs converting',
@@ -626,6 +796,19 @@ function copyActs(c) {
 }
 
 function renderTray() {
+  // While a copy or a removal shows, its buttons stay in view at the foot.
+  $('tray').classList.toggle('job', !!(S.removal || S.copy));
+  const r = S.removal;
+  if (r) {
+    $('tray').classList.toggle('over', r.state !== 'running');
+    draw($('tray-copy'), removalView(r));
+    draw($('tray-notes'), removalLine(r));
+    draw($('tray-line'), '');
+    draw($('tray-acts'), removalActs(r));
+    draw($('tray-remove'), '');
+    draw($('tray-marks'), '');
+    return;
+  }
   const c = S.copy;
   if (c) {
     // The result above its buttons: Retry on the left, Close on the right.
@@ -635,16 +818,28 @@ function renderTray() {
     draw($('tray-notes'), copyLine(c) + (failed && !plugged() ? '<p class="note">Plug in the watch, then retry.</p>' : ''));
     draw($('tray-line'), '');
     draw($('tray-acts'), copyActs(c));
+    draw($('tray-remove'), '');
     draw($('tray-marks'), '');
     return;
   }
   $('tray').classList.remove('over');
   const {html, off} = planLine();
+  const removal = currentRemovalPlan();
+  const plan = currentPlan();
+  // With something to remove, the copy part shows only when the copy has
+  // something to do (spec RV1); Clear then goes with Remove.
+  const copyShown = !ticked() || !removalShown(removal) && S.picks.size > 0 || (S.picks.size > 0 && (S.planError
+    ? true : !!plan && !!(plan.files || plan.lists || plan.needs_converting || !plan.fits)));
+  const clear = ticked() ? '<button class="btn plain" data-act="clear">Clear</button>' : '';
   draw($('tray-copy'), '');
-  draw($('tray-notes'), currentPlan() ? planNotes(currentPlan()) : '');
-  draw($('tray-line'), html);
-  draw($('tray-acts'), `${S.picks.size ? '<button class="btn plain" data-act="clear">Clear</button>' : ''}
-    <button class="btn" data-act="copy"${off ? ' disabled' : ''}>Copy to the watch</button>`);
+  draw($('tray-notes'), copyShown && plan ? planNotes(plan) : '');
+  draw($('tray-line'), copyShown ? html : '');
+  draw($('tray-acts'), copyShown ? `${clear}
+    <button class="btn" data-act="copy"${off ? ' disabled' : ''}>Copy to the watch</button>` : '');
+  // A line between the parts only when both show.
+  $('tray-remove').classList.toggle('apart', copyShown);
+  draw($('tray-remove'), removalShown(removal) ? removalPart(removal, copyShown ? '' : clear)
+    : S.removalNote ? `<p class="msg">${esc(S.removalNote)}</p>` : '');
   draw($('tray-marks'), listenedPicks().length
     ? `<span class="label">Mark picked</span>${['new', 'started', 'finished'].map(state =>
       `<button class="chip ${state}" data-act="mark" data-value="${state}">${state}</button>`).join('')}`
@@ -665,7 +860,7 @@ function showCopy(report) {
   const wasRunning = copying();
   S.copy = report;
   if (!copying()) S.cancelling = false;
-  if (wasRunning !== copying()) renderList();
+  if (wasRunning !== copying()) { renderList(); renderWatch(); renderFilters(); }
   renderTray();
 }
 
@@ -706,10 +901,93 @@ async function copyOver() {
   await onStatus(await api.status());
 }
 
+/** Any change of the ticks goes back to the first press of Remove, and
+ * the line of the last refusal goes. */
+function ticksChanged() {
+  S.confirming = '';
+  S.removalNote = '';
+}
+
+/** Ticks or unticks a file or list in the watch pane by its watch path
+ * (spec RV4). The tick of "The watch holds the only copy" goes back to off. */
+function toggleWatchPick(path) {
+  if (busy()) return;
+  if (S.copy) S.copy = null;
+  if (S.removal) S.removal = null;
+  S.watchPicks.has(path) ? S.watchPicks.delete(path) : S.watchPicks.add(path);
+  S.onlyCopies = false;
+  ticksChanged();
+  renderWatch();
+  renderList();
+  askPlan();
+}
+
+// ---------- following a removal ----------
+// As a copy: asked for every 250 ms while it runs. Once over, the ticks of
+// what is gone are let go, what is left stays ticked, and the watch and the
+// list are read again, so the rows show what is on the watch now (spec RR3).
+let followingRemoval = false;
+
+/** Shows `report` in the tray; ticking is off while a removal runs. */
+function showRemoval(report) {
+  const wasRunning = removing();
+  S.removal = report;
+  if (!removing()) S.stopping = false;
+  if (wasRunning !== removing()) { renderList(); renderWatch(); renderFilters(); }
+  renderTray();
+}
+
+async function followRemoval(report) {
+  showRemoval(report);
+  if (followingRemoval) return;
+  followingRemoval = true;
+  try {
+    while (removing()) {
+      await sleep(COPY_POLL_MS);
+      try {
+        showRemoval(await api.removalNow());
+        clearProblem('removal');
+      } catch (e) {
+        showProblem(e, 'removal');
+        await sleep(POLL_MS);
+      }
+    }
+  } finally {
+    followingRemoval = false;
+  }
+  await removalOver();
+}
+
+async function removalOver() {
+  const r = S.removal;
+  S.confirming = '';
+  if (r.state === 'refused' && r.line === WATCH_CHANGED) {
+    // The watch is not what the owner confirmed: back to the plan, looked
+    // at again, and the first press (spec RP4).
+    S.removal = null;
+    S.removalNote = WATCH_CHANGED;
+  } else {
+    for (const item of r.items) {
+      if (item.step === 'removed' || item.step === 'already_gone') {
+        S.picks.delete(item.id);
+        S.watchPicks.delete(item.id);
+      }
+    }
+    S.onlyCopies = false;
+  }
+  // The watch as it is now: with the key forgotten, the status reads its
+  // files again, lists the library again and asks for both plans.
+  watchKey = '';
+  await onStatus(await api.status());
+  renderTray();
+}
+
 /** Picks or unpicks one unit, and shows it on its row and in the tray. */
 function togglePick(id) {
-  if (copying()) return;
+  if (busy()) return;
   if (S.copy) S.copy = null; // a new pick closes the result of the last copy
+  if (S.removal) S.removal = null; // and of the last removal
+  ticksChanged();
   S.picks.has(id) ? S.picks.delete(id) : S.picks.add(id);
   if (S.units.some(u => u.id === id && u.unit === 'album')) {
     // Its tracks follow the album: draw the list again.
@@ -833,6 +1111,12 @@ async function onStatus(status) {
     if (scan.running) lastScanRelist = Date.now();
     await loadLibrary(true);
   }
+  // A copy or a removal another window started turns the other off (spec
+  // RP5); a removal shows in the tray as if started here.
+  if (status.removing && !removing() && !followingRemoval) {
+    api.removalNow().then(r => { if (r.state === 'running' && !removing()) followRemoval(r); }, e => showProblem(e, 'removal'));
+  }
+  renderTray();
 }
 
 async function poll() {
@@ -849,7 +1133,7 @@ async function poll() {
 // A call to the app that fails (the app is gone, a refusal) shows as one
 // line with the error's text at the top of the tray, which is always in
 // view. It goes when the same kind of call works again.
-const PROBLEM_WORDS = {status: 'The app does not answer', copy: 'Cannot follow the copy', action: 'That did not work'};
+const PROBLEM_WORDS = {status: 'The app does not answer', copy: 'Cannot follow the copy', removal: 'Cannot follow the removal', action: 'That did not work'};
 
 function showProblem(error, from) {
   const text = error instanceof TypeError ? 'the app cannot be reached' : String(error.message || error);
@@ -869,6 +1153,7 @@ function renderProblem() {
 // ---------- what the user does ----------
 const actions = {
   pick: b => togglePick(b.dataset.id),
+  'pick-watch': b => toggleWatchPick(b.dataset.id),
   filter(b) {
     S.filters[b.dataset.group] = b.dataset.value;
     if (!hasListening()) S.filters.listening = 'any';
@@ -877,7 +1162,11 @@ const actions = {
   },
   clear() {
     S.picks.clear();
+    S.watchPicks.clear();
+    S.onlyCopies = false;
+    ticksChanged();
     renderList();
+    renderWatch();
     askPlan();
   },
   async copy() {
@@ -899,6 +1188,66 @@ const actions = {
   },
   'close-copy'() {
     S.copy = null;
+    renderTray();
+  },
+  remove() {
+    const plan = currentRemovalPlan();
+    if (!plan) return;
+    S.removalNote = '';
+    S.confirming = confirmKey(plan);
+    renderTray();
+  },
+  async 'pick-finished'() {
+    if (busy()) return;
+    const body = await api.finishedOnWatch();
+    const ids = body.units.flatMap(u => (u.unit === 'show' ? u.episodes.map(e => e.id) : u.unit === 'book' ? [u.id] : []));
+    if (S.copy) S.copy = null;
+    if (S.removal) S.removal = null;
+    for (const id of ids) S.picks.add(id);
+    ticksChanged();
+    if (!ids.length) S.removalNote = 'Nothing finished is on the watch.';
+    renderList();
+    askPlan();
+  },
+  'only-copies'() {
+    S.onlyCopies = !S.onlyCopies;
+    S.confirming = '';
+    S.removalNote = '';
+    askPlan();
+  },
+  'remove-back'() {
+    S.confirming = '';
+    renderTray();
+  },
+  async 'remove-yes'() {
+    const plan = currentRemovalPlan();
+    if (!plan || !confirming(plan)) return;
+    S.confirming = '';
+    let report;
+    try {
+      report = await api.startRemoval(removalPicks(), plan.key);
+    } catch (e) {
+      if (e.message !== WATCH_CHANGED) { renderTray(); throw e; }
+      // The watch as last seen is not what the plan showed: look again.
+      S.removalNote = WATCH_CHANGED;
+      S.removalPlanFor = '';
+      askPlan();
+      return;
+    }
+    followRemoval(report);
+  },
+  async 'cancel-removal'(b) {
+    b.disabled = true;
+    try {
+      const report = await api.cancelRemoval();
+      S.stopping = true;
+      showRemoval(report);
+    } finally {
+      b.disabled = false;
+    }
+  },
+  'close-removal'() {
+    S.removal = null;
     renderTray();
   },
   async step(b) {
@@ -967,6 +1316,8 @@ renderTray();
 // A copy that runs already (started before a reload, or from another
 // window) shows at once.
 api.copyNow().then(c => { if (c.state === 'running') followCopy(c); }, e => showProblem(e, 'copy'));
+// And so does a removal.
+api.removalNow().then(r => { if (r.state === 'running') followRemoval(r); }, e => showProblem(e, 'removal'));
 // "/" jumps to the search from anywhere but a text field.
 document.addEventListener('keydown', e => {
   if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;

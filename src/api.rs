@@ -140,6 +140,9 @@ struct Status {
     convert: ConvertStatus,
     /// Whether a removal runs: Copy is off then (spec RP5).
     removing: bool,
+    /// Whether a copy runs or waits for the watch: Remove is off then (spec
+    /// RP5), also on a page that did not start it.
+    copying: bool,
 }
 
 /// Whether files the watch cannot play can be converted (spec P2), so the
@@ -233,6 +236,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
         watch: watch_status(&state.keeper.seen(), state.keeper.is_simulated()),
         state_file: state.store.where_kept(),
         removing: state.remover.is_running(),
+        copying: state.copier.is_running(),
         convert: ConvertStatus {
             available: state.tools.converter.ffmpeg().is_some(),
             ffmpeg: state.tools.converter.ffmpeg().map(PathBuf::from),
