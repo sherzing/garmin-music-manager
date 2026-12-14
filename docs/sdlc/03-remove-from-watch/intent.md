@@ -1,4 +1,4 @@
-status: accepted 2026-12-14 as assumed (D-91: built from my round-1 answers, D-83 to D-90)
+status: done 2026-12-14 (shipped, D-95). Accepted as assumed (D-91: built from my round-1 answers, D-83 to D-90)
 epic: garmin-music-manager-4vy
 
 # Intent: take things off the watch

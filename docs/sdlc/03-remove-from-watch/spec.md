@@ -1,4 +1,4 @@
-status: accepted 2026-12-14 as assumed, with the intent (D-91). Built from grill round 1 (answered, D-83 to D-90); the details in D-92 were not put to me
+status: done 2026-12-14 (shipped, D-95). RX3 was done in a smaller form: I removed one test playlist from the page and looked at the watch; what was not run on the real watch is bead garmin-music-manager-aft. Accepted as assumed, with the intent (D-91). Built from grill round 1 (answered, D-83 to D-90); the details in D-92 were not put to me
 epic: garmin-music-manager-4vy · intent: [intent.md](intent.md)
 
 # Spec: remove from the watch (slice 03)

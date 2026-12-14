@@ -99,7 +99,7 @@ Tests exist only at six seams, each driven from outside:
 - A copy through the app from a Linux library to the real watch has not been done; the watch port itself is checked against the real watch from Linux and from macOS.
 - Whether a wake brings the real watch in has not been tried with the app (it did with the system's own reset tool).
 - Title and artist for files on the watch that are not in the library: the watch reports them, the app does not read them yet.
-- Removing has run on the real watch from macOS with test tones only (a tone removed twice and copied again, its playlist written again each time); a removal from Linux, and one of many files, has not been done. What the watch's own menus show after a removal is my look.
+- Removing has run on the real watch from macOS with the tool's test files only: a tone removed twice and copied again (its playlist written again each time; the watch's own menu shows the tone once afterwards), and a test playlist removed from the page. A removal from Linux, of more than one file, of only copies, and one through the app that leaves a folder empty have not been done.
 - A removal does not go on by itself after a break, and the app does not make room by itself when a copy does not fit.
 - Tracks that left a playlist stay on the watch until I remove them; the app does not point them out.
 - A playlist copied from a Linux library to the real watch has not been done.
