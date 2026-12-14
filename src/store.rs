@@ -613,6 +613,22 @@ impl Store {
         Ok(())
     }
 
+    /// Adds `watch_path` to the names never used again on the watch. The
+    /// removal calls this before it deletes the file there, so a name stays
+    /// unused even when the program ends in the middle of a removal.
+    pub fn add_deleted(&self, watch_path: &str) -> std::io::Result<()> {
+        self.change(|kept| kept.add_deleted(watch_path))?;
+        Ok(())
+    }
+
+    /// Drops from the copy record every entry for `watch_path` (compared
+    /// without regard to case), once the file there is removed.
+    pub fn remove_copied(&self, watch_path: &str) -> std::io::Result<()> {
+        let path = watch_path.to_lowercase();
+        self.change(|kept| kept.copied.retain(|c| c.watch_path.to_lowercase() != path))?;
+        Ok(())
+    }
+
     /// Steps one episode or book to its next listening state, and gives it.
     pub fn step(&self, id: &str) -> std::io::Result<Listening> {
         let mut next = Listening::New;

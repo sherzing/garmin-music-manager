@@ -279,11 +279,11 @@ impl std::fmt::Display for PlanError {
 impl std::error::Error for PlanError {}
 
 /// A pick, resolved: its name, kind and files, each with its watch folders.
-struct Resolved<'a> {
-    id: &'a str,
-    kind: Kind,
-    name: String,
-    files: Vec<(&'a AudioFile, Vec<String>)>,
+pub(crate) struct Resolved<'a> {
+    pub id: &'a str,
+    pub kind: Kind,
+    pub name: String,
+    pub files: Vec<(&'a AudioFile, Vec<String>)>,
 }
 
 /// The folders below `Music` for a track of `album` (by name and artist).
@@ -310,7 +310,8 @@ fn loose_folders(track: &AudioFile) -> Vec<String> {
         .collect()
 }
 
-fn resolve<'a>(library: &'a Library, id: &'a str) -> Result<Resolved<'a>, PlanError> {
+/// The pick unit, or the file of an album, show or book, with id `id`.
+pub(crate) fn resolve<'a>(library: &'a Library, id: &'a str) -> Result<Resolved<'a>, PlanError> {
     let all = |files: &'a [AudioFile], folders: Vec<String>| {
         files
             .iter()
@@ -630,7 +631,7 @@ pub fn plan(
 }
 
 /// `1 playlist`, `2 playlists`.
-fn count_text(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn count_text(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
@@ -1253,7 +1254,7 @@ fn not_written(report: &mut Report, why: &str, retry: bool) {
 }
 
 /// How writing one list ended.
-enum ListEnd {
+pub(crate) enum ListEnd {
     Written,
     /// The titles of the tracks the watch dropped, and how many lines.
     Dropped(Vec<String>, usize),
@@ -1340,7 +1341,11 @@ fn is_list_path(path: &str) -> bool {
 
 /// The file or folder at `path` (folders by `/`) on the watch, names
 /// compared without regard to case.
-fn find(session: &mut dyn Session, path: &str, stop: &Stop) -> Result<Option<Object>, WatchError> {
+pub(crate) fn find(
+    session: &mut dyn Session,
+    path: &str,
+    stop: &Stop,
+) -> Result<Option<Object>, WatchError> {
     let mut handle = Handle::TOP;
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -1730,183 +1735,46 @@ impl Copier<'_> {
         Ok(RunState::Done)
     }
 
-    /// Writes one list: deletes the one this program wrote before when it
-    /// is replaced, sends the new one under its free name, and reads it
-    /// back. `lines` are the watch paths of its tracks in order, each with
-    /// its title. Fails with how it ended and the watch's error when the
-    /// copy cannot go on.
+    /// Writes one list in the music folder (see [`write_list`]), and shows
+    /// it as being checked once it is sent.
     fn write_list(
         &mut self,
         at: usize,
         planned: &PlannedPlaylist,
         lines: &[(String, String)],
     ) -> Result<ListEnd, (ListEnd, WatchError)> {
-        let broken = |error: WatchError| (ListEnd::NotWritten(reason(&error)), error);
-        let not_written = |why: String| Ok(ListEnd::NotWritten(why));
-        if let Some(old) = &planned.replaces {
-            // A part of the copy before a break may have removed it already.
-            match find(self.session, old, &self.stop) {
-                Ok(Some(object)) if !object.is_folder => {
-                    // Only ever a list the record says this program wrote.
-                    if !self.store.kept().wrote_list(old) {
-                        return not_written(
-                            "a playlist of that name on the watch was not put there by this tool"
-                                .to_string(),
-                        );
-                    }
-                    if let Err(error) = self.session.delete(object.handle, &self.stop) {
-                        if breaks(&error) {
-                            return Err(broken(error));
-                        }
-                        return not_written(format!(
-                            "the old playlist could not be removed: {}",
-                            reason(&error)
-                        ));
-                    }
-                }
-                Ok(_) => {}
-                Err(error) if breaks(&error) => return Err(broken(error)),
-                Err(error) => return not_written(reason(&error)),
-            }
-            if let Err(error) = self.store.remove_list(old) {
-                crate::log::stderr_line(&format!("gmm: cannot keep the record of lists: {error}"));
-            }
-        }
-        let (folder, folder_path) = self.folder(Kind::Music, &[]).map_err(broken)?;
-        let name = list_file_name(&planned.name);
-        let listed = self.session.list(folder, &self.stop).map_err(broken)?;
-        if listed.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
-            return not_written(format!(
-                "something named {name} is on the watch already, and it is left as it is"
-            ));
-        }
-        let bytes: Vec<u8> = lines
-            .iter()
-            .map(|(path, _)| format!("{path}\n"))
-            .collect::<String>()
-            .into_bytes();
-        let watch_path = format!("{folder_path}/{name}");
-        let sending = Sending {
-            watch_path: watch_path.clone(),
-            library_id: Some(planned.id.clone()),
-            size: Some(bytes.len() as u64),
-            list: true,
+        let music = self
+            .folder(Kind::Music, &[])
+            .map_err(|error| (ListEnd::NotWritten(reason(&error)), error))?;
+        let progress = self.progress;
+        let list = ListToWrite {
+            playlist_id: &planned.id,
+            name: &planned.name,
+            replaces: planned.replaces.as_deref(),
         };
-        if let Err(error) = self.store.begin_send(&sending) {
-            return not_written(format!(
-                "cannot keep the copy record, so nothing was sent: {error}"
-            ));
-        }
-        let sent = self.session.send(
-            folder,
-            &name,
-            bytes.len() as u64,
-            &mut bytes.as_slice(),
+        write_list(
+            self.session,
+            self.store,
+            self.tools.list_check,
             &self.stop,
-        );
-        let handle = match sent {
-            Ok(handle) => handle,
-            Err(WatchError::Refused(crate::watch::Refusal::AlreadyThere)) => {
-                self.note(&watch_path, SendEnd::LeftAlone);
-                return not_written(format!(
-                    "something named {name} is on the watch already, and it is left as it is"
-                ));
-            }
-            Err(error @ (WatchError::Unplugged | WatchError::NoWatch)) => {
-                // The send under way stays noted for `clean_up`.
-                return Err(broken(error));
-            }
-            Err(error) => {
-                // Removes what the send may have left: its own.
-                let _ = clean_up(self.session, self.store, &self.stop);
-                if breaks(&error) {
-                    return Err(broken(error));
-                }
-                return not_written(reason(&error));
-            }
-        };
-        self.note(
-            &watch_path,
-            SendEnd::ListWritten(crate::store::WrittenList {
-                watch_path: watch_path.clone(),
-                playlist_id: planned.id.clone(),
-                written_at: now_secs(),
-            }),
-        );
-        self.set_list(at, |p| {
-            p.list = ListStep::Checking;
-            p.watch_path = watch_path.clone();
-        });
-        let agreed = match self.read_back(handle, &bytes) {
-            Ok(Some(agreed)) => agreed,
-            Ok(None) => return Ok(ListEnd::NotChecked),
-            Err(error) => return Err((ListEnd::NotChecked, error)),
-        };
-        // What the watch kept, matched to what was sent: lines it left out
-        // are the tracks it dropped.
-        let matcher =
-            crate::watch::playlist::Matcher::new(lines.iter().map(|(path, _)| path.as_str()));
-        let (kept, _) = matcher.content(&watch_path, &agreed);
-        let mut kept = kept.iter().peekable();
-        let mut dropped = Vec::new();
-        let mut dropped_lines = 0;
-        for (path, title) in lines {
-            if kept.peek().is_some_and(|k| k.eq_ignore_ascii_case(path)) {
-                kept.next();
-                continue;
-            }
-            dropped_lines += 1;
-            if !dropped.contains(title) {
-                dropped.push(title.clone());
-            }
-        }
-        if dropped.is_empty() {
-            Ok(ListEnd::Written)
-        } else {
-            Ok(ListEnd::Dropped(dropped, dropped_lines))
-        }
-    }
-
-    /// Reads the list at `handle` until two readings in a row agree and
-    /// differ from `sent`, the bytes that were sent: the watch has rewritten
-    /// it. Readings still as sent settle it only from the reading
-    /// [`ListCheck::as_sent_after`] on. The pause of [`Tools::list_check`]
-    /// goes between readings. `None` when it did not settle within its
-    /// limit; the watch's error when it went away or stopped answering.
-    fn read_back(&mut self, handle: Handle, sent: &[u8]) -> Result<Option<Vec<u8>>, WatchError> {
-        let check = self.tools.list_check;
-        let start = std::time::Instant::now();
-        let mut last: Option<Vec<u8>> = None;
-        let mut readings: u32 = 0;
-        loop {
-            let mut bytes = Vec::new();
-            let read = self.session.read(handle, &mut bytes, &self.stop);
-            readings = readings.saturating_add(1);
-            match read {
-                Ok(())
-                    if last.as_ref() == Some(&bytes)
-                        && (bytes != sent || readings >= check.as_sent_after) =>
-                {
-                    return Ok(Some(bytes));
-                }
-                Ok(()) => last = Some(bytes),
-                // Refused, or broke off while the watch rewrites it.
-                Err(WatchError::Refused(_)) => last = None,
-                Err(error) => return Err(error),
-            }
-            if start.elapsed() >= check.limit {
-                return Ok(None);
-            }
-            std::thread::sleep(check.pause);
-        }
+            music,
+            &list,
+            lines,
+            |watch_path| {
+                progress.update(|r| {
+                    let p = &mut r.playlists[at];
+                    p.list = ListStep::Checking;
+                    p.watch_path = watch_path.to_string();
+                    settle(r);
+                })
+            },
+        )
     }
 
     /// Keeps how a send ended. A state file that cannot be written does not
     /// stop the copy: the file on the watch still matches by its tags.
     fn note(&self, watch_path: &str, end: SendEnd) {
-        if let Err(error) = self.store.end_send(watch_path, end) {
-            crate::log::stderr_line(&format!("gmm: cannot keep the copy record: {error}"));
-        }
+        note(self.store, watch_path, end);
     }
 
     /// The folder for `kind` and `folders` below it, made where missing.
@@ -1945,6 +1813,200 @@ impl Copier<'_> {
             (handle, path) = (next, real);
         }
         Ok((handle, path))
+    }
+}
+
+/// A list to write: for the playlist with this id and name, in place of
+/// the list this program wrote at `replaces`, if any.
+pub(crate) struct ListToWrite<'a> {
+    pub playlist_id: &'a str,
+    pub name: &'a str,
+    pub replaces: Option<&'a str>,
+}
+
+/// Writes one list into the music folder `folder` (at `folder_path`):
+/// deletes the one this program wrote before when it is replaced, sends the
+/// new one under its name, calls `checking` with its path, and reads it back
+/// (spec PC4, PC6). `lines` are the watch paths of its tracks in order, each
+/// with its title. Fails with how it ended and the watch's error when the
+/// copy (or the removal) cannot go on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_list(
+    session: &mut dyn Session,
+    store: &crate::store::Store,
+    check: ListCheck,
+    stop: &Stop,
+    (folder, folder_path): (Handle, String),
+    list: &ListToWrite,
+    lines: &[(String, String)],
+    checking: impl FnOnce(&str),
+) -> Result<ListEnd, (ListEnd, WatchError)> {
+    let broken = |error: WatchError| (ListEnd::NotWritten(reason(&error)), error);
+    let not_written = |why: String| Ok(ListEnd::NotWritten(why));
+    if let Some(old) = list.replaces {
+        // A part of the copy before a break may have removed it already.
+        match find(session, old, stop) {
+            Ok(Some(object)) if !object.is_folder => {
+                // Only ever a list the record says this program wrote.
+                if !store.kept().wrote_list(old) {
+                    return not_written(
+                        "a playlist of that name on the watch was not put there by this tool"
+                            .to_string(),
+                    );
+                }
+                if let Err(error) = session.delete(object.handle, stop) {
+                    if breaks(&error) {
+                        return Err(broken(error));
+                    }
+                    return not_written(format!(
+                        "the old playlist could not be removed: {}",
+                        reason(&error)
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if breaks(&error) => return Err(broken(error)),
+            Err(error) => return not_written(reason(&error)),
+        }
+        if let Err(error) = store.remove_list(old) {
+            crate::log::stderr_line(&format!("gmm: cannot keep the record of lists: {error}"));
+        }
+    }
+    let name = list_file_name(list.name);
+    let listed = session.list(folder, stop).map_err(broken)?;
+    if listed.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
+        return not_written(format!(
+            "something named {name} is on the watch already, and it is left as it is"
+        ));
+    }
+    let bytes: Vec<u8> = lines
+        .iter()
+        .map(|(path, _)| format!("{path}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let watch_path = format!("{folder_path}/{name}");
+    let sending = Sending {
+        watch_path: watch_path.clone(),
+        library_id: Some(list.playlist_id.to_string()),
+        size: Some(bytes.len() as u64),
+        list: true,
+    };
+    if let Err(error) = store.begin_send(&sending) {
+        return not_written(format!(
+            "cannot keep the copy record, so nothing was sent: {error}"
+        ));
+    }
+    let sent = session.send(
+        folder,
+        &name,
+        bytes.len() as u64,
+        &mut bytes.as_slice(),
+        stop,
+    );
+    let handle = match sent {
+        Ok(handle) => handle,
+        Err(WatchError::Refused(crate::watch::Refusal::AlreadyThere)) => {
+            note(store, &watch_path, SendEnd::LeftAlone);
+            return not_written(format!(
+                "something named {name} is on the watch already, and it is left as it is"
+            ));
+        }
+        Err(error @ (WatchError::Unplugged | WatchError::NoWatch)) => {
+            // The send under way stays noted for `clean_up`.
+            return Err(broken(error));
+        }
+        Err(error) => {
+            // Removes what the send may have left: its own.
+            let _ = clean_up(session, store, stop);
+            if breaks(&error) {
+                return Err(broken(error));
+            }
+            return not_written(reason(&error));
+        }
+    };
+    note(
+        store,
+        &watch_path,
+        SendEnd::ListWritten(crate::store::WrittenList {
+            watch_path: watch_path.clone(),
+            playlist_id: list.playlist_id.to_string(),
+            written_at: now_secs(),
+        }),
+    );
+    checking(&watch_path);
+    let agreed = match read_back(session, check, stop, handle, &bytes) {
+        Ok(Some(agreed)) => agreed,
+        Ok(None) => return Ok(ListEnd::NotChecked),
+        Err(error) => return Err((ListEnd::NotChecked, error)),
+    };
+    // What the watch kept, matched to what was sent: lines it left out
+    // are the tracks it dropped.
+    let matcher = crate::watch::playlist::Matcher::new(lines.iter().map(|(path, _)| path.as_str()));
+    let (kept, _) = matcher.content(&watch_path, &agreed);
+    let mut kept = kept.iter().peekable();
+    let mut dropped = Vec::new();
+    let mut dropped_lines = 0;
+    for (path, title) in lines {
+        if kept.peek().is_some_and(|k| k.eq_ignore_ascii_case(path)) {
+            kept.next();
+            continue;
+        }
+        dropped_lines += 1;
+        if !dropped.contains(title) {
+            dropped.push(title.clone());
+        }
+    }
+    if dropped.is_empty() {
+        Ok(ListEnd::Written)
+    } else {
+        Ok(ListEnd::Dropped(dropped, dropped_lines))
+    }
+}
+
+/// Reads the list at `handle` until two readings in a row agree and
+/// differ from `sent`, the bytes that were sent: the watch has rewritten
+/// it. Readings still as sent settle it only from the reading
+/// [`ListCheck::as_sent_after`] on. The pause of `check`
+/// goes between readings. `None` when it did not settle within its
+/// limit; the watch's error when it went away or stopped answering.
+fn read_back(
+    session: &mut dyn Session,
+    check: ListCheck,
+    stop: &Stop,
+    handle: Handle,
+    sent: &[u8],
+) -> Result<Option<Vec<u8>>, WatchError> {
+    let start = std::time::Instant::now();
+    let mut last: Option<Vec<u8>> = None;
+    let mut readings: u32 = 0;
+    loop {
+        let mut bytes = Vec::new();
+        let read = session.read(handle, &mut bytes, stop);
+        readings = readings.saturating_add(1);
+        match read {
+            Ok(())
+                if last.as_ref() == Some(&bytes)
+                    && (bytes != sent || readings >= check.as_sent_after) =>
+            {
+                return Ok(Some(bytes));
+            }
+            Ok(()) => last = Some(bytes),
+            // Refused, or broke off while the watch rewrites it.
+            Err(WatchError::Refused(_)) => last = None,
+            Err(error) => return Err(error),
+        }
+        if start.elapsed() >= check.limit {
+            return Ok(None);
+        }
+        std::thread::sleep(check.pause);
+    }
+}
+
+/// Keeps how a send ended. A state file that cannot be written does not
+/// stop the copy: the file on the watch still matches by its tags.
+fn note(store: &crate::store::Store, watch_path: &str, end: SendEnd) {
+    if let Err(error) = store.end_send(watch_path, end) {
+        crate::log::stderr_line(&format!("gmm: cannot keep the copy record: {error}"));
     }
 }
 
@@ -2092,7 +2154,7 @@ fn kind_folder(kind: Kind) -> &'static str {
 }
 
 /// Why a file failed, in words for the UI.
-fn reason(error: &WatchError) -> String {
+pub(crate) fn reason(error: &WatchError) -> String {
     match error {
         WatchError::NoWatch | WatchError::Unplugged => "the watch was unplugged".to_string(),
         WatchError::NotAnswering => "the watch stopped answering".to_string(),

@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use garmin_music_manager::watch::mtp::MtpWatch;
 use garmin_music_manager::watch::simulated::SimulatedWatch;
-use garmin_music_manager::watch::{AudioFiles, Handle, Limits, Session, Stop, Watch, audio_files};
+use garmin_music_manager::watch::{
+    AudioFiles, Handle, Limits, Object, Session, Space, Stop, Watch, WatchError, audio_files,
+};
 use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
 
 /// A watch to run the contract suite against.
@@ -392,6 +394,112 @@ pub fn mp3(n: usize) -> Vec<u8> {
     let (head, frames) = file.split_at(tag);
     let copies = n.saturating_sub(head.len()).div_ceil(frames.len()).max(1);
     [head, &frames.repeat(copies)].concat()
+}
+
+/// A session that hands every call on to a real one, and first gives each
+/// delete and send to a hook, by the object's name: the hook can do
+/// something at that moment (pull the cable, cancel, look at the state
+/// file) and can make the watch refuse the call. For what the simulated
+/// watch has no switch for, such as a delete the watch refuses.
+pub struct Hooked {
+    inner: Box<dyn Session>,
+    /// The name of each object listed so far, by handle.
+    names: std::collections::HashMap<Handle, String>,
+    before_delete: Hook,
+    before_send: Hook,
+}
+
+/// What [`Hooked`] calls with an object's name; an error it gives is the
+/// watch's answer.
+type Hook = Box<dyn FnMut(&str) -> Option<WatchError> + Send>;
+
+impl Hooked {
+    pub fn new(inner: Box<dyn Session>) -> Hooked {
+        Hooked {
+            inner,
+            names: Default::default(),
+            before_delete: Box::new(|_| None),
+            before_send: Box::new(|_| None),
+        }
+    }
+
+    /// Calls `hook` with the name of each object before it is deleted; an
+    /// error it gives is the delete's answer, and nothing is deleted.
+    pub fn on_delete(
+        mut self,
+        hook: impl FnMut(&str) -> Option<WatchError> + Send + 'static,
+    ) -> Hooked {
+        self.before_delete = Box::new(hook);
+        self
+    }
+
+    /// Calls `hook` with the name of each file before it is sent; an error
+    /// it gives is the send's answer, and nothing is sent.
+    pub fn on_send(
+        mut self,
+        hook: impl FnMut(&str) -> Option<WatchError> + Send + 'static,
+    ) -> Hooked {
+        self.before_send = Box::new(hook);
+        self
+    }
+}
+
+impl Session for Hooked {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    fn space(&mut self, stop: &Stop) -> Result<Space, WatchError> {
+        self.inner.space(stop)
+    }
+
+    fn list(&mut self, folder: Handle, stop: &Stop) -> Result<Vec<Object>, WatchError> {
+        let listed = self.inner.list(folder, stop)?;
+        for object in &listed {
+            self.names.insert(object.handle, object.name.clone());
+        }
+        Ok(listed)
+    }
+
+    fn create_folder(
+        &mut self,
+        parent: Handle,
+        name: &str,
+        stop: &Stop,
+    ) -> Result<Handle, WatchError> {
+        self.inner.create_folder(parent, name, stop)
+    }
+
+    fn send(
+        &mut self,
+        parent: Handle,
+        name: &str,
+        size: u64,
+        data: &mut dyn std::io::Read,
+        stop: &Stop,
+    ) -> Result<Handle, WatchError> {
+        if let Some(error) = (self.before_send)(name) {
+            return Err(error);
+        }
+        self.inner.send(parent, name, size, data, stop)
+    }
+
+    fn delete(&mut self, object: Handle, stop: &Stop) -> Result<(), WatchError> {
+        let name = self.names.get(&object).cloned().unwrap_or_default();
+        if let Some(error) = (self.before_delete)(&name) {
+            return Err(error);
+        }
+        self.inner.delete(object, stop)
+    }
+
+    fn read(
+        &mut self,
+        object: Handle,
+        out: &mut dyn std::io::Write,
+        stop: &Stop,
+    ) -> Result<(), WatchError> {
+        self.inner.read(object, out, stop)
+    }
 }
 
 /// A small M4B audiobook.

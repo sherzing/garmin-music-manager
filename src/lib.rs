@@ -11,6 +11,7 @@ pub mod library;
 mod listing;
 mod log;
 mod on_watch;
+pub mod remove;
 mod scanner;
 pub mod store;
 pub mod watch;

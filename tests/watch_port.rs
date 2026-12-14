@@ -1438,6 +1438,54 @@ mod real_watch_only {
             .unwrap_or_else(|e| panic!("cannot open after the drop: {e}"));
         assert!(second.space(&Stop::new()).is_ok());
     }
+
+    /// What the removal does (slice 03): a file deleted is gone from the
+    /// listing and its space is back, in the watch's 32 KiB steps; the
+    /// folder it leaves empty is deleted and gone too.
+    #[test]
+    fn a_deleted_file_frees_its_space_in_32_kib_steps_and_the_folder_it_left_empty_can_be_deleted()
+    {
+        let Some(w) = common::watch::real_watch(
+            "a_deleted_file_frees_its_space_in_32_kib_steps_and_the_folder_it_left_empty_can_be_deleted",
+        ) else {
+            return;
+        };
+        let mut session = w.open();
+        let stop = Stop::new();
+        let tracks = TestTracks::send(session.as_mut(), 1);
+        let name = tracks.names[0].clone();
+        let tone = session
+            .list(tracks.folder, &stop)
+            .unwrap()
+            .into_iter()
+            .find(|o| o.name == name)
+            .expect("the test tone is listed");
+        let with_tone = session.space(&stop).unwrap().free;
+
+        session.delete(tone.handle, &stop).unwrap();
+
+        let inside = session.list(tracks.folder, &stop).unwrap();
+        assert!(
+            inside.iter().all(|o| o.name != name),
+            "still listed: {inside:?}"
+        );
+        let freed = session.space(&stop).unwrap().free - with_tone;
+        let step = garmin_music_manager::copy::WATCH_STEP;
+        let size = tone.size;
+        assert_eq!(
+            freed,
+            size.div_ceil(step) * step,
+            "{size} bytes freed {freed}"
+        );
+
+        session.delete(tracks.folder, &stop).unwrap();
+
+        let music = session.list(tracks.music, &stop).unwrap();
+        assert!(
+            music.iter().all(|o| o.name != tracks.folder_name),
+            "the folder is still listed"
+        );
+    }
 }
 
 /// Runs each test in `$suite` against a fresh watch from `$get`, which
