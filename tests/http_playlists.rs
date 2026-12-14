@@ -413,3 +413,100 @@ async fn the_status_lists_the_playlist_folders_with_whether_each_can_be_reached(
         ])
     );
 }
+
+/// The app over the library with playlists, plus `Far.m3u8` naming
+/// `share/Elsewhere/far.mp3` ("Far Song" by Far Band on "Away"), outside
+/// every music folder; and a simulated watch holding `Music/Other/mixtape.ogg`,
+/// which matches nothing in the library.
+async fn app_with_a_track_outside(dir: &Path) -> App {
+    let far = common::put(&dir.join("share"), "Elsewhere/far.mp3", "untagged.mp3");
+    common::set_tags(&far, "Far Song", "Far Band", "Away");
+    common::put_text(
+        &dir.join("share/Playlists"),
+        "Far.m3u8",
+        "../Elsewhere/far.mp3\n",
+    );
+    common::put(dir, "watch/Music/Other/mixtape.ogg", "untagged.ogg");
+    let (app, _watch) = app_with_watch(dir).await;
+    app
+}
+
+/// The paths of the files the listing `uri` gives as not in the library.
+async fn not_in_library(app: &App, uri: &str) -> Vec<String> {
+    let (code, body) = get_json(app, uri).await;
+    assert_eq!(code, 200, "{body}");
+    body["not_in_library"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_track_copied_for_a_playlist_from_outside_the_music_folders_is_not_listed_as_not_in_the_library()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with_a_track_outside(dir.path()).await;
+    copy(&app, &["playlist:Far.m3u8"]).await;
+
+    for uri in [
+        "/api/library",
+        "/api/library?kind=music",
+        "/api/library?q=far",
+        "/api/library?place=on_watch",
+    ] {
+        let listed = not_in_library(&app, uri).await;
+        assert!(
+            !listed.iter().any(|p| p.contains("far.mp3")),
+            "{uri}: {listed:?}"
+        );
+    }
+    assert_eq!(
+        not_in_library(&app, "/api/library").await,
+        ["Music/Other/mixtape.ogg"]
+    );
+}
+
+#[tokio::test]
+async fn the_watch_files_give_a_track_copied_for_a_playlist_from_outside_the_music_folders_as_in_the_library()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with_a_track_outside(dir.path()).await;
+    copy(&app, &["playlist:Far.m3u8"]).await;
+
+    let (code, body) = get_json(&app, "/api/watch/files").await;
+
+    assert_eq!(code, 200, "{body}");
+    let in_library: Vec<(String, bool)> = body["music"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_string(),
+                f["in_library"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        in_library,
+        [
+            ("Music/Far Band/Away/far.mp3".to_string(), true),
+            ("Music/Other/mixtape.ogg".to_string(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_file_on_the_watch_with_the_tags_of_a_playlists_track_from_outside_is_in_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let on_watch = common::put(dir.path(), "watch/Music/Mine/far song.mp3", "untagged.mp3");
+    common::set_tags(&on_watch, "Far Song", "Far Band", "Away");
+    let app = app_with_a_track_outside(dir.path()).await;
+
+    assert_eq!(
+        not_in_library(&app, "/api/library").await,
+        ["Music/Other/mixtape.ogg"]
+    );
+}

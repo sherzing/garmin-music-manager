@@ -475,18 +475,18 @@ fn playlist_matches(library: &Library, on_watch: &[WatchFile], kept: &Kept) -> M
 
 /// The library's playlists whose name matches the search `query`, as the
 /// listing shows them, by id.
+/// `matches` must cover the playlists' tracks ([`playlist_matches`]).
 fn playlist_views<'a>(
     library: &'a Library,
     query: &str,
-    on_watch: &[WatchFile],
     watch_lists: &[WatchPlaylist],
     kept: &Kept,
+    matches: &Matches,
 ) -> Vec<PlaylistView<'a>> {
-    let matches = playlist_matches(library, on_watch, kept);
     library
         .search_playlists(query)
         .into_iter()
-        .map(|playlist| playlist_view(playlist, watch_lists, kept, &matches))
+        .map(|playlist| playlist_view(playlist, watch_lists, kept, matches))
         .collect()
 }
 
@@ -564,7 +564,9 @@ async fn library_units(
     // One look at the watch for its files and its lists.
     let seen = state.keeper.seen();
     let on_watch = files_seen(&seen);
-    let matches = Matches::new(&library, &on_watch, kept.copied());
+    // The library's files and its playlists' tracks: a track copied for a
+    // playlist from outside the music folders is in the library too.
+    let matches = playlist_matches(&library, &on_watch, &kept);
     let known = Known {
         kept: &kept,
         matches: &matches,
@@ -579,7 +581,7 @@ async fn library_units(
     if query.kind.lists_playlists() && query.listening.is_none() {
         let watch_lists = lists_seen(&seen);
         units.extend(
-            playlist_views(&library, &query.q, &on_watch, &watch_lists, &kept)
+            playlist_views(&library, &query.q, &watch_lists, &kept, &matches)
                 .into_iter()
                 .filter(|view| query.place.lets_through(view.on_watch))
                 .map(|view| serde_json::to_value(view).expect("serialisable")),
@@ -825,11 +827,10 @@ async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
     let seen = state.keeper.seen();
     let watch_state = watch_status(&seen, state.keeper.is_simulated())["state"].clone();
     let files = files_seen(&seen);
-    let matches = Matches::new(
-        &state.scanner.library(),
-        &files,
-        state.store.kept().copied(),
-    );
+    let kept = state.store.kept();
+    // A track copied for a playlist from outside the music folders is in
+    // the library too.
+    let matches = playlist_matches(&state.scanner.library(), &files, &kept);
     let of_kind = |kind: Kind| {
         files
             .iter()
@@ -845,7 +846,6 @@ async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
         Seen::PluggedIn(on_watch) => on_watch.unreadable_folders.to_vec(),
         _ => Vec::new(),
     };
-    let kept = state.store.kept();
     let playlists: Vec<serde_json::Value> = lists_seen(&seen)
         .iter()
         .map(|list| {

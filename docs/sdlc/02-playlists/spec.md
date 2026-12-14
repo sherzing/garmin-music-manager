@@ -23,6 +23,7 @@ Words as in `docs/product/glossary.md`. Facts about the watch: `research.md` in 
 - **PV3** The watch pane lists the playlists on the watch with their number of tracks, and marks those this tool did not write.
 - **PV4** A playlist with more than 200 tracks gets a warning line, on its row and in the copy plan. It can still be copied.
 - **PV5** While the watch stays plugged in after a list was written, it lists each track of the list twice. The app counts and shows such a file once.
+- **PV6** A file on the watch that is a track of a playlist in the library is not shown as "not in the library", also when its file lies outside the music folders (D-77).
 
 ### Copy
 
