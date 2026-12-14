@@ -25,15 +25,16 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 | Watch port | `src/watch/mod.rs` | The one boundary to the watch: open, name, space, list, create folder, send, delete, read. Everything else in the program talks to the watch only through it. It also gives the lists in the watch's music folder, each read into its tracks (`src/watch/playlist.rs`). |
 | Real watch | `src/watch/mtp.rs` | The watch port over MTP, on the `mtp-rs` library. Finds the watch in the system's own USB listing, which opens nothing, by its USB vendor and an interface that speaks MTP, never by a model list, and opens only that one device. Holds the watch with one session and lets go of all of it when the session ends. Refuses a name that is already in a folder before sending, without regard to case. Never lists or reads below `GARMIN/` and never keeps the serial number. It looks for the watch in the system's own USB listing, which opens nothing: a watch just plugged in is a plain Garmin device for its first seconds, and opening it then keeps it from switching to MTP. A Garmin device that shows no MTP is never opened; it is reported as a watch not offering its music storage (a calm waiting line for the first 90 s: the real watch took 47 s from plugging in to offering MTP). A wake resets that device's USB connection and nothing else. `gmm serve` uses it unless told to simulate. A list is sent as an M3U playlist object (format `0xBA11`). |
 | Simulated watch | `src/watch/simulated.rs` | A watch port backed by a folder, with switches for the failures a real watch shows: unplugged, held by another program, stops answering, drops a file, refuses a reused name. Tests run against it, and `gmm serve --simulated-watch <folder>` uses it. It treats a list as the real watch does: rewrites it into the watch's own form after the first read, drops entries whose file is missing, and lists each track of a list a second time until it is unplugged. |
-| Watch keeper | `src/watch/keeper.rs` | One thread owns the watch: it keeps looking for it, holds the one session, polls free space, and runs each copy. Nothing else touches the watch. A held watch lost as unplugged is taken again at once, and for up to 2.5 seconds, before anything is shown, so a break of a moment at the plug is ridden out. |
+| Watch keeper | `src/watch/keeper.rs` | One thread owns the watch: it keeps looking for it, holds the one session, polls free space, and runs each copy and each removal, one at a time. Nothing else touches the watch. A held watch lost as unplugged is taken again at once, and for up to 2.5 seconds, before anything is shown, so a break of a moment at the plug is ridden out. |
 | On the watch | `src/on_watch.rs` | Decides whether a library file is on the watch: by the copy record, else by tags, else by file name and size. Also decides whether a playlist is on the watch: a list of its name with the same tracks in the same order. A list of that name the tool did not write means "name taken". |
 | Listing | `src/listing.rs` | Joins library, watch and listening state into what the page shows, with the kind, place and listening filters. |
 | State | `src/store.rs` | The state file: listening state per episode and book, the record of what this tool copied, the lists it wrote, names that must not be used again, and the send under way. Written only on a change, through a temp file and a rename. |
 | Copy | `src/copy.rs`, `src/copy_api.rs` | Plans a copy (what fits, what is already there, what needs converting), then runs it file by file: convert if needed, send, check by listing, record. Supports cancel and retry, and cleans up its own half-sent file the next time it sees the watch. A copy the watch went away from waits up to two minutes for it and goes on with what is left, at most three times per copy. A picked playlist brings its tracks first and then its list: written into the watch's music folder, read back until the watch's own form is seen, and compared with what was sent. |
+| Remove | `src/remove.rs`, `src/remove_api.rs` | Plans a removal of what is ticked (what goes by name, the space that comes free, what the watch holds as the only copy, the lists touched) and gives the plan a key. The run looks at the watch afresh and removes nothing when the key no longer fits. Then: lists this tool wrote are written again without a track that goes, files are deleted one by one and each is looked for by listing, folders left empty go last. A removed name is noted as never to be used again before the delete is issued. A break ends a removal; it does not go on by itself. |
 | Convert | `src/convert.rs` | Finds and runs ffmpeg, writes the Podcast or Audiobook genre on the copy that is sent, and removes every temp file. |
-| API | `src/api.rs`, `src/copy_api.rs` | The JSON endpoints and the embedded page. The list of endpoints is in `AGENTS.md`. The page's files carry a build (a hash of the three files) in their addresses and in the status. |
+| API | `src/api.rs`, `src/copy_api.rs`, `src/remove_api.rs` | The JSON endpoints and the embedded page. The list of endpoints is in `AGENTS.md`. The page's files carry a build (a hash of the three files) in their addresses and in the status. |
 | Guard | `src/guard.rs` | Refuses requests that do not come from the page itself: the `Host` must be this computer, and a change must be a same-origin JSON request. |
-| Page | `ui/` | Two panes: the watch on the left, the library with search, filters and the copy tray on the right. It polls the API and follows the watch without a reload. A page that is older than the app behind it reloads itself once when nothing is ticked, else it says so. |
+| Page | `ui/` | Two panes: the watch on the left, the library with search, filters and the tray for copying and removing on the right. One tick per row serves both; every file and list in the watch pane has a tick as well. It polls the API and follows the watch without a reload. A page that is older than the app behind it reloads itself once when nothing is ticked, else it says so. |
 | Log | `src/log.rs` | Every line the program writes about the watch and about copies: what USB shows of the watch when it is lost or not offering its storage, and each copy started, refused, waiting, gone on and ended. Lines to stderr start with the UTC time, unless systemd's journal stamps them. Never the watch's serial number. |
 | Package | `packaging/` | `make package` makes an archive with the program and `setup.sh` for a computer of the same kind without Rust. The script stays below the home folder, needs no sudo, keeps an existing dotfile, and on macOS can start the app at login. |
 
@@ -53,8 +54,9 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 - The library is only read. The one thing written into it is the hidden state folder.
 - Only one part talks to the watch (the keeper, through the port), and only one session is open at a time.
 - A file on the watch is never overwritten, and a name the tool removed is never used again. Every copy is checked by listing the watch afterwards.
-- The tool deletes on the watch only its own half-sent file, and only when that file is smaller than the full size it noted before sending.
-- A list on the watch is replaced or deleted only when the state file records that this tool wrote it. A list from elsewhere is never touched, also when it has the name of a picked playlist.
+- The tool deletes on the watch in two cases only. Its own half-sent file, and only when that file is smaller than the full size it noted before sending. And what I ticked and confirmed for removal: audio files and lists inside Music, Podcasts and Audiobooks, and folders that removal left empty. Nothing else on the watch can be named to a removal; the watch port itself refuses a folder that is not empty and anything below the watch's own system folder.
+- A removal takes two presses, and the second removes exactly what the plan showed or nothing: the plan's key is checked against the watch as it is then.
+- A copy replaces a list on the watch only when the state file records that this tool wrote it; a list from elsewhere is never touched by a copy, also when it has the name of a picked playlist. A removal writes a list this tool wrote again without a track that goes. A list from elsewhere goes only when I tick that list itself and say that the only copy may go.
 - The watch's identity file is never read into anything that is stored, logged or shown.
 - The API listens on this computer only, unless the dotfile names another address. It never listens on every address.
 
@@ -77,13 +79,14 @@ Measured on the tactix 8 (software 24.20); the details are in `docs/sdlc/02-play
 
 ## Tests
 
-Tests exist only at five seams, each driven from outside:
+Tests exist only at six seams, each driven from outside:
 
 | Seam | Test files | Runs against |
 |---|---|---|
 | Watch port | `tests/watch_port.rs` | One contract suite, three ways: the simulated watch; the real watch's code over `mtp-rs`'s folder-backed virtual device; and the real watch itself when `GMM_REAL_WATCH=1` is set, one test at a time, with `gmm-test-*` names only. |
 | Library | `tests/library.rs`, `tests/library_first_scan.rs`, `tests/library_playlists.rs` | Fixture folders with one-second audio files. |
 | Copy | `tests/copy.rs`, `tests/copy_playlists.rs` | Fixture library, simulated watch, real ffmpeg. |
+| Remove | `tests/remove.rs`, `tests/remove_playlists.rs` | Fixture library, simulated watch; ticks, the watch as seen and the state file in, plan and result out. |
 | HTTP API | `tests/http_*.rs` | The program started in the test, over real HTTP. |
 | Browser | `tests/browser/` | A headless Chromium driving the real page. |
 
@@ -96,7 +99,9 @@ Tests exist only at five seams, each driven from outside:
 - A copy through the app from a Linux library to the real watch has not been done; the watch port itself is checked against the real watch from Linux and from macOS.
 - Whether a wake brings the real watch in has not been tried with the app (it did with the system's own reset tool).
 - Title and artist for files on the watch that are not in the library: the watch reports them, the app does not read them yet.
-- Removing audio and lists from the watch is a later slice; until then tracks that left a playlist stay on the watch.
+- Removing has run on the real watch from macOS with test tones only (a tone removed twice and copied again, its playlist written again each time); a removal from Linux, and one of many files, has not been done. What the watch's own menus show after a removal is my look.
+- A removal does not go on by itself after a break, and the app does not make room by itself when a copy does not fit.
+- Tracks that left a playlist stay on the watch until I remove them; the app does not point them out.
 - A playlist copied from a Linux library to the real watch has not been done.
 - How long a list the watch copes with is not measured; the app warns above 200 tracks.
 - Riding out a break and a copy that goes on by itself have run only against the simulated watch: no real break has happened with them yet.

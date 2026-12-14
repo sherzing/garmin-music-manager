@@ -16,6 +16,14 @@ _Avoid_: collection, catalog, media folder
 Putting items I picked from the library onto the watch, over the cable.
 _Avoid_: sync, transfer, upload, send
 
+**Remove**:
+Taking audio files or lists I ticked off the watch, over the cable. The library is never touched.
+_Avoid_: delete, unsync, clean up, erase
+
+**Only copy**:
+A file or a list on the watch that the library does not hold. Once removed it is gone, so it goes only with its own tick.
+_Avoid_: orphan, foreign file, unknown file
+
 **On the watch**:
 Stored on the watch right now.
 _Avoid_: synced, transferred, downloaded
@@ -71,7 +79,7 @@ One line of a playlist: it names one file. An entry is a track, left out (not mu
 _Avoid_: item, row, reference
 
 **List**:
-The file on the watch that carries a playlist: the paths of its tracks, in order, in the watch's music folder. The tool replaces or removes only lists it wrote itself.
+The file on the watch that carries a playlist: the paths of its tracks, in order, in the watch's music folder. A copy replaces only lists the tool wrote itself. A removal writes such a list again without a track that goes; a list from elsewhere goes only when I tick it.
 _Avoid_: playlist file, m3u
 
 ## Listening

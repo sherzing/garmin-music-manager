@@ -2,12 +2,13 @@
 
 See what audio is on a Garmin watch, browse your own music library, and copy what you pick onto the watch over the USB cable. One program for Linux and macOS that serves a local web UI. No Garmin account and no Garmin desktop software.
 
-**Status: copies to a real watch.** Browsing, search, filters, the listening state, and the whole copy (plan, convert, copy, check, cancel, retry) are built and tested on Linux and macOS. The connection to a real watch over USB (MTP) is built and has copied to a tactix 8 from a Mac. From Linux (Ubuntu) it lists, sends, reads back and deletes on the same watch; a whole copy through the app from Linux has not been done yet. Removing from the watch and playlists are not built.
+**Status: copies to a real watch and removes from it.** Browsing, search, filters, the listening state, and the whole copy (plan, convert, copy, check, cancel, retry) are built and tested on Linux and macOS. The connection to a real watch over USB (MTP) is built and has copied to a tactix 8 from a Mac. From Linux (Ubuntu) it lists, sends, reads back and deletes on the same watch; a whole copy through the app from Linux has not been done yet. Playlists are built and show in the watch's playlist menu. Removing from the watch is built; on the real watch it has run with test files only so far.
 
 - [What it is and what it is measured against](docs/product/overview.md)
 - [How it is built](docs/product/architecture.md)
 - [Spec for slice 01](docs/sdlc/01-copy-to-watch/spec.md)
 - [Spec for slice 02, playlists](docs/sdlc/02-playlists/spec.md)
+- [Spec for slice 03, remove from the watch](docs/sdlc/03-remove-from-watch/spec.md)
 - [Decisions so far](docs/product/decided.md)
 
 Target watches: tactix 8, and anything from the fēnix 8 generation on. It handles local files only: what streaming providers store on the watch cannot be reached over the cable.
@@ -111,6 +112,7 @@ WantedBy=default.target
 ## What to know
 
 - **Playlists.** Every `.m3u` and `.m3u8` file in or below a playlist folder is a playlist, named after the file. Each line names one audio file, by a path relative to the playlist file or a full path. Pick a playlist and its tracks are copied first, then the playlist itself, so it shows in the watch's playlist menu with the tracks in your order. Lines whose file is not there are named and left out; podcast episodes and audiobooks are left out too. A playlist on the watch that this app did not put there is never changed. Playlist files inside the music, podcast and audiobook folders (album track lists, for example) are not taken as playlists. Built and tested against a simulated watch and, for the parts that talk to the watch, against a tactix 8; the first copy of a real playlist is still to be confirmed on the watch.
+- **Removing.** Tick what is on the watch (the place filter "On the watch" lists it; every file in the watch pane has a tick too) and the tray shows what would go and how much room that makes. "Remove from the watch" asks once more before anything goes. Only what you ticked is removed, and the library is never touched. What exists only on the watch is listed apart and goes only with its own tick. A playlist the app wrote is written again without a track you remove; copying the playlist again brings the track back. "Pick all finished on the watch" ticks every finished episode and book in one step.
 - **No login.** The app answers only requests whose host name is its own address, `localhost`, this computer's name or one of `[server] names`, and it changes something only for its own page (a JSON request, from no other origin). A request from anywhere else gets a one-line 403. By default it listens on this computer only.
 - **Converting.** Files the watch cannot play (FLAC, Ogg Vorbis, Opus, WMA, Apple Lossless) are converted to MP3 during a copy, keeping their tags and cover art. The app finds ffmpeg on the PATH, in `/opt/homebrew/bin` or in `/usr/local/bin`, or uses the program named under `[convert] ffmpeg`. Without ffmpeg those files are named as not copied and the rest still copies.
 - **Your library is only read.** The one thing the app writes into it is a hidden folder, `.garmin-music-manager`, in the first music folder: it holds the listening state and the record of what was copied, so every computer that uses the same library sees the same state. If that folder cannot be written, the state is kept next to the config file.

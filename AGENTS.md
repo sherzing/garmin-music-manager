@@ -143,11 +143,11 @@ bd prime                # Refresh Beads context
 - **Package:** `make package` writes `dist/garmin-music-manager-<version>-<os>-<arch>.tar.gz` (program, `setup.sh`, example config, README, VERSION). `packaging/test-setup.sh` is the last step of `make check`; with `GMM_TEST_BIN=<a gmm>` it also starts that program with the config it wrote. `setup.sh` run for real starts the app as a login item, so on a computer where the app is in use it would start a second one on the same port and the same watch: there, run it with `GMM_SETUP_NO_LAUNCHCTL=1` and a throwaway `HOME`, and load the plist it wrote as a test job with its own label, `--config <copy with a free port>` and `--simulated-watch <folder>`.
 - **Screenshots:** headless Chromium is at `~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`. On this box it needs `--headless=new --no-sandbox` (AppArmor blocks its sandbox), so point it at our own pages only.
 
-## Building (slice 01)
+## Building
 
-- **Read first:** `docs/sdlc/01-copy-to-watch/spec.md` (the checks), `docs/product/glossary.md` (use these words in code, tests and UI text), `docs/product/adr/001-one-rust-program-with-a-watch-port.md`, then your bead (`bd show <id>`).
+- **Read first:** the spec of the slice you work on (`docs/sdlc/<slice>/spec.md`; slice 01's holds the base checks), `docs/product/glossary.md` (use these words in code, tests and UI text), `docs/product/adr/001-one-rust-program-with-a-watch-port.md`, then your bead (`bd show <id>`).
 - **Test-first:** follow the kit's TDD skill (`~/.claude/skills/tdd/SKILL.md` with its `tests.md` and `mocking.md`). One failing test, then the code that passes it, then the next.
-- **Seams:** tests live at the five seams in the spec's "Test seams" table: watch port, library, copy, HTTP API, browser. Everything else is covered through them.
+- **Seams:** tests live at six seams (slice 01's "Test seams" table, plus slice 03's): watch port, library, copy, remove, HTTP API, browser. Everything else is covered through them.
 - **Licence:** MIT project. Dependencies are MIT, Apache-2.0 or BSD; a dependency used only by tests may also carry another permissive licence (today: `notify` under CC0-1.0 and `inotify` under ISC, pulled in by `mtp-rs`'s virtual device), never a copyleft one. Facts about the watch come from our own probe, Garmin's documentation and MIT, Apache or BSD sources. GPL projects (openExpress, Music Manager) stay unread.
 - **Watch identity file:** `GARMIN/GarminDevice.xml` holds the serial number and unlock codes. Its content stays on the watch: out of logs, responses, fixtures and commits.
 - **Public repo:** machine names, network addresses and personal paths stay out of tracked files. Tests use temp folders; docs use placeholders such as `<library folder>`.
