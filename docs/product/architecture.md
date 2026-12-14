@@ -56,6 +56,14 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 - The watch's identity file is never read into anything that is stored, logged or shown.
 - The API listens on this computer only, unless the dotfile names another address. It never listens on every address.
 
+## How the watch joins USB
+
+Measured on the tactix 8 from macOS on 2026-12-14, in the kernel lines of the system's own log.
+
+- A plugged-in watch first shows as USB product `091e:0003` (Garmin's own mode, no MTP). About 45 to 60 seconds later it leaves the bus for a quarter of a second and comes back as `091e:52a7`, which offers MTP. Until then the app says the watch is not offering its music storage yet and opens nothing.
+- The connection at the plug can break for a few milliseconds ("hardware connection lost" in the kernel's words), and the watch is back at once with the same product. This happened many times in one morning, bunched while the watch was being handled. A break of seconds makes the watch start over in Garmin mode.
+- The app never opens a Garmin device that shows no MTP, and wakes a stuck watch only when asked (D-58, D-60).
+
 ## How the watch treats a playlist
 
 Measured on the tactix 8 (software 24.20); the details are in `docs/sdlc/02-playlists/research.md`.
