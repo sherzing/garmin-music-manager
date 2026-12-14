@@ -37,6 +37,24 @@ make install          # puts `gmm` into ~/.cargo/bin
 
 If your shell does not find `gmm` afterwards, add `~/.cargo/bin` to your `PATH`.
 
+## Install on another Mac
+
+A Mac without Rust can take a package made on a Mac of the same kind (Apple silicon):
+
+```sh
+make package          # on the Mac with Rust: dist/garmin-music-manager-<version>-macos-arm64.tar.gz
+```
+
+Copy the archive over, then on the other Mac:
+
+```sh
+tar -xzf garmin-music-manager-<version>-macos-arm64.tar.gz
+cd garmin-music-manager-<version>-macos-arm64
+./setup.sh
+```
+
+`setup.sh` needs no sudo. It puts `gmm` into `~/.local/bin`, writes the config below from your answers when there is none, says whether it found ffmpeg, and can start the app at login (a LaunchAgent, logging to `~/Library/Logs/garmin-music-manager.log`). To update, run the new package's `setup.sh`: the config is kept. `./setup.sh --uninstall` removes the program and the login item and keeps the config and your library. `./setup.sh --help` lists the options for a run without questions.
+
 ## Say where your library is
 
 Write `~/.config/garmin-music-manager/config.toml`, on Linux and macOS alike (or pass `--config <file>`, or set `GMM_CONFIG`). Without it the app starts with an empty library and says where to create it.

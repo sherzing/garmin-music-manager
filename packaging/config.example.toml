@@ -1,0 +1,20 @@
+# Example config for garmin-music-manager.
+# setup.sh writes ~/.config/garmin-music-manager/config.toml from your
+# answers; this file only shows what else can go there. Copy what you need.
+# A folder may start with ~ (your home folder) and may hold * in a folder
+# name. An unknown key is an error that names the key.
+
+[library]
+music = ["~/Music"]                          # one or more folders
+# podcasts = ["<music folder>/Podcasts"]     # optional
+# audiobooks = ["<music folder>/Audiobooks"] # optional
+# playlists = ["<music folder>/Playlists"]   # optional: .m3u and .m3u8 files
+
+# [convert]
+# ffmpeg = "/opt/homebrew/bin/ffmpeg"        # optional: else found on the PATH,
+                                             # in /opt/homebrew/bin or /usr/local/bin
+
+# [server]
+# address = "127.0.0.1"                      # one specific address; 0.0.0.0 and :: are refused
+# port = 8377
+# names = []                                 # other host names the page is reached by

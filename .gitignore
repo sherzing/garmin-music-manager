@@ -8,3 +8,6 @@
 
 # Rust build output
 target/
+
+# Packages (make package)
+dist/
