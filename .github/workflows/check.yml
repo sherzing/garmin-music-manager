@@ -1,9 +1,13 @@
 name: check
 
+# A change to docs alone starts no run: nothing in docs/, reports/ or a .md
+# file is built into the program or read by a test.
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "reports/**", "**.md"]
   pull_request:
+    paths-ignore: ["docs/**", "reports/**", "**.md"]
 
 permissions:
   contents: read
