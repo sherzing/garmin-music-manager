@@ -626,3 +626,52 @@ fn a_list_that_cannot_be_read_is_no_part_of_the_key() {
 
     assert_eq!(s.plan(&ids(&[EVENING_ID])).key, readable);
 }
+
+/// Bead 4vy.9: a playlist's track that lies outside the music folders is
+/// in the library (spec 02 PV6). Ticked in the watch pane by its watch
+/// path, with nothing else ticked and the only-copy tick off, it is a
+/// normal item: it goes, and the list this tool wrote that names it is
+/// written again without it.
+#[test]
+fn a_playlists_track_outside_the_music_folders_ticked_by_its_watch_path_is_a_normal_item() {
+    const FAR: &str = "../Elsewhere/far.mp3";
+    const FAR_ON_WATCH: &str = "Music/Far Band/Away/far.mp3";
+    let s = setup_with(|share| {
+        let far = common::put(share, "Elsewhere/far.mp3", "untagged.mp3");
+        common::set_tags(&far, "Far Song", "Far Band", "Away");
+        list(share, "Road Trip.m3u8", &[RAIN, FAR]);
+    });
+    s.copy(&[ROAD_TRIP]);
+    let picks = with_paths(ids(&[]), &[FAR_ON_WATCH], false);
+
+    let plan = s.plan(&picks);
+    let report = s.remove(&picks);
+
+    assert!(
+        plan.only_copies.items.is_empty(),
+        "planned as an only copy: {:?}",
+        plan.only_copies.items
+    );
+    assert_eq!(
+        items(&plan)
+            .into_iter()
+            .map(|(_, _, files)| files)
+            .collect::<Vec<_>>(),
+        [vec![FAR_ON_WATCH.to_string()]]
+    );
+    assert_eq!(plan.files, 1);
+    assert_eq!(
+        plan.lists
+            .iter()
+            .map(|l| (l.watch_path.as_str(), l.action))
+            .collect::<Vec<_>>(),
+        [(ROAD_TRIP_ON_WATCH, remove::ListAction::WriteAgain)]
+    );
+    assert_eq!(report.state, RunState::Done, "{}", report.line);
+    assert_eq!(report.totals.removed, 1);
+    assert_eq!(s.watch_bytes(FAR_ON_WATCH), None);
+    assert_eq!(
+        s.list_lines(ROAD_TRIP_ON_WATCH),
+        watch_form(&[RAIN_ON_WATCH])
+    );
+}

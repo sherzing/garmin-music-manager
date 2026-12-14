@@ -2364,20 +2364,25 @@ async fn pane_ticks(ui: &Ui, pressed: bool) -> Vec<String> {
     .await
 }
 
-/// Spec RV4: in the watch pane a file that is not in the library and a
-/// playlist each have a tick, kept apart from the library's ticks, and
+/// Spec RV4: in the watch pane every file and every playlist has a tick
+/// (D-94), kept apart from the library's ticks, and
 /// what they tick is in the removal part. A page older than the app counts
 /// them as ticked (spec PV7 of slice 02).
 #[tokio::test(flavor = "multi_thread")]
-async fn in_the_watch_pane_a_file_not_in_the_library_and_a_playlist_each_have_a_tick() {
+async fn in_the_watch_pane_every_file_and_every_playlist_has_a_tick() {
     let ui = Ui::open(with_a_list_from_elsewhere()).await;
     wait_listed(&ui, "First Light").await;
     ui.wait_for_text("#watch", "Gym").await;
 
-    // Files that are in the library are ticked in the library, not here.
+    // Every file has a tick, by watch path, those in the library too (D-94).
     assert_eq!(
         pane_ticks(&ui, false).await,
-        [MIXTAPE_ON_WATCH, GYM_ON_WATCH]
+        [
+            MORNING_ON_WATCH,
+            MIXTAPE_ON_WATCH,
+            "Podcasts/Show/episode.mp3",
+            GYM_ON_WATCH
+        ]
     );
     ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
     ui.click(&pane_tick(GYM_ON_WATCH)).await;
@@ -2720,6 +2725,12 @@ async fn a_file_the_watch_refuses_to_delete_is_named_with_the_reason_and_the_res
     ui.close().await;
 }
 
+/// Saves a PNG of the page scrolled to its top.
+async fn shot(ui: &Ui, path: &std::path::Path) {
+    let _: bool = ui.eval("(scrollTo(0, 0), true)").await;
+    ui.screenshot(path).await;
+}
+
 /// Not a check: saves the tray in the states of a removal for the review.
 /// Run with `cargo test --test browser -- --ignored --exact
 /// screenshots_of_removing_for_the_review`.
@@ -2752,23 +2763,23 @@ async fn screenshots_of_removing_for_the_review() {
     pick(&ui, &[ALBUM, "music:rain.mp3"]).await;
     ui.wait_for_text("#tray-remove", "1 file to remove.").await;
     ui.wait_for_text("#tray", "free after the copy").await;
-    ui.screenshot(&folder.join("1-copy-and-remove.png")).await;
+    shot(&ui, &folder.join("1-copy-and-remove.png")).await;
     // only copies, with their tick set, and a list from elsewhere touched.
     pick(&ui, &["music:rain.mp3"]).await;
     ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
     ui.wait_for_text("#tray-remove", "The watch holds the only copy")
         .await;
-    ui.screenshot(&folder.join("2-only-copy-off.png")).await;
+    shot(&ui, &folder.join("2-only-copy-off.png")).await;
     ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
     ui.wait_for_text("#tray-remove", "Gym: Names 1 of these")
         .await;
-    ui.screenshot(&folder.join("3-only-copy-on.png")).await;
+    shot(&ui, &folder.join("3-only-copy-on.png")).await;
     // the second press.
     ui.click_button("#tray-remove", "Remove from the watch")
         .await;
     ui.wait_for_text("#tray-remove", "This cannot be undone")
         .await;
-    ui.screenshot(&folder.join("4-second-press.png")).await;
+    shot(&ui, &folder.join("4-second-press.png")).await;
     // running, then the result with a file the watch refused.
     let other = ui.watch.folder().join("Music/Other");
     std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -2776,22 +2787,211 @@ async fn screenshots_of_removing_for_the_review() {
     ui.click_button("#tray-remove", "Yes, remove 2 files").await;
     wait_for_a_held_delete(&ui).await;
     ui.wait_for_text("#tray", "Cancel after this file").await;
-    ui.screenshot(&folder.join("5-running.png")).await;
+    shot(&ui, &folder.join("5-running.png")).await;
     ui.watch.hold_deletes(false);
     ui.wait_for_text("#tray", "refused by the watch").await;
     std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
-    ui.screenshot(&folder.join("6-result.png")).await;
+    shot(&ui, &folder.join("6-result.png")).await;
     ui.click_button("#tray", "Close").await;
     // pick all finished on the watch.
     ui.click_button("#tray", "Clear").await;
     ui.click_button("#filters", "Pick all finished on the watch")
         .await;
     ui.wait_for_text("#tray-remove", "2 files to remove.").await;
-    ui.screenshot(&folder.join("7-all-finished.png")).await;
+    shot(&ui, &folder.join("7-all-finished.png")).await;
     // no watch.
     ui.watch.unplug();
     ui.wait_for_text("#tray-remove", "Plug in the watch to remove.")
         .await;
-    ui.screenshot(&folder.join("8-no-watch.png")).await;
+    shot(&ui, &folder.join("8-no-watch.png")).await;
+    ui.close().await;
+
+    // The common case at both sizes, and the worst case at 1440x900.
+    for (width, height, common, worst) in [
+        (1280, 800, "9-common-case.png", None),
+        (
+            1440,
+            900,
+            "10-common-case-1440.png",
+            Some("11-second-press-1440.png"),
+        ),
+    ] {
+        let mut setup = with_a_list_from_elsewhere();
+        setup
+            .on_watch
+            .push(("Audiobooks/Book/01.m4b".into(), "book.m4b"));
+        setup
+            .on_watch
+            .push(("Audiobooks/Single.m4b".into(), "untagged.m4b"));
+        setup.width = width;
+        setup.height = height;
+        let ui = Ui::open(setup).await;
+        wait_listed(&ui, "First Light").await;
+        ui.wait_for_text("#watch", "Gym").await;
+        // Common: what is on the watch, three rows ticked, only the remove part.
+        ui.click_button("#filters", "On the watch").await;
+        wait_not_listed(&ui, "Rain Song").await;
+        pick(
+            &ui,
+            &[
+                "podcast:Show/ep.mp3",
+                "audiobook:Book",
+                "audiobook:Single.m4b",
+            ],
+        )
+        .await;
+        ui.wait_for_text("#tray-remove", "3 files to remove.").await;
+        shot(&ui, &folder.join(common)).await;
+        if let Some(worst) = worst {
+            ui.click_button("#tray", "Clear").await;
+            ui.click_button("#filters", "Everything").await;
+            wait_listed(&ui, "Rain Song").await;
+            pick(&ui, &[ALBUM]).await;
+            ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
+            ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+                .await;
+            ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
+            ui.wait_for_text("#tray-remove", "Gym: Names 1 of these")
+                .await;
+            ui.click_button("#tray-remove", "Remove from the watch")
+                .await;
+            ui.wait_for_text("#tray-remove", "This cannot be undone")
+                .await;
+            shot(&ui, &folder.join(worst)).await;
+        }
+        ui.close().await;
+    }
+}
+
+/// Bead 4vy.9 and spec RV4 (D-94): a playlist's track outside the music
+/// folders has no row in the library list; it is ticked in the watch pane,
+/// where every file has a tick, and goes as a normal item with the line of
+/// the playlist that names it. A file ticked both in the list and in the
+/// pane goes once, and both ticks are let go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playlists_track_outside_the_music_folders_is_ticked_in_the_watch_pane_and_removed() {
+    const FAR_ON_WATCH: &str = "Music/Far Band/Away/far.mp3";
+    const RAIN_ON_WATCH: &str = "Music/Other Band/Second Wind/rain.mp3";
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(|dir: &std::path::Path| {
+            let mut config = common::filter_library(dir);
+            let share = dir.join("share");
+            let far = common::put(&share, "Elsewhere/far.mp3", "untagged.mp3");
+            common::set_tags(&far, "Far Song", "Far Band", "Away");
+            let playlists = share.join("Playlists");
+            common::put_text(
+                &playlists,
+                "Far Away.m3u8",
+                "../Music/rain.mp3\n../Elsewhere/far.mp3\n../Music/Band/First Light/2.mp3\n",
+            );
+            config.push_str(&format!(
+                "playlists = [{:?}]\n",
+                playlists.to_str().unwrap()
+            ));
+            config
+        })),
+        ..Setup::default()
+    })
+    .await;
+    wait_listed(&ui, "Far Away").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(&ui, &["playlist:Far Away.m3u8"]).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 1 copied. 1 playlist written.")
+        .await;
+    ui.click_button("#tray", "Close").await;
+    ui.wait_for_text("#watch", "Far Song").await;
+
+    ui.click(&pane_tick(FAR_ON_WATCH)).await;
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.click(&pane_tick(RAIN_ON_WATCH)).await;
+
+    ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    ui.wait_for_text(
+        "#tray-remove",
+        "Far Away: Will be written again without 2 tracks.",
+    )
+    .await;
+    let removal = remove_part(&ui).await;
+    assert!(
+        !removal.contains("The watch holds the only copy"),
+        "{removal}"
+    );
+    assert!(removal.contains("far.mp3"), "{removal}");
+    assert_eq!(removal.matches("Rain Song").count(), 1, "{removal}");
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.click_button("#tray-remove", "Yes, remove 2 files").await;
+    ui.wait_for_text("#tray", "2 of 2 removed.").await;
+    assert!(!on_the_watch(&ui, FAR_ON_WATCH));
+    assert!(!on_the_watch(&ui, RAIN_ON_WATCH));
+    ui.wait_until(
+        "the watch pane no longer lists the tracks",
+        "!document.querySelector('#watch').innerText.includes('Far Song')",
+        FIVE_SECONDS,
+    )
+    .await;
+    wait_until_no_pick_is_left(&ui).await;
+    ui.click_button("#tray", "Close").await;
+    ui.wait_for_text("#tray", "Nothing picked yet.").await;
+    assert!(pane_ticks(&ui, true).await.is_empty());
+    ui.close().await;
+}
+
+/// How many rows of the library list are wholly in view between the top of
+/// the window and the tray.
+async fn rows_in_view_above_the_tray(ui: &Ui) -> i64 {
+    ui.eval(
+        "(() => { const tray = document.querySelector('#tray').getBoundingClientRect().top;
+           return [...document.querySelectorAll('#list .row')].filter(r => { const b = r.getBoundingClientRect();
+             return b.top >= 0 && b.bottom <= tray; }).length; })()",
+    )
+    .await
+}
+
+/// Review of the page: the library list always keeps room for about four
+/// rows; the tray takes what is left of the window and scrolls inside
+/// itself, with the row of its buttons in view. Here in the worst case:
+/// both parts, the only-copy block, a playlist line and the second press,
+/// at 1280x800 with the page at its top.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_keeps_room_for_four_rows_above_the_tray() {
+    let ui = Ui::open(Setup {
+        width: 1280,
+        height: 800,
+        ..with_a_list_from_elsewhere()
+    })
+    .await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Gym").await;
+    pick(&ui, &[ALBUM]).await;
+    ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
+    ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+        .await;
+    ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
+    ui.wait_for_text("#tray-remove", "Gym: Names 1 of these")
+        .await;
+
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.wait_for_text("#tray-remove", "This cannot be undone")
+        .await;
+
+    let _: bool = ui.eval("(scrollTo(0, 0), true)").await;
+    let rows = rows_in_view_above_the_tray(&ui).await;
+    assert!(rows >= 4, "{rows} rows of the list in view above the tray");
+    // The tray scrolls inside itself, and the buttons of the second press
+    // are in view.
+    let buttons_in_view: bool = ui
+        .eval(
+            "[...document.querySelectorAll('#tray-remove button')].filter(b => /^(Back|Yes, remove)/.test(b.innerText.trim()))
+               .every(b => { const r = b.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })",
+        )
+        .await;
+    assert!(
+        buttons_in_view,
+        "the buttons of the second press are out of view"
+    );
     ui.close().await;
 }

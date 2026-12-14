@@ -199,12 +199,10 @@ function watchRow(f) {
   const by = f.kind === 'music' ? [f.artist, f.album] : [f.album || f.artist];
   const sub = by.filter(Boolean).map(esc).concat(f.in_library ? [] : ['not in the library']).join(' · ');
   const text = `<span class="t">${esc(f.title || fileName(f.path))}</span><span class="sub">${sub || '&nbsp;'}</span>`;
-  // A file in the library is ticked in the library; one that is not, here.
-  if (!f.in_library) {
-    return `<div class="row${S.watchPicks.has(f.path) ? ' picked' : ''}${busy() ? ' onw' : ''}">${watchTick(f.path, text)}<span class="meta">${size(f.size)}</span></div>`;
-  }
-  return `<div class="row"><span class="nopick">${text}</span>
-    <span class="meta">${size(f.size)}</span></div>`;
+  // Every file has a tick here, by its watch path (spec RV4, D-94): also
+  // one in the library that has no row in the list, such as a playlist's
+  // track outside the music folders. Ticked here and in the list, it goes once.
+  return `<div class="row${S.watchPicks.has(f.path) ? ' picked' : ''}${busy() ? ' onw' : ''}">${watchTick(f.path, text)}<span class="meta">${size(f.size)}</span></div>`;
 }
 
 /** A playlist on the watch: its name and number of tracks, and whether
@@ -795,7 +793,25 @@ function copyActs(c) {
   return `<span>${retry}</span><button class="btn plain" data-act="close-copy">Close</button>`;
 }
 
+// The list always keeps room for about four rows: the tray takes what is
+// left of the window below the list's top (with the page at its top) and
+// scrolls inside itself beyond that, never less than room for its head and
+// its buttons.
+const LIST_ROOM_ROWS = 4;
+const TRAY_MIN_PX = 150;
+
+function fitTray() {
+  const list = $('list');
+  const top = list.getBoundingClientRect().top + scrollY;
+  const row = list.querySelector('.row');
+  const rowHeight = row ? row.getBoundingClientRect().height + 1 : 54;
+  const max = Math.max(TRAY_MIN_PX, Math.floor(innerHeight - top - LIST_ROOM_ROWS * rowHeight));
+  const value = `${max}px`;
+  if ($('tray').style.maxHeight !== value) $('tray').style.maxHeight = value;
+}
+
 function renderTray() {
+  fitTray();
   // While a copy or a removal shows, its buttons stay in view at the foot.
   $('tray').classList.toggle('job', !!(S.removal || S.copy));
   const r = S.removal;
@@ -972,6 +988,8 @@ async function removalOver() {
         S.picks.delete(item.id);
         S.watchPicks.delete(item.id);
       }
+      // A file ticked in the watch pane that went with a library tick.
+      for (const f of item.files) if (f.step === 'removed' || f.step === 'already_gone') S.watchPicks.delete(f.watch_path);
     }
     S.onlyCopies = false;
   }
@@ -1059,6 +1077,7 @@ function renderLibNotes() {
   // The state kept on this computer only: a quiet line.
   if (st.state_file && st.state_file.note) html += `<p class="note kept">${esc(st.state_file.note)}</p>`;
   draw($('libnotes'), html);
+  fitTray(); // a line above the library moves the list down
 }
 
 // ---------- following the app ----------
@@ -1328,5 +1347,5 @@ document.addEventListener('keydown', e => {
 });
 
 addEventListener('scroll', () => requestAnimationFrame(fillViewport), {passive: true});
-addEventListener('resize', () => requestAnimationFrame(fillViewport));
+addEventListener('resize', () => requestAnimationFrame(() => { fillViewport(); fitTray(); }));
 poll();

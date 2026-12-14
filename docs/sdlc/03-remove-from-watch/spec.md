@@ -9,7 +9,7 @@ Words as in `docs/product/glossary.md`. New here: **remove** (take a file or a l
 
 ### What can be removed
 
-- **RM1** I can tick for removal: a library row that is on the watch (a track, album, episode, show or book: every file of it that is on the watch); a playlist that is on the watch (the list only); and in the watch pane a file that is not in the library and a playlist on the watch, also one this tool did not write.
+- **RM1** I can tick for removal: a library row that is on the watch (a track, album, episode, show or book: every file of it that is on the watch); a playlist that is on the watch (the list only); and in the watch pane any file and any playlist on the watch, also a file that is not in the library and a list this tool did not write (D-94).
 - **RM2** Only what is ticked goes. Two things follow a removal and are shown in the plan before: a list this tool wrote is written again without a removed track (RL1), and a folder left empty is removed (RR4).
 - **RM3** The app removes only audio files and lists inside the watch's music folders (Music, Podcasts, Audiobooks). A request that names anything else is refused as a whole, and nothing is removed.
 
@@ -44,7 +44,7 @@ Words as in `docs/product/glossary.md`. New here: **remove** (take a file or a l
 - **RV1** One tick per row, as for copying. For the ticked rows the tray offers "Copy to the watch" where something is not on the watch, and "Remove from the watch" where something is. An album that is partly there offers both; each says its own numbers.
 - **RV2** With the place filter on "On the watch" the list is what is on the watch. An episode or a book shows its listening state there, as everywhere.
 - **RV3** "Pick all finished on the watch" ticks every episode and book that is finished and on the watch, whatever the filters show, and the tray lists them by name (D-86).
-- **RV4** In the watch pane, a file that is not in the library and a playlist each have a tick.
+- **RV4** In the watch pane, every file and every playlist has a tick (D-94). A file that the library holds, also as a track of a playlist that lies outside the music folders, is not an only copy.
 
 ### Platform and proof
 

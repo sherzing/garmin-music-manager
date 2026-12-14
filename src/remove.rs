@@ -21,7 +21,7 @@ use crate::copy::{
     ListEnd, ListToWrite, RunState, WatchNow, count_text, find, look, on_watch_size, reason,
     resolve, size_text, write_list,
 };
-use crate::library::{Entry, Kind, Library, Playlist};
+use crate::library::{Entry, Kind, Library};
 use crate::on_watch::{Matches, PlaylistState, playlist_state};
 use crate::store::{Kept, Store};
 use crate::watch::playlist::is_list_name;
@@ -175,12 +175,10 @@ pub fn plan(
     if let Some(path) = picks.watch_paths.iter().find(|p| !removable_path(p)) {
         return Err(PlanError::NotRemovable(path.clone()));
     }
-    let picked_playlists: Vec<&Playlist> = picks
-        .ids
-        .iter()
-        .filter_map(|id| library.playlist(id))
-        .collect();
-    let playlist_tracks = picked_playlists
+    // The tracks of every library playlist are in the library, also those
+    // outside the music folders (spec 02 PV6), picked or not.
+    let playlist_tracks = library
+        .playlists()
         .iter()
         .flat_map(|p| &p.entries)
         .filter_map(|entry| match entry {
