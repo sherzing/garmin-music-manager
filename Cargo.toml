@@ -16,7 +16,10 @@ axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 gethostname = "1.1.0"
 lofty = { version = "0.26.0", default-features = false }
-mtp-rs = "0.41.1"
+# Pinned exactly: the app opens the watch's own USB device and hands it to
+# mtp-rs (`open_nusb_device`), which needs its `unstable-raw` feature, kept
+# out of its stable surface.
+mtp-rs = { version = "=0.41.1", features = ["unstable-raw"] }
 # Lists USB devices to tell a Garmin watch that offers no MTP from no watch,
 # and resets it on a wake. Already in the tree through mtp-rs, same version.
 nusb = "0.2.9"
@@ -30,7 +33,7 @@ chromiumoxide = "0.9.1"
 futures-util = "0.3.34"
 # The folder-backed fake MTP device, so the tests reach the real watch's code
 # path without a watch.
-mtp-rs = { version = "0.41.1", features = ["virtual-device"] }
+mtp-rs = { version = "=0.41.1", features = ["virtual-device"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["io-util", "time"] }
 tower = { version = "0.5.3", features = ["util"] }

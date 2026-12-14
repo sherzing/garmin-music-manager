@@ -5,7 +5,9 @@
 //! device on USB with no MTP interface (Garmin USB mode, or a watch that has
 //! not switched to MTP yet) is a watch not offering its music storage. A
 //! wake resets such a device's USB connection (nusb), which can make the
-//! watch come back offering MTP; it never resets anything else.
+//! watch come back offering MTP; it never resets anything else. The watch
+//! is found in the system's own USB listing, which opens nothing, and only
+//! that one device is opened and handed to mtp-rs.
 //!
 //! mtp-rs is async and the port is not: each session owns a small runtime of
 //! its own and blocks on it. So the port must not be called from inside an
@@ -23,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mtp_rs::{
-    ByteRange, DEFAULT_CANCEL_TIMEOUT, MtpDevice, MtpDeviceBuilder, MtpMatchReason, NewObjectInfo,
-    ObjectFormat, ObjectHandle, ObjectInfo, Storage, UploadPacing, UtcOffset,
+    ByteRange, DEFAULT_CANCEL_TIMEOUT, MtpDevice, MtpDeviceBuilder, NewObjectInfo, ObjectFormat,
+    ObjectHandle, ObjectInfo, Storage, UploadPacing, UtcOffset,
 };
 use tokio::runtime::Runtime;
 
@@ -51,7 +53,13 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 /// What opens the device, given a builder the adapter has set up.
 pub type OpenFuture = Pin<Box<dyn Future<Output = Result<MtpDevice, mtp_rs::Error>> + Send>>;
 
-type Opener = Box<dyn Fn(MtpDeviceBuilder) -> OpenFuture + Send + Sync>;
+/// How the watch is opened.
+enum Opener {
+    /// Some other way than from USB, such as mtp-rs's virtual device.
+    Given(Box<dyn Fn(MtpDeviceBuilder) -> OpenFuture + Send + Sync>),
+    /// The one device from the USB listing that is the watch.
+    Listed(Box<dyn Fn(MtpDeviceBuilder, UsbDevice) -> OpenFuture + Send + Sync>),
+}
 
 /// What lists the USB devices as the system knows them, without opening any.
 type UsbListing = Box<dyn Fn() -> Vec<UsbDevice> + Send + Sync>;
@@ -72,18 +80,20 @@ pub struct MtpWatch {
 impl MtpWatch {
     /// The watch on USB.
     pub fn new() -> MtpWatch {
-        MtpWatch::on_usb_listed_by(listed_usb_devices, open_on_usb)
+        MtpWatch::on_usb_listed_by(listed_usb_devices, open_listed)
     }
 
-    /// The watch on USB, with the USB devices listed by `list` and the
-    /// watch opened by `open` once the listing shows it offers MTP.
+    /// The watch on USB, with the USB devices listed by `list`. Once the
+    /// listing shows a Garmin device that offers MTP, `open` is given that
+    /// one device, and no other is ever opened.
     pub(crate) fn on_usb_listed_by(
         list: impl Fn() -> Vec<UsbDevice> + Send + Sync + 'static,
-        open: impl Fn(MtpDeviceBuilder) -> OpenFuture + Send + Sync + 'static,
+        open: impl Fn(MtpDeviceBuilder, UsbDevice) -> OpenFuture + Send + Sync + 'static,
     ) -> MtpWatch {
         MtpWatch {
+            opener: Opener::Listed(Box::new(open)),
+            held: Arc::new(AtomicBool::new(false)),
             usb: Some(Box::new(list)),
-            ..MtpWatch::opening_with(open)
         }
     }
 
@@ -94,7 +104,7 @@ impl MtpWatch {
         open: impl Fn(MtpDeviceBuilder) -> OpenFuture + Send + Sync + 'static,
     ) -> MtpWatch {
         MtpWatch {
-            opener: Box::new(open),
+            opener: Opener::Given(Box::new(open)),
             held: Arc::new(AtomicBool::new(false)),
             usb: None,
         }
@@ -107,28 +117,52 @@ impl Default for MtpWatch {
     }
 }
 
-/// Finds the watch on USB and opens it.
-fn open_on_usb(builder: MtpDeviceBuilder) -> OpenFuture {
+/// Opens `device`, found in the system's USB listing, and hands it to
+/// mtp-rs. Only that device is opened: mtp-rs's own listing, which opens
+/// every device it cannot tell from its listing, is never used.
+fn open_listed(builder: MtpDeviceBuilder, device: UsbDevice) -> OpenFuture {
     Box::pin(async move {
-        let found = MtpDevice::list_devices()?
-            .into_iter()
-            .find(|d| is_the_watch(d.vendor_id, d.match_reason))
+        use nusb::MaybeFuture;
+        let info = nusb::list_devices()
+            .wait()
+            .map_err(from_nusb)?
+            .find(|info| Some(info.id()) == device.id)
             .ok_or(mtp_rs::Error::NoDevice)?;
-        builder
-            .known_devices(&[(found.vendor_id, found.product_id)])
-            .open_by_location(found.location_id)
-            .await
+        let usb = info.open().wait().map_err(from_nusb)?;
+        builder.open_nusb_device(usb).await
     })
 }
 
-/// A Garmin device with an MTP interface: one named "MTP", or one of the
-/// standard MTP class. Not a device that only looks like MTP once opened.
-fn is_the_watch(vendor: u16, reason: MtpMatchReason) -> bool {
-    vendor == GARMIN
-        && matches!(
-            reason,
-            MtpMatchReason::InterfaceString | MtpMatchReason::StandardClass
-        )
+/// A USB error as mtp-rs gives it when it opens a device itself.
+fn from_nusb(error: nusb::Error) -> mtp_rs::Error {
+    use nusb::ErrorKind as K;
+    match error.kind() {
+        K::Busy => mtp_rs::Error::ExclusiveAccess,
+        K::PermissionDenied => mtp_rs::Error::PermissionDenied,
+        K::Disconnected | K::NotFound => mtp_rs::Error::Disconnected,
+        K::Unsupported => mtp_rs::Error::Unsupported,
+        _ => mtp_rs::Error::Io {
+            message: error.to_string(),
+        },
+    }
+}
+
+/// The device to open as the watch: the first Garmin device that offers
+/// MTP. Says so when there is more than one.
+fn the_watch(devices: &[UsbDevice]) -> Option<UsbDevice> {
+    let mut offering = devices
+        .iter()
+        .filter(|d| d.vendor == GARMIN && d.offers_mtp);
+    let first = offering.next()?;
+    let others = offering.count();
+    if others > 0 {
+        eprintln!(
+            "gmm: {} Garmin devices show MTP on USB; opening the first ({})",
+            others + 1,
+            describe(first)
+        );
+    }
+    Some(first.clone())
 }
 
 /// A USB device as the system lists it, without opening it. Its serial
@@ -141,8 +175,11 @@ pub(crate) struct UsbDevice {
     product: Option<String>,
     /// Each interface's class and its name, when it has one.
     interfaces: Vec<(u8, Option<String>)>,
-    /// It shows an MTP interface (as [`is_the_watch`] asks for).
+    /// It shows an MTP interface in the listing ([`offers_mtp`]).
     offers_mtp: bool,
+    /// Which device it is in the system's listing, to open it by; `None`
+    /// in tests.
+    id: Option<nusb::DeviceId>,
 }
 
 /// What the listing shows of the watch: the Garmin device that offers MTP,
@@ -208,9 +245,9 @@ type Class = (u8, u8, u8);
 
 /// Whether a device shows an MTP interface in its listing, judged as mtp-rs
 /// judges it before opening anything (its `StandardClass` and
-/// `InterfaceString` reasons, the two [`is_the_watch`] accepts): the MTP
-/// class on the device, or, on a composite or vendor-specific device, an
-/// interface of the MTP class or named "MTP".
+/// `InterfaceString` reasons; never a device that only looks like MTP once
+/// opened): the MTP class on the device, or, on a composite or
+/// vendor-specific device, an interface of the MTP class or named "MTP".
 fn offers_mtp(device: Class, interfaces: &[(Class, Option<&str>)]) -> bool {
     let mtp_class = |(class, subclass, protocol): Class| {
         matches!(class, 6 | 0xff) && subclass == 1 && protocol == 1
@@ -260,6 +297,7 @@ fn usb_devices() -> Vec<(UsbDevice, nusb::DeviceInfo)> {
                     (info.class(), info.subclass(), info.protocol()),
                     &interfaces,
                 ),
+                id: Some(info.id()),
             };
             (device, info)
         })
@@ -331,11 +369,13 @@ impl Watch for MtpWatch {
         // The system's own listing first, which opens nothing: a watch that
         // has not switched to MTP yet is never opened, since being opened
         // keeps it from switching. Only one that offers MTP goes on to mtp-rs.
+        let mut listed = None;
         if let Some(list) = &self.usb {
-            match on_usb(&list()) {
+            let devices = list();
+            match on_usb(&devices) {
                 OnUsb::NoWatch => return Err(WatchError::NoWatch),
                 OnUsb::NotOffering => return Err(WatchError::NotOffering),
-                OnUsb::Watch => {}
+                OnUsb::Watch => listed = the_watch(&devices),
             }
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -345,7 +385,12 @@ impl Watch for MtpWatch {
         let builder = MtpDevice::builder()
             .timeout(limits.no_progress)
             .upload_pacing(UploadPacing::HeldOpen);
-        let device = wait(&runtime, limits.no_progress * 2, (self.opener)(builder))
+        let opening_device = match (&self.opener, listed) {
+            (Opener::Given(open), _) => open(builder),
+            (Opener::Listed(open), Some(device)) => open(builder, device),
+            (Opener::Listed(_), None) => return Err(WatchError::NoWatch),
+        };
+        let device = wait(&runtime, limits.no_progress * 2, opening_device)
             .map_err(opening)
             .map_err(|error| self.why_no_watch(error))?;
         let storage = wait(&runtime, limits.no_progress, device.storages())
@@ -839,18 +884,7 @@ impl Session for MtpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_watch_is_a_garmin_device_with_an_mtp_interface() {
-        assert!(is_the_watch(GARMIN, MtpMatchReason::InterfaceString));
-        assert!(is_the_watch(GARMIN, MtpMatchReason::StandardClass));
-        // Garmin USB mode: no MTP interface, though the endpoints may look
-        // like one once the device is opened.
-        assert!(!is_the_watch(GARMIN, MtpMatchReason::OpenedDescriptorScan));
-        assert!(!is_the_watch(GARMIN, MtpMatchReason::KnownVidPid));
-        // A phone.
-        assert!(!is_the_watch(0x18d1, MtpMatchReason::StandardClass));
-    }
+    use std::sync::Mutex;
 
     fn garmin(offers_mtp: bool) -> UsbDevice {
         UsbDevice {
@@ -929,6 +963,7 @@ mod tests {
             product: Some("Keyboard".into()),
             interfaces: vec![(0x03, None)],
             offers_mtp: false,
+            id: None,
         };
         let starting = UsbDevice {
             vendor: GARMIN,
@@ -936,6 +971,7 @@ mod tests {
             product: None,
             interfaces: vec![(0xff, None)],
             offers_mtp: false,
+            id: None,
         };
         let offering = UsbDevice {
             vendor: GARMIN,
@@ -943,6 +979,7 @@ mod tests {
             product: Some("tactix 8".into()),
             interfaces: vec![(0xff, Some("MTP".into())), (0x02, None)],
             offers_mtp: true,
+            id: None,
         };
 
         assert_eq!(on_usb_now(&[]), OnUsbNow::Gone);
@@ -966,19 +1003,19 @@ mod tests {
         );
     }
 
-    /// The watch on USB with `devices` listed, and whether its opener (the
-    /// path that hands the watch to mtp-rs) was called.
-    fn on_usb_with(devices: Vec<UsbDevice>) -> (MtpWatch, Arc<AtomicBool>) {
-        let opened = Arc::new(AtomicBool::new(false));
-        let called = opened.clone();
+    /// The watch on USB with `devices` listed, and the devices its opener
+    /// (the path that hands the watch to mtp-rs) was given.
+    fn on_usb_with(devices: Vec<UsbDevice>) -> (MtpWatch, Arc<Mutex<Vec<UsbDevice>>>) {
+        let handed = Arc::new(Mutex::new(Vec::new()));
+        let given = handed.clone();
         let watch = MtpWatch::on_usb_listed_by(
             move || devices.clone(),
-            move |_| {
-                called.store(true, Ordering::SeqCst);
+            move |_, device: UsbDevice| {
+                given.lock().unwrap().push(device);
                 Box::pin(async { Err(mtp_rs::Error::NoDevice) })
             },
         );
-        (watch, opened)
+        (watch, handed)
     }
 
     fn open_error(watch: &MtpWatch) -> Option<WatchError> {
@@ -991,10 +1028,10 @@ mod tests {
 
     #[test]
     fn a_garmin_device_without_mtp_is_not_offering_and_is_never_opened() {
-        let (watch, opened) = on_usb_with(vec![garmin(false)]);
+        let (watch, handed) = on_usb_with(vec![garmin(false)]);
 
         assert_eq!(open_error(&watch), Some(WatchError::NotOffering));
-        assert!(!opened.load(Ordering::SeqCst), "the device was opened");
+        assert!(handed.lock().unwrap().is_empty(), "the device was opened");
     }
 
     #[test]
@@ -1004,19 +1041,52 @@ mod tests {
             offers_mtp: true,
             ..UsbDevice::default()
         };
-        let (watch, opened) = on_usb_with(vec![phone]);
+        let (watch, handed) = on_usb_with(vec![phone]);
 
         assert_eq!(open_error(&watch), Some(WatchError::NoWatch));
-        assert!(!opened.load(Ordering::SeqCst), "a device was opened");
+        assert!(handed.lock().unwrap().is_empty(), "a device was opened");
     }
 
     #[test]
     fn a_garmin_device_that_offers_mtp_is_handed_to_the_opener() {
-        let (watch, opened) = on_usb_with(vec![garmin(false), garmin(true)]);
+        let (watch, handed) = on_usb_with(vec![garmin(false), garmin(true)]);
 
         // This opener finds nothing, so there is no watch after all.
         assert_eq!(open_error(&watch), Some(WatchError::NoWatch));
-        assert!(opened.load(Ordering::SeqCst), "the watch was not opened");
+        assert!(
+            !handed.lock().unwrap().is_empty(),
+            "the watch was not opened"
+        );
+    }
+
+    #[test]
+    fn only_the_garmin_device_that_shows_mtp_is_handed_to_the_opener_and_nothing_else() {
+        let device = |vendor, product_id, offers_mtp| UsbDevice {
+            vendor,
+            product_id,
+            offers_mtp,
+            ..UsbDevice::default()
+        };
+        let keyboard = device(0x046d, 0xc31c, false);
+        let phone = device(0x18d1, 0x4ee1, true);
+        let starting = device(GARMIN, 0x0003, false);
+        let watch_device = device(GARMIN, 0x50a1, true);
+        let second = device(GARMIN, 0x50a2, true);
+        let (watch, handed) = on_usb_with(vec![
+            keyboard,
+            phone,
+            starting,
+            watch_device.clone(),
+            second,
+        ]);
+
+        open_error(&watch);
+
+        assert_eq!(
+            *handed.lock().unwrap(),
+            [watch_device],
+            "of two that show MTP, the first; nothing else"
+        );
     }
 
     #[test]
