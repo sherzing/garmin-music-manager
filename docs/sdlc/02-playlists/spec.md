@@ -1,4 +1,4 @@
-status: draft 2026-12-13, built from grill rounds 1 (answered, D-62 to D-69) and 2 (not answered yet: my recommendations, D-70 to D-76, assumed)
+status: done 2026-12-14, shipped on my word (D-79). Built from grill rounds 1 (answered, D-62 to D-69) and 2 (not answered: the recommendations D-70 to D-76 stay assumed)
 epic: garmin-music-manager-qk8
 
 # Spec: playlists (slice 02)
@@ -45,7 +45,7 @@ Words as in `docs/product/glossary.md`. Facts about the watch: `research.md` in 
 ### Platform and proof
 
 - **PP1** All checks above pass against the simulated watch on Linux and on macOS (dev box, MacBook Air, GitHub's machines). The simulated watch does what the real one did in the probe: it rewrites a list into the watch's own form, and gives the tracks of a list a second handle.
-- **PP2** On the real watch from the Mac: a three-track playlist is copied; I unplug and confirm the watch's playlist menu shows its name and the tracks in order, and one plays (D-68). The copy itself was done on 2026-12-14 (three test tones, the watch kept all three in order); my look is open.
+- **PP2** On the real watch from the Mac: a three-track playlist is copied; I unplug and confirm the watch's playlist menu shows its name and the tracks in order, and one plays (D-68). Done on 2026-12-14: two playlists of three test tones were copied with the app; the watch's Playlists menu shows both with the tones in the right order (my look, D-79).
 
 ## Test seams
 
@@ -53,7 +53,7 @@ As in slice 01: library (folders in, playlists out), watch port with the simulat
 
 ## Stop rule
 
-The watch takes no playlist over the cable in any form: stop (D-69). The probe has shown it takes playlist files; what is left is whether its menu shows them.
+The watch takes no playlist over the cable in any form: stop (D-69). The probe has shown it takes playlist files, and its menu shows the lists the app wrote (my look, 2026-12-14).
 
 ## Not in this slice
 

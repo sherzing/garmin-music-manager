@@ -66,6 +66,10 @@ _Avoid_: mix, queue, list file, track list
 One line of a playlist: it names one file. An entry is a track, left out (not music), or not found.
 _Avoid_: item, row, reference
 
+**List**:
+The file on the watch that carries a playlist: the paths of its tracks, in order, in the watch's music folder. The tool replaces or removes only lists it wrote itself.
+_Avoid_: playlist file, m3u
+
 ## Listening
 
 **New**:

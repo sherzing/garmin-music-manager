@@ -100,6 +100,13 @@ several seconds.
 Not known yet: what the watch's playlist menu shows (the owner's look, bead `qk8.2`), and
 what the lists and the doubled handles look like after unplugging and plugging in again.
 
+## After unplugging and plugging in again (2026-12-14, from macOS)
+
+- **The watch's menu shows them.** The owner looked: the Playlists menu shows the two lists the app wrote (`gmm-test three`, `gmm-test reversed`), each with its three tones in the order of the file. Which of the probe's own lists showed was not noted.
+- **The lists stay as the watch rewrote them.** Read with the probe (`playlist-test --look`) after the watch had been off the cable for 17 minutes: all seven probe lists are there in the watch's own form, the same size on two reads, their references in order and with repeats (list T five references, list U the same track twice).
+- **The second handles are gone.** Each track folder lists each track once after the replug. The doubled entries exist only while the watch stays plugged in after a list was written.
+- **Removed.** The three probe runs were deleted (`delete-test --stamp`, 21 deletes: 7 lists, 11 tracks, 3 folders); free space rose by 1,409,024 bytes; no events within 3 s.
+
 ## From public sources (slice 01 research, not checked on this watch)
 
 See `../01-copy-to-watch/research.md`: two other tools write UTF-8 `.m3u8` files into
@@ -111,7 +118,7 @@ non-ASCII characters and `%20` in paths have broken entries.
 
 | What | How |
 |---|---|
-| Which of the test lists the watch's playlist menu shows | The owner's look (bead `qk8.2`) |
-| Whether the order is kept | The same test: each test list has its own order |
-| What the watch does to the list after unplugging (keeps, rewrites, removes) | Snapshot before and after |
-| How many entries a list can have before the watch struggles | Not planned for this slice; the app warns above 200 (D-75) |
+| Whether the menu shows lists written relative to the music folder or with the `.m3u` ending | Not noted at the look; the app writes neither form |
+| How many entries a list can have before the watch struggles | Not measured; the app warns above 200 (D-75) |
+
+Settled on 2026-12-14 (section "After unplugging and plugging in again"): the menu shows the app's lists, the order is kept, and the lists stay after an unplug.

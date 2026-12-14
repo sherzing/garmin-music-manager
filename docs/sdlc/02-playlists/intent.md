@@ -1,4 +1,4 @@
-status: accepted 2026-12-13 [assumed, D-76: built from my round-1 answers; round 2 was put to me and not answered]
+status: done 2026-12-14 (D-79). Accepted 2026-12-13 as assumed (D-76: built from my round-1 answers; round 2 was put to me and not answered)
 epic: garmin-music-manager-qk8
 
 # Intent: my playlists on the watch

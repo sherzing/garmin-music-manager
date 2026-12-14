@@ -1,6 +1,6 @@
 # Architecture
 
-_Living doc: the structure as built, updated at every slice fold-back. Last update: 2026-12-07, during slice 01._
+_Living doc: the structure as built, updated at every slice fold-back. Last update: 2026-12-14, at the fold-back of slice 02._
 
 ## One program
 
@@ -20,20 +20,20 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 
 | Part | Files | Job |
 |---|---|---|
-| Dotfile | `src/config.rs` | Reads `~/.config/garmin-music-manager/config.toml`: library folders per kind, listen address and port, the ffmpeg program. A missing file means an empty library and a note saying where to create it. |
-| Library | `src/library/`, `src/scanner.rs` | Walks the folders, reads tags, groups files into pick units (album, track, show with episodes, book), and searches them. The index is cached, so a later start shows the last scan at once. The scan publishes its growth every few seconds. |
-| Watch port | `src/watch/mod.rs` | The one boundary to the watch: open, name, space, list, create folder, send, delete, read. Everything else in the program talks to the watch only through it. |
-| Real watch | `src/watch/mtp.rs` | The watch port over MTP, on the `mtp-rs` library. Finds the watch by its USB vendor and an interface that speaks MTP, never by a model list. Holds the watch with one session and lets go of all of it when the session ends. Refuses a name that is already in a folder before sending, without regard to case. Never lists or reads below `GARMIN/` and never keeps the serial number. It looks for the watch in the system's own USB listing, which opens nothing: a watch just plugged in is a plain Garmin device for its first seconds, and opening it then keeps it from switching to MTP. A Garmin device that shows no MTP is never opened; it is reported as a watch not offering its music storage (a calm waiting line for the first 90 s: the real watch took 47 s from plugging in to offering MTP). A wake resets that device's USB connection and nothing else. `gmm serve` uses it unless told to simulate. |
-| Simulated watch | `src/watch/simulated.rs` | A watch port backed by a folder, with switches for the failures a real watch shows: unplugged, held by another program, stops answering, drops a file, refuses a reused name. Tests run against it, and `gmm serve --simulated-watch <folder>` uses it. |
+| Dotfile | `src/config.rs` | Reads `~/.config/garmin-music-manager/config.toml`: library folders per kind, playlist folders, listen address and port, the ffmpeg program. A missing file means an empty library and a note saying where to create it. |
+| Library | `src/library/`, `src/scanner.rs` | Walks the folders, reads tags, groups files into pick units (album, track, show with episodes, book), and searches them. The index is cached, so a later start shows the last scan at once. The scan publishes its growth every few seconds. Playlist folders are read as well (`src/library/playlist.rs`): every `.m3u` and `.m3u8` file is a playlist, and each entry is matched to a library file (exact path, else without regard to case when one file fits), is a track from outside the music folders taken by its tags, is left out (not music), or is not found. |
+| Watch port | `src/watch/mod.rs` | The one boundary to the watch: open, name, space, list, create folder, send, delete, read. Everything else in the program talks to the watch only through it. It also gives the lists in the watch's music folder, each read into its tracks (`src/watch/playlist.rs`). |
+| Real watch | `src/watch/mtp.rs` | The watch port over MTP, on the `mtp-rs` library. Finds the watch by its USB vendor and an interface that speaks MTP, never by a model list. Holds the watch with one session and lets go of all of it when the session ends. Refuses a name that is already in a folder before sending, without regard to case. Never lists or reads below `GARMIN/` and never keeps the serial number. It looks for the watch in the system's own USB listing, which opens nothing: a watch just plugged in is a plain Garmin device for its first seconds, and opening it then keeps it from switching to MTP. A Garmin device that shows no MTP is never opened; it is reported as a watch not offering its music storage (a calm waiting line for the first 90 s: the real watch took 47 s from plugging in to offering MTP). A wake resets that device's USB connection and nothing else. `gmm serve` uses it unless told to simulate. A list is sent as an M3U playlist object (format `0xBA11`). |
+| Simulated watch | `src/watch/simulated.rs` | A watch port backed by a folder, with switches for the failures a real watch shows: unplugged, held by another program, stops answering, drops a file, refuses a reused name. Tests run against it, and `gmm serve --simulated-watch <folder>` uses it. It treats a list as the real watch does: rewrites it into the watch's own form after the first read, drops entries whose file is missing, and lists each track of a list a second time until it is unplugged. |
 | Watch keeper | `src/watch/keeper.rs` | One thread owns the watch: it keeps looking for it, holds the one session, polls free space, and runs each copy. Nothing else touches the watch. |
-| On the watch | `src/on_watch.rs` | Decides whether a library file is on the watch: by the copy record, else by tags, else by file name and size. |
+| On the watch | `src/on_watch.rs` | Decides whether a library file is on the watch: by the copy record, else by tags, else by file name and size. Also decides whether a playlist is on the watch: a list of its name with the same tracks in the same order. A list of that name the tool did not write means "name taken". |
 | Listing | `src/listing.rs` | Joins library, watch and listening state into what the page shows, with the kind, place and listening filters. |
-| State | `src/store.rs` | The state file: listening state per episode and book, the record of what this tool copied, names that must not be used again, and the send under way. Written only on a change, through a temp file and a rename. |
-| Copy | `src/copy.rs`, `src/copy_api.rs` | Plans a copy (what fits, what is already there, what needs converting), then runs it file by file: convert if needed, send, check by listing, record. Supports cancel and retry, and cleans up its own half-sent file the next time it sees the watch. |
+| State | `src/store.rs` | The state file: listening state per episode and book, the record of what this tool copied, the lists it wrote, names that must not be used again, and the send under way. Written only on a change, through a temp file and a rename. |
+| Copy | `src/copy.rs`, `src/copy_api.rs` | Plans a copy (what fits, what is already there, what needs converting), then runs it file by file: convert if needed, send, check by listing, record. Supports cancel and retry, and cleans up its own half-sent file the next time it sees the watch. A picked playlist brings its tracks first and then its list: written into the watch's music folder, read back until the watch's own form is seen, and compared with what was sent. |
 | Convert | `src/convert.rs` | Finds and runs ffmpeg, writes the Podcast or Audiobook genre on the copy that is sent, and removes every temp file. |
-| API | `src/api.rs`, `src/copy_api.rs` | The JSON endpoints and the embedded page. The list of endpoints is in `AGENTS.md`. |
+| API | `src/api.rs`, `src/copy_api.rs` | The JSON endpoints and the embedded page. The list of endpoints is in `AGENTS.md`. The page's files carry a build (a hash of the three files) in their addresses and in the status. |
 | Guard | `src/guard.rs` | Refuses requests that do not come from the page itself: the `Host` must be this computer, and a change must be a same-origin JSON request. |
-| Page | `ui/` | Two panes: the watch on the left, the library with search, filters and the copy tray on the right. It polls the API and follows the watch without a reload. |
+| Page | `ui/` | Two panes: the watch on the left, the library with search, filters and the copy tray on the right. It polls the API and follows the watch without a reload. A page that is older than the app behind it reloads itself once when nothing is ticked, else it says so. |
 
 `probe/` is a separate small program for finding out how the real watch behaves. It is not part of `gmm` and not part of `make check`.
 
@@ -52,8 +52,17 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 - Only one part talks to the watch (the keeper, through the port), and only one session is open at a time.
 - A file on the watch is never overwritten, and a name the tool removed is never used again. Every copy is checked by listing the watch afterwards.
 - The tool deletes on the watch only its own half-sent file, and only when that file is smaller than the full size it noted before sending.
+- A list on the watch is replaced or deleted only when the state file records that this tool wrote it. A list from elsewhere is never touched, also when it has the name of a picked playlist.
 - The watch's identity file is never read into anything that is stored, logged or shown.
 - The API listens on this computer only, unless the dotfile names another address. It never listens on every address.
+
+## How the watch treats a playlist
+
+Measured on the tactix 8 (software 24.20); the details are in `docs/sdlc/02-playlists/research.md`.
+
+- A playlist is a `.m3u` or `.m3u8` file in the watch's music folder. The watch's Playlists menu shows it by its file name, with the tracks in the order of the file.
+- Some seconds after it gets a list, the watch rewrites the file into its own form (its own path style, capitals, no comment lines). Repeated tracks are kept. An entry whose file is not on the watch is dropped without an error, so the app compares what it reads back with what it sent.
+- While the watch stays plugged in after a list was written, it lists each track of the list a second time. The app counts such a file once. After an unplug the doubles are gone.
 
 ## Tests
 
@@ -62,8 +71,8 @@ Tests exist only at five seams, each driven from outside:
 | Seam | Test files | Runs against |
 |---|---|---|
 | Watch port | `tests/watch_port.rs` | One contract suite, three ways: the simulated watch; the real watch's code over `mtp-rs`'s folder-backed virtual device; and the real watch itself when `GMM_REAL_WATCH=1` is set, one test at a time, with `gmm-test-*` names only. |
-| Library | `tests/library.rs`, `tests/library_first_scan.rs` | Fixture folders with one-second audio files. |
-| Copy | `tests/copy.rs` | Fixture library, simulated watch, real ffmpeg. |
+| Library | `tests/library.rs`, `tests/library_first_scan.rs`, `tests/library_playlists.rs` | Fixture folders with one-second audio files. |
+| Copy | `tests/copy.rs`, `tests/copy_playlists.rs` | Fixture library, simulated watch, real ffmpeg. |
 | HTTP API | `tests/http_*.rs` | The program started in the test, over real HTTP. |
 | Browser | `tests/browser/` | A headless Chromium driving the real page. |
 
@@ -74,4 +83,6 @@ Tests exist only at five seams, each driven from outside:
 - A copy through the app from a Linux library to the real watch has not been done; the watch port itself is checked against the real watch from Linux and from macOS.
 - Whether a wake brings the real watch in has not been tried with the app (it did with the system's own reset tool).
 - Title and artist for files on the watch that are not in the library: the watch reports them, the app does not read them yet.
-- Playlists and removing from the watch are later slices.
+- Removing audio and lists from the watch is a later slice; until then tracks that left a playlist stay on the watch.
+- A playlist copied from a Linux library to the real watch has not been done.
+- How long a list the watch copes with is not measured; the app warns above 200 tracks.
