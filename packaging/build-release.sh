@@ -5,9 +5,10 @@
 #   sh packaging/build-release.sh wristband              # the desktop app
 #   sh packaging/build-release.sh garmin-music-manager   # the terminal version, gmm
 #
-# The compiler writes source paths into a program (for panic messages); the
-# two --remap-path-prefix flags replace this computer's cargo folder and this
-# repository's folder with short fixed names. The script then looks into the
+# The compiler writes source paths into a program (for panic messages). The
+# --remap-path-prefix flags replace this repository's folder, this computer's
+# cargo folder and, where the toolchain brings the standard library's source
+# along, that folder, with fixed names. The script then looks into the
 # program and fails if a home path is still there.
 
 set -eu
@@ -34,7 +35,10 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 
 cd "$repo"
-RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo=/src --remap-path-prefix=$cargo_home=/cargo" \
+# The standard library's source, named as toolchains without it name it.
+std_source="$(rustc --print sysroot)/lib/rustlib/src/rust"
+std_name="/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo=/src --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$std_source=$std_name" \
 WRISTBAND_COMMIT=$commit \
     cargo build --release --locked -p "$package" >&2
 

@@ -15,7 +15,8 @@ newer=${2:?usage: check-pkg.sh <package> <newer package>}
 fail() { echo "check-pkg: $*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || fail "run this as root on a throwaway system"
-field() { LC_ALL=C pacman -Qip "$1" | sed -n "s/^$2 *: //p"; }
+# pacman notes on stderr that a clean system has no package lists yet.
+field() { LC_ALL=C pacman -Qip "$1" 2>/dev/null | sed -n "s/^$2 *: //p"; }
 version=$(field "$pkg" Version)
 [ "$(basename "$pkg")" = "wristband-$version-x86_64.pkg.tar.zst" ] || fail "the file's name and its version $version differ"
 [ "$(field "$pkg" Name)" = wristband ] || fail "the package is not named wristband"
@@ -26,6 +27,9 @@ field "$pkg" "Optional Deps" | grep -q "ffmpeg" || fail "ffmpeg is not an option
 [ "$(field "$pkg" Description)" = "Music, podcasts and audiobooks for Garmin watches" ] \
     || fail "the package's line is not the app's line"
 
+# Arch's container image is set to leave out every package's files below
+# /usr/share/doc and the like. A normal Arch installs them; so does this check.
+sed -i '/^NoExtract/d' /etc/pacman.conf
 # A full update first: Arch does not support installing onto a half-updated system.
 pacman -Syu --noconfirm --needed xorg-server-xvfb xorg-xauth desktop-file-utils >/dev/null 2>&1 \
     || fail "the check's own tools do not install"

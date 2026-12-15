@@ -33,7 +33,7 @@ check-desktop:
 	cargo clippy -p wristband --all-targets --locked -- -D warnings
 	cargo test -p wristband --locked
 	cargo build -p wristband --locked
-	sh desktop/self-check.sh target/debug/wristband
+	sh desktop/self-check.sh "$${CARGO_TARGET_DIR:-target}/debug/wristband"
 
 # The same on Linux from a computer without the window libraries: in the
 # Ubuntu build container (needs docker).
@@ -88,5 +88,5 @@ check-remote:
 # archive elsewhere.
 package:
 	@bin="$(BIN)"; \
-	if [ -z "$$bin" ]; then cargo build --release --locked || exit 1; bin=target/release/gmm; fi; \
+	if [ -z "$$bin" ]; then bin=$$(sh packaging/build-release.sh garmin-music-manager) || exit 1; fi; \
 	sh packaging/package.sh "$$bin" "$(DIST)"
