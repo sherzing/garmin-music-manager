@@ -7,6 +7,13 @@ license = "MIT"
 description = "See what audio is on a Garmin watch, browse a local library, and copy picked items to the watch over USB."
 publish = false
 
+# The desktop app (desktop/, the program `wristband`) needs the system's window
+# and web-view libraries to build. The core stays the default member, so
+# `cargo build`, `cargo test` and `make check` here work without them.
+[workspace]
+members = [".", "desktop"]
+default-members = ["."]
+
 [[bin]]
 name = "gmm"
 path = "src/main.rs"
