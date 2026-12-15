@@ -61,7 +61,8 @@ identity=$(security find-identity -v -p codesigning "$keychain" \
 # installer check (packaging/macos/check-dmg.sh).
 dmg=$(WRISTBAND_SIGN_IDENTITY="$identity" sh "$here/make-and-check-dmg.sh" "$dist")
 
-printf '%s' "$NOTARY_KEY_P8" >"$work/notary-key.p8"
+# The secret holds the key file's text without its last line end; put it back.
+printf '%s\n' "$NOTARY_KEY_P8" >"$work/notary-key.p8"
 xcrun notarytool submit "$dmg" --key "$work/notary-key.p8" --key-id "$NOTARY_KEY_ID" \
     --issuer "$NOTARY_ISSUER_ID" --wait --output-format json >"$work/notary.json" \
     || { cat "$work/notary.json" >&2; fail "Apple's notary service did not take the dmg"; }
