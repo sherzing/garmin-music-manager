@@ -1,0 +1,59 @@
+status: accepted 2026-12-15 with the intent (D-96 to D-111; details D-112 assumed)
+epic: garmin-music-manager-y8d · intent: [intent.md](intent.md) · facts: [research.md](research.md)
+
+# Spec: the tool as a desktop app (slice 04)
+
+Words as in `docs/product/glossary.md`. New here: **Wristband** (the app's name), **desktop app** (the program `wristband`: the core plus its own window), **terminal version** (`gmm serve` and a browser), **first-start screen**.
+
+## Checks
+
+**The app and its window**
+- **WA1** Opening the app shows today's page in a window titled "Wristband". Nothing the page does changes.
+- **WA2** The app answers on this computer only (`localhost`), whatever address the config names for the terminal version. It takes port 8377 when free, else a free port.
+- **WA3** A second start opens no second app: the first window comes to the front.
+- **WA4** When the terminal version already runs on this computer, the window shows that one and starts no second core. Closing the window then leaves it running.
+- **WA5** Closing the window or Quit ends the app. While a copy or a removal runs it asks first ("A copy is running. Quit and stop it?"). Quit stops the job as an unplug would: what was sent stays, the unfinished file is cleaned up at the next plug-in.
+- **WA6** On quitting, the app lets go of the watch (the session is closed) before it ends. The terminal version does the same when it is stopped.
+- **WA7** Cut, copy, paste and select-all work in the page's fields with the system's usual keys.
+- **WA8** `wristband --self-check` opens the window against a simulated watch and a small library it makes itself, reads from the page what it shows (title, watch name, number of rows, the web view's name), prints that as JSON and exits 0. If the page has not come up after 30 s it exits 1 with the reason. This is how a machine checks the window.
+
+**First start and folders**
+- **WS1** With no config file, or one that names no folder, the window shows the first-start screen instead of an empty library: the music folder (it suggests `~/Music` when that exists) and, optional, podcast, audiobook and playlist folders. "Choose" opens the system's folder dialog. A path can also be typed.
+- **WS2** "Start" writes the config file, in the place and form the terminal version reads, then the library is scanned and shown. No restart.
+- **WS3** A folder that does not exist or cannot be read is refused with its path and the reason, and nothing is written. With no folder at all, "Start" is off.
+- **WS4** "Folders" on the page opens the same screen with the current folders; saving scans again. Other settings and comments in an existing config file stay as they are.
+- **WS5** While a copy or a removal runs, the folders cannot be changed; the page says so.
+- **WS6** When the config file cannot be written, the page says so with the path, and the app goes on with what it had.
+- **WS7** Saving the same folders again changes no byte of the file.
+- **WS8** The terminal version offers none of this: its API refuses a change of folders and its page shows no "Folders". Its folders stay in the config file.
+
+**Installers**
+- **WP1** macOS: `Wristband-<version>-macos-arm64.dmg` holds `Wristband.app` and a link to Applications. The app carries icon A, its version, and allows itself plain connections to this computer only. Started from Applications it opens the window.
+- **WP2** Ubuntu: `wristband_<version>_amd64.deb` installs the program, a launcher entry "Wristband" with the icon and the line "Music, podcasts and audiobooks for Garmin watches". It depends on the system's web view and toolkit and recommends ffmpeg. Removing it leaves config and library state.
+- **WP3** Arch: `wristband-<version>-1-x86_64.pkg.tar.zst` with the same content, made by `makepkg` from a PKGBUILD in the repository; ffmpeg is an optional dependency.
+- **WP4** Each installer carries the licence, the third-party licence notices of everything compiled in, and the version with its commit.
+- **WP5** No installer's program holds a path of the computer that built it.
+- **WP6** After installing, the self-check (WA8) passes from the installed app: on GitHub's Mac runner, in an Ubuntu container and in an Arch container, the Linux ones under a virtual screen.
+- **WP7** Installing a newer version over an older one keeps config and state.
+
+**Release build**
+- **WR1** A version tag builds the three installers on GitHub's runners and attaches them, with their checksums, to a draft release. The build publishes nothing.
+- **WR2** With the signing secrets in place and my approval of the run, the app and the dmg are signed with my Developer ID, the dmg is notarised and stapled, and macOS's own check accepts the app. Without the secrets the build makes the unsigned dmg and the release text says so.
+- **WR3** The secrets never reach a build of someone else's pull request.
+
+**Real checks**
+- **WX1** First, before any installer work (stop rule): the bare window shows the page on the Mac at home and on GitHub's Ubuntu runner under a virtual screen. Evidence: the self-check's output on both.
+- **WX2** Mine, on a Mac (D-103): download the dmg, drag the app to Applications, open it, choose my music folder, copy one item to the watch and remove it again.
+- **WX3** Mine, on the Ubuntu desktop: install the deb, open Wristband from the launcher, see my library.
+
+## Test seams
+
+The core's tests for the config writer and the folders API (HTTP seam). Browser flows for the first-start screen and "Folders", with a stand-in for the folder dialog. Shell tests for each installer's content, in the style of `packaging/test-setup.sh`. The self-check on three systems in CI. The window code itself stays thin: what can be decided without a window (which port, attach or start, may it quit, what to write) lives in the core and is tested there.
+
+## Stop rule
+
+As in the intent (D-104).
+
+## Not in this slice
+
+As in the intent. Also: the look of the app on Omarchy (that computer is not set up yet, bead `garmin-music-manager-2g8`), and a check of the name against trademark registers.
