@@ -11,6 +11,8 @@ use chromiumoxide::handler::viewport::Viewport;
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures_util::StreamExt;
 use garmin_music_manager::App;
+use garmin_music_manager::desktop::{self, ChooseFolder, Desktop};
+use garmin_music_manager::watch::Watch;
 use garmin_music_manager::watch::simulated::SimulatedWatch;
 
 use crate::common;
@@ -113,6 +115,30 @@ pub struct Setup {
     pub resume_within: Option<Duration>,
     pub width: u32,
     pub height: u32,
+    /// Which program serves the page: the terminal version by default.
+    pub program: Program,
+}
+
+/// The program a test starts.
+#[derive(Default)]
+pub enum Program {
+    /// `gmm serve`: the folders are in the config file only.
+    #[default]
+    Terminal,
+    /// The desktop app's core (`desktop::open`), without its window, on a
+    /// free port of this computer. `choose_folder` stands in for the
+    /// system's folder dialog; `None` is a system without one. It never
+    /// looks for a terminal version to show instead.
+    Desktop { choose_folder: Option<ChooseFolder> },
+}
+
+impl Program {
+    /// The desktop app with `choose` as its folder dialog.
+    pub fn desktop(choose: Option<ChooseFolder>) -> Program {
+        Program::Desktop {
+            choose_folder: choose,
+        }
+    }
 }
 
 impl Default for Setup {
@@ -134,6 +160,7 @@ impl Default for Setup {
             resume_within: None,
             width: 1440,
             height: 900,
+            program: Program::Terminal,
         }
     }
 }
@@ -142,12 +169,16 @@ impl Default for Setup {
 pub struct Ui {
     pub page: Page,
     pub watch: SimulatedWatch,
-    /// The app's listening state and copy record.
-    pub store: std::sync::Arc<garmin_music_manager::store::Store>,
+    /// The app's listening state and copy record (the terminal version's
+    /// only).
+    pub store: Held,
     pub dir: tempfile::TempDir,
     browser: Browser,
     browser_events: tokio::task::JoinHandle<()>,
-    server: tokio::task::JoinHandle<()>,
+    /// The terminal version's HTTP server; `None` for the desktop app.
+    server: Option<tokio::task::JoinHandle<()>>,
+    /// The desktop app's core; quits when dropped.
+    desktop: Quitting,
     /// Once set, the status names another build than the page's.
     updated: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Given back last, once the browser is gone.
@@ -188,6 +219,49 @@ impl Drop for Slot {
     }
 }
 
+/// The terminal version's store: the desktop app's core does not hand its
+/// own out, so a flow on the desktop app that reaches for it fails.
+pub struct Held(Option<std::sync::Arc<garmin_music_manager::store::Store>>);
+
+impl std::ops::Deref for Held {
+    type Target = garmin_music_manager::store::Store;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_deref()
+            .expect("the desktop app's store is not reachable from a test")
+    }
+}
+
+/// The desktop app's core, quit on a thread of its own when dropped:
+/// quitting blocks on the core's own runtime, which must never happen
+/// inside an async task (also when a flow fails and the `Ui` is dropped).
+struct Quitting(Option<Desktop>);
+
+impl Quitting {
+    fn quit(&mut self) {
+        if let Some(desktop) = self.0.take() {
+            let quit = std::thread::spawn(move || desktop.quit());
+            let _ = quit.join();
+        }
+    }
+}
+
+impl Drop for Quitting {
+    fn drop(&mut self) {
+        self.quit();
+    }
+}
+
+/// A port no program listens on now.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 /// Collects errors the page throws or logs, so a test can say there were
 /// none.
 const ERROR_TRAP: &str = r#"
@@ -221,30 +295,46 @@ impl Ui {
         if let Some(prepare) = setup.prepare {
             prepare(&watch);
         }
-        let app = App::with_timing(
-            &config_path,
-            watch.clone(),
-            common::places(dir.path()),
-            garmin_music_manager::watch::WatchTiming {
-                not_offering_grace: setup.not_offering_grace,
-                resume_within: setup
-                    .resume_within
-                    .unwrap_or(common::fast_watch_timing().resume_within),
-                ..common::fast_watch_timing()
-            },
-        )
-        .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let timing = garmin_music_manager::watch::WatchTiming {
+            not_offering_grace: setup.not_offering_grace,
+            resume_within: setup
+                .resume_within
+                .unwrap_or(common::fast_watch_timing().resume_within),
+            ..common::fast_watch_timing()
+        };
         let updated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let router = app.router().layer(axum::middleware::from_fn_with_state(
-            updated.clone(),
-            another_build_once_updated,
-        ));
-        let store = app.store();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
+        let (url, store, server, desktop) = match setup.program {
+            Program::Terminal => {
+                let app = App::with_timing(
+                    &config_path,
+                    watch.clone(),
+                    common::places(dir.path()),
+                    timing,
+                )
+                .unwrap();
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let router = app.router().layer(axum::middleware::from_fn_with_state(
+                    updated.clone(),
+                    another_build_once_updated,
+                ));
+                let store = app.store();
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, router).await.unwrap();
+                });
+                (
+                    format!("http://{address}/"),
+                    Some(store),
+                    Some(server),
+                    None,
+                )
+            }
+            Program::Desktop { choose_folder } => {
+                let desktop = open_desktop(&config_path, &watch, dir.path(), timing, choose_folder);
+                (desktop.url(), None, None, Some(desktop))
+            }
+        };
+        let desktop = Quitting(desktop);
 
         // Starting can fail without any fault of ours: on macOS, Chrome starts from a
         // clone of its own program folder, and several Chromes starting at once can clear
@@ -285,15 +375,16 @@ impl Ui {
         let browser_events = tokio::spawn(async move { while handler.next().await.is_some() {} });
         let page = browser.new_page("about:blank").await.unwrap();
         page.add_init_script(ERROR_TRAP).await.unwrap();
-        page.goto(format!("http://{address}/")).await.unwrap();
+        page.goto(url).await.unwrap();
         Ui {
             page,
             watch,
-            store,
+            store: Held(store),
             dir,
             browser,
             browser_events,
             server,
+            desktop,
             updated,
             _slot: slot,
         }
@@ -433,6 +524,7 @@ impl Ui {
             "Escape" => Some(27),
             "Enter" => Some(13),
             "Tab" => Some(9),
+            "Backspace" => Some(8),
             " " => Some(32),
             _ => None,
         };
@@ -465,6 +557,7 @@ impl Ui {
     /// the app had been replaced by a newer one while the page was open.
     /// Everything else passes through untouched.
     pub fn pretend_the_app_was_updated(&self) {
+        assert!(self.server.is_some(), "only for the terminal version");
         self.updated
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -472,7 +565,10 @@ impl Ui {
     /// Stops the app's HTTP server, as if the program had ended; the page
     /// stays open.
     pub fn stop_app(&self) {
-        self.server.abort();
+        self.server
+            .as_ref()
+            .expect("only for the terminal version")
+            .abort();
     }
 
     /// Loads the page again, as the reload button would.
@@ -504,8 +600,47 @@ impl Ui {
         self.browser.close().await.ok();
         self.browser.wait().await.ok();
         self.browser_events.abort();
-        self.server.abort();
+        if let Some(server) = &self.server {
+            server.abort();
+        }
+        tokio::task::block_in_place(|| self.desktop.quit());
         assert!(errors.is_empty(), "the page had errors: {errors:?}");
+    }
+}
+
+/// Starts the desktop app's core for the config file at `config`, with
+/// home and cache folders in `dir` and `watch` as the watch. Off the async
+/// worker threads: the core starts its own runtime.
+fn open_desktop(
+    config: &Path,
+    watch: &SimulatedWatch,
+    dir: &Path,
+    timing: garmin_music_manager::watch::WatchTiming,
+    choose_folder: Option<ChooseFolder>,
+) -> Desktop {
+    let watch = watch.clone();
+    let options = desktop::Options {
+        port: free_port(),
+        places: common::places(dir),
+        timing,
+        log: garmin_music_manager::Log::stderr(),
+        choose_folder,
+        // A terminal version that happens to run on this computer must not
+        // take the flow over.
+        look_for_terminal_version: false,
+    };
+    let opened = tokio::task::block_in_place(|| {
+        desktop::open(
+            config,
+            move || -> Box<dyn Watch> { Box::new(watch.clone()) },
+            options,
+            |_| {},
+        )
+    });
+    match opened {
+        Ok(desktop::Opened::Started(desktop)) => *desktop,
+        Ok(other) => panic!("the desktop app did not start its core: {other:?}"),
+        Err(error) => panic!("the desktop app did not start: {error}"),
     }
 }
 

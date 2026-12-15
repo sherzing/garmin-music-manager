@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div class="A" id="app">
+<div class="A" id="app" hidden>
   <section class="panel" id="watch" aria-label="Watch"></section>
   <section class="panel quiet" id="library" aria-label="Library">
     <div id="libnotes"></div>
@@ -15,7 +15,7 @@
       <input id="q" type="search" autocomplete="off" spellcheck="false" placeholder="title, artist, show, author"><kbd>/</kbd></div>
     <div class="filters" id="filters"></div>
     <hr class="sep">
-    <p class="label" id="shown">Library</p>
+    <div class="libhead"><p class="label" id="shown">Library</p><button type="button" class="quietact" id="folders-open" data-act="open-folders" aria-label="Folders" hidden>Folders <span aria-hidden="true">▸</span></button></div>
     <div id="list" class="list" role="list"></div>
     <div id="more" aria-hidden="true"></div>
     <div class="tray" id="tray" aria-label="Copy tray">
@@ -28,6 +28,14 @@
     </div>
   </section>
 </div>
+<form class="panel setup" id="setup" hidden novalidate aria-labelledby="setup-name">
+  <div class="head" id="setup-head"></div>
+  <hr class="sep">
+  <p class="msg" id="setup-line"></p>
+  <div id="setup-kinds"></div>
+  <div id="setup-error" role="alert"></div>
+  <div class="trayline"><p class="note" id="setup-note" aria-live="polite"></p><div class="acts" id="setup-acts"></div></div>
+</form>
 <script src="/app.js"></script>
 </body>
 </html>

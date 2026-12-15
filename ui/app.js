@@ -77,6 +77,16 @@ const api = {
   startRemoval: (picks, key) => api.post('/api/remove', {...picks, key}),
   removalNow: () => api.get('/api/remove'),
   cancelRemoval: () => api.post('/api/remove/cancel'),
+  folders: () => api.get('/api/folders'),
+  chooseFolder: start => api.post('/api/folders/choose', {start}),
+  /** Saves the folders: the status and the body, also when refused. */
+  async saveFolders(folders) {
+    const r = await fetch('/api/folders', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(folders)});
+    const text = await r.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch (_) { /* not JSON: the text is the error */ }
+    return {ok: r.ok, json, error: (json && json.error) || text.trim() || `/api/folders: ${r.status}`};
+  },
 };
 
 // ---------- state ----------
@@ -108,6 +118,8 @@ const S = {
   stopping: false,
   problems: new Map(), // what failed -> the error's text: one line each
   folds: new Map(),    // kind -> whether its watch section is open, once the user chose
+  folders: null,       // the last /api/folders
+  screen: null,        // the folders screen while it shows (see openScreen)
 };
 const plugged = () => !!(S.status && S.status.watch.state === 'plugged_in');
 /** Whether anything is ticked: in the library or in the watch pane. */
@@ -1080,6 +1092,178 @@ function renderLibNotes() {
   fitTray(); // a line above the library moves the list down
 }
 
+// ---------- the folders screen ----------
+// Only the desktop app lets the page choose the library folders (spec WS1
+// to WS8). On a first start the screen shows instead of the two panes;
+// later "Folders" in the library pane opens it with the folders in use.
+const FOLDER_KINDS = [['music', 'Music'], ['podcasts', 'Podcasts'], ['audiobooks', 'Audiobooks'], ['playlists', 'Playlists']];
+
+/** Takes in what the app says about the folders. */
+function applyFolders(f) {
+  S.folders = f;
+  if (!f.offered) return;
+  document.title = 'Wristband';
+  $('folders-open').hidden = false;
+  if (f.needs_setup) openScreen('first', f);
+}
+
+/** Shows the screen instead of the panes, filled from `f` (an answer of
+ * /api/folders). `mode` is 'first' (Start) or 'change' (Save, Cancel). */
+function openScreen(mode, f) {
+  const lists = {};
+  for (const [kind] of FOLDER_KINDS) lists[kind] = f[kind] && f[kind].length ? [...f[kind]] : [''];
+  if (mode === 'first' && f.suggested_music && !f.music.length) lists.music = [f.suggested_music];
+  S.screen = {mode, lists, error: '', refused: [], saving: false, notNow: f.not_now || '', busy: !!f.not_now, asked: 0};
+  $('app').hidden = true;
+  $('setup').hidden = false;
+  renderScreen();
+  const first = $('setup').querySelector('input');
+  if (first) atEnd(first);
+}
+
+function renderScreen() {
+  const sc = S.screen;
+  $('setup-head').innerHTML = `${WATCH_SVG}<div><h1 id="setup-name">Wristband</h1><p>${sc.mode === 'first' ? 'First start' : 'Folders'}</p></div>`;
+  $('setup-line').innerHTML = sc.mode === 'first'
+    ? `<strong>Which folders hold your audio?</strong> ${S.folders.can_choose ? 'Choose a folder, or type its full path, such as ~/Music.' : 'Type a full path, such as ~/Music.'}`
+    : '<strong>The folders the library is read from.</strong> Saving reads the library again.';
+  $('setup-kinds').innerHTML = FOLDER_KINDS.map(([kind, name]) => `<fieldset class="kind" data-kind="${kind}">
+    <legend class="label">${name}${kind === 'music' ? '' : ' <span>· optional</span>'}</legend>
+    ${sc.lists[kind].map((path, i) => { const no = refusalOf(kind, path); return `<div class="frow"><input type="text" data-kind="${kind}" data-i="${i}" value="${esc(path)}"
+      aria-label="${name} folder"${no ? ` aria-invalid="true" aria-describedby="why-${kind}-${i}"` : ''} placeholder="~/folder or /full/path" spellcheck="false" autocomplete="off">${S.folders.can_choose
+      ? `<button type="button" class="btn plain" data-act="choose-folder" data-kind="${kind}" data-i="${i}">Choose</button>` : ''}<button type="button"
+      class="drop" data-act="drop-folder" data-kind="${kind}" data-i="${i}" aria-label="Remove this ${name.toLowerCase()} folder" title="Remove this folder">\u00d7</button></div>${no
+      ? `<p class="msg bad why" id="why-${kind}-${i}" data-i="${i}" role="alert">${esc(no.path)} ${esc(no.reason)}.</p>` : ''}`; }).join('')}
+    <button type="button" class="more" data-act="add-folder" data-kind="${kind}">+ add a folder</button>
+    </fieldset>`).join('');
+  draw($('setup-error'), sc.error ? `<p class="msg bad"><strong>${esc(sc.error)}</strong></p>` : '');
+  $('setup-acts').innerHTML = `${sc.mode === 'change' ? '<button type="button" class="btn plain" data-act="cancel-folders">Cancel</button>' : ''}<button type="submit" class="btn" id="setup-go">${sc.mode === 'first' ? 'Start' : 'Save'}</button>`;
+  screenButtons();
+}
+
+/** Puts the focus in `field`, after what it holds. */
+function atEnd(field) {
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+
+/** The refusal of the folder `path` of `kind` in the last answer, if any. */
+const refusalOf = (kind, path) => S.screen.refused.find(r => r.kind === kind && r.path === path.trim());
+
+/** Draws the screen again and puts the focus in field `i` of `kind`. */
+function renderScreenAt(kind, i) {
+  renderScreen();
+  const fields = $('setup').querySelectorAll(`input[data-kind="${kind}"]`);
+  const field = fields[Math.min(i, fields.length - 1)];
+  if (field) atEnd(field);
+}
+
+/** Puts what is typed into the screen's lists. */
+function readFields() {
+  for (const [kind] of FOLDER_KINDS) {
+    S.screen.lists[kind] = [...$('setup').querySelectorAll(`input[data-kind="${kind}"]`)].map(i => i.value);
+  }
+}
+
+/** The folders to send: blank fields are dropped. */
+function wantedFolders() {
+  const wanted = {};
+  for (const [kind] of FOLDER_KINDS) wanted[kind] = S.screen.lists[kind].map(p => p.trim()).filter(Boolean);
+  return wanted;
+}
+
+/** Start or Save is off while no field holds a path, while saving, and
+ * while a copy or a removal runs (the line says so). */
+function screenButtons() {
+  readFields();
+  const none = Object.values(wantedFolders()).every(list => !list.length);
+  $('setup-go').disabled = none || S.screen.saving || !!S.screen.notNow;
+  draw($('setup-note'), S.screen.notNow ? `<span class="warn">${esc(S.screen.notNow)}</span>` : '');
+}
+
+/** Whether a copy or a removal runs, as the last status says. */
+const jobRuns = () => !!(S.status && (S.status.copying || S.status.removing));
+
+/** While the screen shows, a copy or a removal that starts or ends is
+ * asked about again: whether the folders can be changed now. */
+async function screenFollows() {
+  const sc = S.screen;
+  if (!sc || sc.busy === jobRuns()) return;
+  sc.busy = jobRuns();
+  const mine = ++sc.asked;
+  const f = await api.folders();
+  // The newest answer wins: an older one may say a job still runs.
+  if (S.screen !== sc || mine !== sc.asked) return;
+  sc.notNow = f.not_now || '';
+  screenButtons();
+}
+
+async function saveFolders() {
+  const sc = S.screen;
+  readFields();
+  sc.saving = true;
+  sc.error = '';
+  sc.refused = [];
+  screenButtons();
+  const answer = await api.saveFolders(wantedFolders());
+  sc.saving = false;
+  if (answer.ok) return foldersSaved(answer.json);
+  // A folder refused shows at its field, with the path and the reason as
+  // the app words them; any other refusal under the fields.
+  sc.refused = (answer.json && answer.json.refused) || [];
+  const atFields = sc.refused.length && sc.refused.every(r => (sc.lists[r.kind] || []).some(p => p.trim() === r.path));
+  sc.error = atFields ? '' : answer.error;
+  renderScreen();
+  const first = $('setup').querySelector('input[aria-invalid="true"]');
+  if (first) atEnd(first);
+}
+
+/** Back to the panes, with the focus on "Folders". */
+function closeScreen() {
+  S.screen = null;
+  $('setup').hidden = true;
+  $('app').hidden = false;
+  $('folders-open').focus({preventScroll: true});
+}
+
+/** The folders are in place: back to the panes, which follow the new scan. */
+async function foldersSaved(f) {
+  S.folders = f;
+  closeScreen();
+  // The ticks, the opened rows and the plans belong to the old library.
+  S.picks.clear();
+  S.watchPicks.clear();
+  S.onlyCopies = false;
+  ticksChanged();
+  S.expanded.clear();
+  S.albums.clear();
+  S.playlists.clear();
+  S.plan = null;
+  S.planFor = '';
+  S.removalPlan = null;
+  S.removalPlanFor = '';
+  if (S.copy && S.copy.state !== 'running') S.copy = null;
+  if (S.removal && S.removal.state !== 'running') S.removal = null;
+  renderWatch();
+  askPlan();
+  libraryKey = '';
+  await onStatus(await api.status());
+}
+
+$('setup').addEventListener('input', () => { if (S.screen) screenButtons(); });
+// Escape cancels a change of folders; a first start has nothing to go back to.
+$('setup').addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !S.screen || S.screen.mode !== 'change') return;
+  e.preventDefault();
+  closeScreen();
+});
+// Enter in a field does what Start (or Save) does, unless it is off.
+$('setup').addEventListener('submit', e => {
+  e.preventDefault();
+  if (!S.screen || $('setup-go').disabled) return;
+  saveFolders().catch(err => { S.screen.saving = false; S.screen.error = String(err.message || err); renderScreen(); });
+});
+
 // ---------- following the app ----------
 // The page asks for the status every second. The watch pane and the list
 // are drawn again only when what they show has changed. While a scan runs
@@ -1136,6 +1320,7 @@ async function onStatus(status) {
     api.removalNow().then(r => { if (r.state === 'running' && !removing()) followRemoval(r); }, e => showProblem(e, 'removal'));
   }
   renderTray();
+  if (S.screen) await screenFollows();
 }
 
 async function poll() {
@@ -1281,6 +1466,39 @@ const actions = {
     const body = await api.setListening(listenedPicks(), b.dataset.value);
     await showListening(body.listening);
   },
+  async 'choose-folder'(b) {
+    const field = $('setup').querySelector(`input[data-kind="${b.dataset.kind}"][data-i="${b.dataset.i}"]`);
+    b.disabled = true;
+    try {
+      const {chosen} = await api.chooseFolder(field.value.trim());
+      if (chosen) field.value = chosen;
+    } finally {
+      b.disabled = false;
+    }
+    // A folder chosen counts like one typed: Start or Save follows it.
+    screenButtons();
+    atEnd(field);
+  },
+  async 'open-folders'() {
+    // The folders as they are now, also when another window changed them.
+    const f = await api.folders();
+    S.folders = f;
+    openScreen('change', f);
+  },
+  'cancel-folders': () => closeScreen(),
+  'add-folder'(b) {
+    readFields();
+    const list = S.screen.lists[b.dataset.kind];
+    list.push('');
+    renderScreenAt(b.dataset.kind, list.length - 1);
+  },
+  'drop-folder'(b) {
+    readFields();
+    const list = S.screen.lists[b.dataset.kind], i = Number(b.dataset.i);
+    // The last field of a kind stays, emptied.
+    if (list.length > 1) list.splice(i, 1); else list[0] = '';
+    renderScreenAt(b.dataset.kind, i);
+  },
   'retry-watch': b => api.retryWatch(b.dataset.path),
   'wake-watch': b => api.wakeWatch(b.dataset.path),
   rescan: () => api.rescan(),
@@ -1339,7 +1557,7 @@ api.copyNow().then(c => { if (c.state === 'running') followCopy(c); }, e => show
 api.removalNow().then(r => { if (r.state === 'running') followRemoval(r); }, e => showProblem(e, 'removal'));
 // "/" jumps to the search from anywhere but a text field.
 document.addEventListener('keydown', e => {
-  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || S.screen) return;
   if (e.target.matches('input, textarea, select, [contenteditable]')) return;
   e.preventDefault();
   $('q').focus();
@@ -1348,4 +1566,10 @@ document.addEventListener('keydown', e => {
 
 addEventListener('scroll', () => requestAnimationFrame(fillViewport), {passive: true});
 addEventListener('resize', () => requestAnimationFrame(() => { fillViewport(); fitTray(); }));
-poll();
+// What the app says about the folders first: the desktop app may want them
+// chosen before anything else.
+// The panes stay out of sight until then, so a first start does not flash them.
+api.folders().then(applyFolders, () => {}).finally(() => {
+  if (!S.screen) $('app').hidden = false;
+  poll();
+});

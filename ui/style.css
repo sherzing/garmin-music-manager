@@ -137,3 +137,31 @@ details>summary.label:hover{color:var(--muted)}
    app.js), and the rows with its buttons stay in view at its foot. */
 .A .tray{overflow:auto;overscroll-behavior:contain;scroll-padding-bottom:64px}
 #tray-remove .trayline,#tray.job>.trayline{position:sticky;bottom:0;background:var(--panel);padding:6px 0 4px;box-shadow:0 8px 0 var(--panel)}
+
+/* The folders screen (slice 04): the desktop app's first start, and
+   "Folders" in the library pane. */
+.setup{max-width:640px;margin:40px auto 0}
+.setup .msg{padding:0 0 16px}
+.setup fieldset.kind{border:0;margin:0 0 16px;padding:0;min-width:0}
+.setup .kind legend{padding:0;margin:0 0 4px}
+.frow{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;border-bottom:1px solid var(--line)}
+.frow:focus-within{border-bottom-color:var(--accent)}
+.frow input{background:none;border:0;outline:0;color:var(--text);min-width:0;padding:7px 0}
+.frow input::placeholder{color:var(--faint)}
+.frow .btn{min-height:28px;padding:2px 10px;font-size:12px}
+.frow .drop{background:none;border:0;color:var(--faint);width:28px;height:28px;border-radius:6px;font-size:15px;line-height:1}
+.frow .drop:hover{color:var(--text);background:var(--hover)}
+/* A kind's only field, empty, has nothing to remove. */
+.frow:only-of-type:has(input:placeholder-shown) .drop{visibility:hidden}
+.setup .more{background:none;border:0;color:var(--faint);font-size:12px;padding:6px 0 0;border-radius:4px}
+.setup .more:hover{color:var(--text)}
+.setup .why{padding:4px 0 2px;font-size:12px;color:var(--bad);overflow-wrap:anywhere}
+.frow:has(input[aria-invalid="true"]){border-bottom-color:var(--bad)}
+#setup-error .msg{padding:0 0 10px;overflow-wrap:anywhere}
+/* "Folders": as quiet as the label it sits next to, and no taller. */
+.libhead{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.quietact{background:none;border:0;padding:0;margin:0 0 8px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);line-height:1.5}
+.quietact:hover{color:var(--text)}
+#setup-note{margin:0}
+#setup-note .warn{color:var(--warn)}
+.setup .trayline{margin-top:6px}

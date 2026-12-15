@@ -9,7 +9,7 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Setup, Ui};
+use harness::{Program, Setup, Ui};
 
 /// The text of the row in `scope` whose text contains `text`, in lower
 /// case; "" when there is none.
@@ -2993,5 +2993,819 @@ async fn the_list_keeps_room_for_four_rows_above_the_tray() {
         buttons_in_view,
         "the buttons of the second press are out of view"
     );
+    ui.close().await;
+}
+
+// ---------- choosing the library folders (slice 04, WS1 to WS8) ----------
+
+/// The desktop app on a first start: a config file that names no folder,
+/// and a home folder with a `Music` folder in it. `choose` stands in for
+/// the system's folder dialog.
+fn first_start(choose: Option<garmin_music_manager::desktop::ChooseFolder>) -> Setup {
+    Setup {
+        config: Some(Box::new(|dir| {
+            std::fs::create_dir_all(dir.join("home/Music")).unwrap();
+            String::new()
+        })),
+        program: Program::desktop(choose),
+        ..Setup::default()
+    }
+}
+
+/// Whether the folders screen shows, and the panes do not.
+const SCREEN_SHOWN: &str = "(() => { const s = document.querySelector('#setup');
+    return !!s && !s.hidden && s.offsetParent !== null && document.querySelector('#app').offsetParent === null; })()";
+
+async fn wait_for_the_screen(ui: &Ui) {
+    ui.wait_until(
+        "the folders screen shows",
+        SCREEN_SHOWN,
+        Duration::from_secs(10),
+    )
+    .await;
+}
+
+/// The values of the fields of one kind, in order.
+async fn fields(ui: &Ui, kind: &str) -> Vec<String> {
+    ui.eval(&format!(
+        "[...document.querySelectorAll('#setup input[data-kind=\"{kind}\"]')].map(i => i.value)"
+    ))
+    .await
+}
+
+/// Spec WS1: on a first start the desktop app shows the first-start screen
+/// instead of the panes: its name, the four kinds (all but music
+/// optional), and music filled with the suggestion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_start_shows_the_first_start_screen_with_the_music_folder_suggested() {
+    let ui = Ui::open(first_start(None)).await;
+
+    wait_for_the_screen(&ui).await;
+
+    let screen = ui.text("#setup").await;
+    assert!(screen.contains("Wristband"), "{screen}");
+    let screen = screen.to_lowercase();
+    for kind in ["music", "podcasts", "audiobooks", "playlists"] {
+        assert!(screen.contains(kind), "{kind}: {screen}");
+    }
+    assert_eq!(screen.matches("optional").count(), 3, "{screen}");
+    assert!(!screen.contains("garmin"), "{screen}");
+    assert_eq!(fields(&ui, "music").await, ["~/Music"]);
+    for kind in ["podcasts", "audiobooks", "playlists"] {
+        assert_eq!(fields(&ui, kind).await, [""], "{kind}");
+    }
+    ui.close().await;
+}
+
+/// The page's title: "Wristband" in the desktop app, the program's name in
+/// the terminal version.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_title_is_wristband_in_the_desktop_app_and_stays_in_the_terminal_version() {
+    let desktop = Ui::open(first_start(None)).await;
+    desktop
+        .wait_until(
+            "the title is Wristband",
+            "document.title === 'Wristband'",
+            Duration::from_secs(10),
+        )
+        .await;
+    desktop.close().await;
+
+    let terminal = Ui::open(Setup::default()).await;
+    wait_listed(&terminal, "mixtape").await;
+    let title: String = terminal.eval("document.title").await;
+    assert_eq!(title, "garmin-music-manager");
+    terminal.close().await;
+}
+
+/// The folder dialog's stand-in: answers `answer` and notes each start
+/// folder it was opened on.
+fn dialog(
+    answer: Option<std::path::PathBuf>,
+) -> (
+    garmin_music_manager::desktop::ChooseFolder,
+    std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+) {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = asked.clone();
+    let choose: garmin_music_manager::desktop::ChooseFolder =
+        std::sync::Arc::new(move |start: &std::path::Path| {
+            noted.lock().unwrap().push(start.to_path_buf());
+            answer.clone()
+        });
+    (choose, asked)
+}
+
+/// Spec WS1: "Choose" opens the folder dialog on the field's folder and
+/// puts the folder chosen into the field; a dialog closed without one
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn choose_puts_the_folder_chosen_into_its_field() {
+    let picked = std::path::PathBuf::from("/srv/audio/podcasts");
+    let (choose, asked) = dialog(Some(picked.clone()));
+    let ui = Ui::open(first_start(Some(choose))).await;
+    wait_for_the_screen(&ui).await;
+
+    ui.click("#setup fieldset[data-kind=\"music\"] [data-act=\"choose-folder\"]")
+        .await;
+    ui.wait_until(
+        "the music field holds the folder chosen",
+        "document.querySelector('#setup input[data-kind=\"music\"]').value === '/srv/audio/podcasts'",
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let home_music = ui.dir.path().join("home/Music");
+    assert_eq!(*asked.lock().unwrap(), [home_music]);
+    ui.close().await;
+}
+
+/// Spec WS1: a dialog closed without a folder leaves the field as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_dialog_closed_without_a_folder_changes_nothing() {
+    let (choose, asked) = dialog(None);
+    let ui = Ui::open(first_start(Some(choose))).await;
+    wait_for_the_screen(&ui).await;
+
+    ui.click("#setup fieldset[data-kind=\"music\"] [data-act=\"choose-folder\"]")
+        .await;
+    ui.wait_until(
+        "the dialog was opened",
+        "document.querySelector('#setup [data-act=\"choose-folder\"]:not([disabled])')",
+        Duration::from_secs(10),
+    )
+    .await;
+    while asked.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(fields(&ui, "music").await, ["~/Music"]);
+    ui.close().await;
+}
+
+/// Spec WS1: without a folder dialog there is no "Choose"; the path is
+/// typed.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_folder_dialog_there_is_no_choose_and_the_path_is_typed() {
+    let ui = Ui::open(first_start(None)).await;
+    wait_for_the_screen(&ui).await;
+
+    let chooses: usize = ui
+        .eval("document.querySelectorAll('#setup [data-act=\"choose-folder\"]').length")
+        .await;
+    ui.click("#setup input[data-kind=\"podcasts\"]").await;
+    ui.type_text("~/Pods").await;
+
+    assert_eq!(chooses, 0);
+    assert_eq!(fields(&ui, "podcasts").await, ["~/Pods"]);
+    ui.close().await;
+}
+
+/// The desktop app on a first start with no config file at all, and no
+/// `Music` folder at home: nothing is suggested.
+fn first_start_without_a_file() -> Setup {
+    Setup {
+        config: None,
+        program: Program::desktop(None),
+        ..Setup::default()
+    }
+}
+
+/// Whether the screen's button `text` (Start, Save) is off.
+async fn screen_button_off(ui: &Ui, text: &str) -> bool {
+    ui.eval(&format!(
+        "(() => {{ const b = [...document.querySelectorAll('#setup button')].find(b => b.innerText.trim() === {});
+           return !!b && b.disabled; }})()",
+        harness::js_string(text)
+    ))
+    .await
+}
+
+/// Spec WS3: with no folder named, "Start" is off; a path typed turns it
+/// on, and emptying the field turns it off again.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_is_off_while_no_field_holds_a_path() {
+    let ui = Ui::open(first_start_without_a_file()).await;
+    wait_for_the_screen(&ui).await;
+    assert_eq!(fields(&ui, "music").await, [""]);
+    assert!(
+        screen_button_off(&ui, "Start").await,
+        "Start is on with no path"
+    );
+
+    ui.click("#setup input[data-kind=\"audiobooks\"]").await;
+    ui.type_text("/srv/books").await;
+    assert!(
+        !screen_button_off(&ui, "Start").await,
+        "Start stays off with a path"
+    );
+    for _ in 0.."/srv/books".len() {
+        ui.press("Backspace").await;
+    }
+    assert!(
+        screen_button_off(&ui, "Start").await,
+        "Start is on again with no path"
+    );
+    ui.close().await;
+}
+
+/// Spec WS1 with WS3: a folder that comes from "Choose" counts as a path,
+/// so "Start" comes on without a key being pressed. Found in review: the
+/// button followed typing only.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_comes_on_when_choose_fills_the_only_path() {
+    let (choose, _asked) = dialog(Some(std::path::PathBuf::from("/srv/audio/music")));
+    let ui = Ui::open(Setup {
+        config: None,
+        program: Program::desktop(Some(choose)),
+        ..Setup::default()
+    })
+    .await;
+    wait_for_the_screen(&ui).await;
+    assert!(
+        screen_button_off(&ui, "Start").await,
+        "Start is on with no path"
+    );
+
+    ui.click("#setup fieldset[data-kind=\"music\"] [data-act=\"choose-folder\"]")
+        .await;
+    ui.wait_until(
+        "the music field holds the folder chosen",
+        "document.querySelector('#setup input[data-kind=\"music\"]').value === '/srv/audio/music'",
+        Duration::from_secs(10),
+    )
+    .await;
+
+    ui.wait_until(
+        "Start is on with the folder chosen",
+        "(() => { const b = document.querySelector('#setup-go'); return !!b && !b.disabled; })()",
+        Duration::from_secs(3),
+    )
+    .await;
+    ui.close().await;
+}
+
+/// The page's own mark, set once: a reload of the page clears it.
+async fn mark_the_page(ui: &Ui) {
+    let _: bool = ui.eval("(window.__notReloaded = true)").await;
+}
+
+async fn page_not_reloaded(ui: &Ui) -> bool {
+    ui.eval("window.__notReloaded === true").await
+}
+
+/// Spec WS2: "Start" writes the config file and the usual page shows the
+/// library scanned from the folder, without a reload.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_writes_the_folders_and_the_page_shows_the_library_without_a_reload() {
+    let ui = Ui::open(first_start(None)).await;
+    common::put(&ui.dir.path().join("home/Music"), "rain.mp3", "rain.mp3");
+    wait_for_the_screen(&ui).await;
+    mark_the_page(&ui).await;
+
+    ui.click_button("#setup", "Start").await;
+
+    ui.wait_until(
+        "the panes show again",
+        "document.querySelector('#app').offsetParent !== null && document.querySelector('#setup').hidden",
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_listed(&ui, "Rain").await;
+    assert!(page_not_reloaded(&ui).await, "the page was loaded again");
+    let config = std::fs::read_to_string(ui.dir.path().join("config.toml")).unwrap();
+    assert!(config.contains("music = [\"~/Music\"]"), "{config}");
+    ui.close().await;
+}
+
+/// Spec WS1, WS2: with no config file, a path typed and Enter in its field
+/// does what "Start" does.
+#[tokio::test(flavor = "multi_thread")]
+async fn enter_in_a_field_starts_as_start_does() {
+    let ui = Ui::open(first_start_without_a_file()).await;
+    let tunes = ui.dir.path().join("tunes");
+    common::put(&tunes, "rain.mp3", "rain.mp3");
+    wait_for_the_screen(&ui).await;
+
+    ui.click("#setup input[data-kind=\"music\"]").await;
+    ui.type_text(tunes.to_str().unwrap()).await;
+    ui.press("Enter").await;
+
+    wait_listed(&ui, "Rain").await;
+    let config = std::fs::read_to_string(ui.dir.path().join("config.toml")).unwrap();
+    assert!(config.contains(tunes.to_str().unwrap()), "{config}");
+    ui.close().await;
+}
+
+/// Spec WS1: a kind holds several folders: "add a folder" adds a field, a
+/// field can be removed, and blank fields are dropped when saving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kind_holds_several_folders_and_blank_fields_are_dropped() {
+    let ui = Ui::open(first_start(None)).await;
+    let other = ui.dir.path().join("other music");
+    common::put(&other, "rain.mp3", "rain.mp3");
+    wait_for_the_screen(&ui).await;
+
+    let music = "#setup fieldset[data-kind=\"music\"]";
+    ui.click(&format!("{music} [data-act=\"add-folder\"]"))
+        .await;
+    ui.type_text(other.to_str().unwrap()).await;
+    ui.click(&format!("{music} [data-act=\"add-folder\"]"))
+        .await;
+    ui.type_text("/not/wanted").await;
+    assert_eq!(
+        fields(&ui, "music").await,
+        ["~/Music", other.to_str().unwrap(), "/not/wanted"]
+    );
+    ui.click(&format!("{music} [data-act=\"drop-folder\"][data-i=\"2\"]"))
+        .await;
+    assert_eq!(
+        fields(&ui, "music").await,
+        ["~/Music", other.to_str().unwrap()]
+    );
+    ui.click("#setup fieldset[data-kind=\"podcasts\"] [data-act=\"add-folder\"]")
+        .await;
+    ui.click_button("#setup", "Start").await;
+
+    wait_listed(&ui, "Rain").await;
+    let config = std::fs::read_to_string(ui.dir.path().join("config.toml")).unwrap();
+    assert!(
+        config.contains(&format!(
+            "music = [\"~/Music\", {:?}]",
+            other.to_str().unwrap()
+        )),
+        "{config}"
+    );
+    assert!(!config.contains("podcasts = [\"\""), "{config}");
+    ui.close().await;
+}
+
+/// The text shown at the field of `kind` with index `i`: its refusal.
+async fn refusal_at(ui: &Ui, kind: &str, i: usize) -> String {
+    ui.text(&format!(
+        "#setup fieldset[data-kind=\"{kind}\"] .why[data-i=\"{i}\"]"
+    ))
+    .await
+}
+
+/// Spec WS3: a folder that does not exist is refused at its field with
+/// the path and the reason, announced; the screen stays with what was
+/// typed, and nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_does_not_exist_is_refused_at_its_field_and_nothing_is_written() {
+    let ui = Ui::open(first_start(None)).await;
+    let config_path = ui.dir.path().join("config.toml");
+    let before = std::fs::read_to_string(&config_path).unwrap();
+    let gone = ui.dir.path().join("gone");
+    wait_for_the_screen(&ui).await;
+
+    ui.click("#setup input[data-kind=\"podcasts\"]").await;
+    ui.type_text(gone.to_str().unwrap()).await;
+    ui.click_button("#setup", "Start").await;
+
+    ui.wait_for_text("#setup fieldset[data-kind=\"podcasts\"]", "does not exist")
+        .await;
+    assert_eq!(
+        refusal_at(&ui, "podcasts", 0).await,
+        format!("{} does not exist.", gone.display())
+    );
+    assert_eq!(refusal_at(&ui, "music", 0).await, "");
+    let announced: bool = ui
+        .eval("!!document.querySelector('#setup fieldset[data-kind=\"podcasts\"] .why').closest('[role=alert], [aria-live]')")
+        .await;
+    assert!(announced, "the refusal is not announced");
+    let invalid: String = ui
+        .eval("document.querySelector('#setup input[data-kind=\"podcasts\"]').getAttribute('aria-invalid') || ''")
+        .await;
+    assert_eq!(invalid, "true");
+    wait_for_the_screen(&ui).await;
+    assert_eq!(fields(&ui, "music").await, ["~/Music"]);
+    assert_eq!(fields(&ui, "podcasts").await, [gone.to_str().unwrap()]);
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+    ui.close().await;
+}
+
+/// Whether these tests run as root, who may write where the permissions
+/// say no.
+fn is_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+}
+
+/// A folder made read-only, writable again when dropped (also when a flow
+/// fails, so its temp folder can be cleaned up).
+struct ReadOnly(std::path::PathBuf);
+
+impl ReadOnly {
+    fn make(folder: &std::path::Path) -> ReadOnly {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        ReadOnly(folder.to_path_buf())
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Spec WS6: when the config file cannot be written, the screen says so
+/// with the file's path, as the app words it, and keeps what was typed;
+/// the file stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_config_file_cannot_be_written_the_screen_names_it_and_keeps_the_fields() {
+    if is_root() {
+        println!("NOT RUN: root may write into a read-only folder");
+        return;
+    }
+    let ui = Ui::open(first_start(None)).await;
+    let config_path = ui.dir.path().join("config.toml");
+    let before = std::fs::read_to_string(&config_path).unwrap();
+    wait_for_the_screen(&ui).await;
+    let closed = ReadOnly::make(ui.dir.path());
+
+    ui.click_button("#setup", "Start").await;
+    ui.wait_for_text("#setup-error", "Cannot write the config file")
+        .await;
+    drop(closed);
+
+    let line = ui.text("#setup-error").await;
+    assert!(
+        line.starts_with(&format!(
+            "Cannot write the config file {}: ",
+            config_path.display()
+        )),
+        "{line}"
+    );
+    assert!(
+        line.trim_end().ends_with("The folders stay as they were."),
+        "{line}"
+    );
+    let announced: bool = ui
+        .eval("document.querySelector('#setup-error').getAttribute('role') === 'alert'")
+        .await;
+    assert!(announced);
+    wait_for_the_screen(&ui).await;
+    assert_eq!(fields(&ui, "music").await, ["~/Music"]);
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+    ui.close().await;
+}
+
+/// The desktop app over the filter library (see `common::filter_library`).
+fn desktop_over_the_library() -> Setup {
+    Setup {
+        program: Program::desktop(None),
+        ..Setup::default()
+    }
+}
+
+/// Whether the element `selector` names has the focus.
+async fn has_focus(ui: &Ui, selector: &str) -> bool {
+    ui.eval(&format!(
+        "document.activeElement === document.querySelector({})",
+        harness::js_string(selector)
+    ))
+    .await
+}
+
+/// Clicks "Folders" in the library pane and waits for the screen.
+async fn open_folders(ui: &Ui) {
+    // What is shown ("Folders" and the mark of a control that opens
+    // something) and what is read out.
+    let (shown, name): (String, String) = ui
+        .eval(
+            "(() => { const b = document.querySelector('#folders-open');
+               return [b.textContent, b.getAttribute('aria-label')]; })()",
+        )
+        .await;
+    assert_eq!(shown, "Folders \u{25b8}");
+    assert_eq!(name, "Folders");
+    ui.click("#folders-open").await;
+    wait_for_the_screen(ui).await;
+}
+
+/// Spec WS4: "Folders" opens the same screen with the folders in use and
+/// the focus in the first field; Save puts new folders in place, the
+/// screen closes, the library pane follows the new scan, and the focus
+/// goes back to "Folders".
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_opens_the_screen_with_the_folders_in_use_and_save_shows_the_new_library() {
+    let ui = Ui::open(desktop_over_the_library()).await;
+    let share = ui.dir.path().join("share");
+    let other = ui.dir.path().join("other");
+    common::put(&other, "rain.mp3", "rain.mp3");
+    wait_listed(&ui, "Fixture Book").await;
+    mark_the_page(&ui).await;
+
+    open_folders(&ui).await;
+    assert_eq!(
+        fields(&ui, "music").await,
+        [share.join("Music").to_str().unwrap()]
+    );
+    assert_eq!(
+        fields(&ui, "audiobooks").await,
+        [share.join("Books").to_str().unwrap()]
+    );
+    assert_eq!(fields(&ui, "playlists").await, [""]);
+    assert!(has_focus(&ui, "#setup input[data-kind=\"music\"]").await);
+    let screen = ui.text("#setup").await;
+    assert!(
+        screen.contains("Save") && screen.contains("Cancel"),
+        "{screen}"
+    );
+
+    let _: bool = ui
+        .eval(&format!(
+            "(() => {{ const f = document.querySelector('#setup input[data-kind=\"music\"]'); f.value = {}; f.dispatchEvent(new Event('input', {{bubbles: true}})); return true; }})()",
+            harness::js_string(other.to_str().unwrap())
+        ))
+        .await;
+    ui.click_button("#setup", "Save").await;
+
+    wait_not_listed(&ui, "First Light").await;
+    wait_listed(&ui, "Rain").await;
+    assert!(page_not_reloaded(&ui).await, "the page was loaded again");
+    assert!(
+        has_focus(&ui, "#folders-open").await,
+        "the focus is not on Folders"
+    );
+    ui.close().await;
+}
+
+/// Spec WS4: Escape and "Cancel" close the screen without saving; the
+/// focus goes back to "Folders".
+#[tokio::test(flavor = "multi_thread")]
+async fn escape_and_cancel_close_the_folders_screen_without_saving() {
+    let ui = Ui::open(desktop_over_the_library()).await;
+    let config_path = ui.dir.path().join("config.toml");
+    let before = std::fs::read_to_string(&config_path).unwrap();
+    wait_listed(&ui, "Fixture Book").await;
+
+    open_folders(&ui).await;
+    ui.type_text("/elsewhere").await;
+    ui.press("Escape").await;
+    ui.wait_until(
+        "the panes show again",
+        "document.querySelector('#app').offsetParent !== null",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        has_focus(&ui, "#folders-open").await,
+        "Escape: the focus is not on Folders"
+    );
+
+    open_folders(&ui).await;
+    ui.click_button("#setup", "Cancel").await;
+    ui.wait_until(
+        "the panes show again",
+        "document.querySelector('#app').offsetParent !== null",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        has_focus(&ui, "#folders-open").await,
+        "Cancel: the focus is not on Folders"
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+    open_folders(&ui).await;
+    assert_eq!(
+        fields(&ui, "music").await,
+        [ui.dir.path().join("share/Music").to_str().unwrap()]
+    );
+    ui.close().await;
+}
+
+/// Spec WS4: after a change of folders nothing stays ticked: the ids of
+/// the old library's picks mean nothing in the new one, even when a new
+/// folder has a file of the same name.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_change_of_folders_nothing_stays_picked() {
+    let ui = Ui::open(desktop_over_the_library()).await;
+    let other = ui.dir.path().join("other");
+    common::put(&other, "rain.mp3", "rain.mp3");
+    wait_listed(&ui, "Fixture Book").await;
+    pick(&ui, &["music:rain.mp3", "audiobook:Book"]).await;
+    ui.click(&format!(
+        "#watch [data-act=\"pick-watch\"][data-id={}]",
+        harness::js_string("Music/Other/mixtape.ogg")
+    ))
+    .await;
+    ui.wait_for_text("#tray", "2 picked").await;
+
+    open_folders(&ui).await;
+    let _: bool = ui
+        .eval(&format!(
+            "(() => {{ const f = document.querySelector('#setup input[data-kind=\"music\"]'); f.value = {}; f.dispatchEvent(new Event('input', {{bubbles: true}})); return true; }})()",
+            harness::js_string(other.to_str().unwrap())
+        ))
+        .await;
+    ui.click_button("#setup", "Save").await;
+    wait_not_listed(&ui, "First Light").await;
+
+    ui.wait_for_text("#tray", "Nothing picked yet.").await;
+    let pressed: Vec<String> = ui
+        .eval("[...document.querySelectorAll('#app [aria-pressed=\"true\"].pick')].map(b => b.dataset.id)")
+        .await;
+    assert!(pressed.is_empty(), "{pressed:?}");
+    ui.close().await;
+}
+
+/// Spec WS5: while a copy runs, the screen says the folders cannot be
+/// changed and "Save" is off; once the copy ends, the line goes and
+/// "Save" is on, without a reload.
+#[tokio::test(flavor = "multi_thread")]
+async fn while_a_copy_runs_the_folders_screen_says_so_and_save_is_off_until_it_ends() {
+    let ui = Ui::open(desktop_over_the_library()).await;
+    wait_listed(&ui, "Fixture Book").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.watch.hold_sends(true);
+    ui.click_button("#tray", "Copy to the watch").await;
+    wait_for_step(&ui, "Rain Song", "copying").await;
+    mark_the_page(&ui).await;
+
+    open_folders(&ui).await;
+    ui.wait_for_text(
+        "#setup",
+        "A copy is running. The folders can be changed once it ends.",
+    )
+    .await;
+    assert!(
+        screen_button_off(&ui, "Save").await,
+        "Save is on while a copy runs"
+    );
+    ui.watch.hold_sends(false);
+
+    ui.wait_until(
+        "the line goes and Save is on",
+        "!document.querySelector('#setup').innerText.includes('A copy is running') && !document.querySelector('#setup-go').disabled",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(page_not_reloaded(&ui).await, "the page was loaded again");
+    ui.close().await;
+}
+
+/// Where the search field, the filters and the list start, in pixels.
+async fn library_layout(ui: &Ui) -> Vec<f64> {
+    ui.eval("['#q', '#filters', '#list'].map(s => document.querySelector(s).getBoundingClientRect().top)")
+        .await
+}
+
+/// Spec WS8: the terminal version offers none of this: with no config
+/// file there is no first-start screen and no "Folders", and the page says
+/// where to create the file, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_terminal_version_shows_no_first_start_screen_and_no_folders() {
+    let ui = Ui::open(Setup {
+        config: None,
+        ..Setup::default()
+    })
+    .await;
+
+    ui.wait_for_text("#libnotes", "No config file at").await;
+    ui.wait_for_text("#list", "mixtape").await;
+    // Long enough for the folders' answer to have come.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let folders_shown: bool = ui
+        .eval("!!document.querySelector('#folders-open') && document.querySelector('#folders-open').offsetParent !== null")
+        .await;
+    assert!(!folders_shown, "the terminal version shows Folders");
+    let screen_shown: bool = ui.eval(SCREEN_SHOWN).await;
+    assert!(
+        !screen_shown,
+        "the terminal version shows the folders screen"
+    );
+    let line = ui.text("#libnotes").await;
+    assert!(line.contains("Create that file"), "{line}");
+    ui.close().await;
+}
+
+/// Spec WS4: "Folders" sits in the library pane without moving the search
+/// field, the filters or the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_moves_nothing_in_the_library_pane() {
+    let terminal = Ui::open(Setup::default()).await;
+    wait_listed(&terminal, "Fixture Book").await;
+    let without = library_layout(&terminal).await;
+    terminal.close().await;
+
+    let desktop = Ui::open(desktop_over_the_library()).await;
+    wait_listed(&desktop, "Fixture Book").await;
+    desktop
+        .wait_until(
+            "Folders shows",
+            "document.querySelector('#folders-open').offsetParent !== null",
+            Duration::from_secs(5),
+        )
+        .await;
+    let with = library_layout(&desktop).await;
+    desktop.close().await;
+
+    assert_eq!(with, without);
+}
+
+/// A library in the test's home folder, named from it (`~/Music`, ...), as
+/// the folders screen writes it: two music folders and a podcast folder.
+fn home_library(dir: &std::path::Path) -> String {
+    let home = dir.join("home");
+    common::put(&home.join("Music"), "Band/First Light/1.mp3", "morning.mp3");
+    common::put(&home.join("Music"), "rain.mp3", "rain.mp3");
+    common::put(
+        &home.join("Shared/Music"),
+        "Other/evening.mp3",
+        "evening.mp3",
+    );
+    common::put(&home.join("Podcasts"), "Show/ep.mp3", "episode.mp3");
+    "[library]\nmusic = [\"~/Music\", \"~/Shared/Music\"]\npodcasts = [\"~/Podcasts\"]\n"
+        .to_string()
+}
+
+/// Not a check: saves the folders screen in its states for the review.
+/// Run with `cargo test --test browser -- --ignored --exact
+/// screenshots_of_the_folders_screen_for_the_review`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the review screenshots under docs/"]
+async fn screenshots_of_the_folders_screen_for_the_review() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/sdlc/04-desktop-app/screenshots");
+    let (choose, _asked) = dialog(None);
+
+    // A first start, the suggestion filled in; then a refusal; then Start.
+    let ui = Ui::open(first_start(Some(choose))).await;
+    common::put(&ui.dir.path().join("home/Music"), "rain.mp3", "rain.mp3");
+    wait_for_the_screen(&ui).await;
+    shot(&ui, &folder.join("1-first-start.png")).await;
+    ui.click("#setup input[data-kind=\"podcasts\"]").await;
+    ui.type_text("~/Podcasts").await;
+    ui.click_button("#setup", "Start").await;
+    ui.wait_for_text("#setup fieldset[data-kind=\"podcasts\"]", "does not exist")
+        .await;
+    shot(&ui, &folder.join("2-first-start-refused.png")).await;
+    for _ in 0.."~/Podcasts".len() {
+        ui.press("Backspace").await;
+    }
+    ui.click_button("#setup", "Start").await;
+    wait_listed(&ui, "Rain").await;
+    shot(&ui, &folder.join("3-after-start.png")).await;
+    ui.close().await;
+
+    // The usual page with "Folders"; the screen with several folders; and
+    // while a copy runs.
+    let ui = Ui::open(Setup {
+        config: Some(Box::new(home_library)),
+        program: Program::desktop(None),
+        ..Setup::default()
+    })
+    .await;
+    wait_listed(&ui, "Rain").await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    shot(&ui, &folder.join("4-folders-in-the-library-pane.png")).await;
+    open_folders(&ui).await;
+    shot(&ui, &folder.join("5-folders-screen.png")).await;
+    ui.press("Escape").await;
+    pick(&ui, &["music:rain.mp3"]).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.watch.hold_sends(true);
+    ui.click_button("#tray", "Copy to the watch").await;
+    wait_for_step(&ui, "Rain Song", "copying").await;
+    open_folders(&ui).await;
+    ui.wait_for_text("#setup", "A copy is running").await;
+    shot(&ui, &folder.join("6-folders-screen-while-a-copy-runs.png")).await;
+    ui.watch.hold_sends(false);
+    ui.close().await;
+
+    // The config file cannot be written.
+    if is_root() {
+        println!("NOT RUN: root may write into a read-only folder");
+    } else {
+        let ui = Ui::open(first_start(None)).await;
+        wait_for_the_screen(&ui).await;
+        let closed = ReadOnly::make(ui.dir.path());
+        ui.click_button("#setup", "Start").await;
+        ui.wait_for_text("#setup-error", "Cannot write the config file")
+            .await;
+        drop(closed);
+        shot(&ui, &folder.join("7-config-file-not-written.png")).await;
+        ui.close().await;
+    }
+
+    // The terminal version with no config file: as before.
+    let ui = Ui::open(Setup {
+        config: None,
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#libnotes", "No config file at").await;
+    wait_listed(&ui, "mixtape").await;
+    shot(&ui, &folder.join("8-terminal-version-no-config-file.png")).await;
     ui.close().await;
 }
