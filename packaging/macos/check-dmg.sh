@@ -75,6 +75,8 @@ seen=$("$work/Applications/Wristband.app/Contents/MacOS/wristband" --self-check 
     fail "the self-check failed from the installed app"
 }
 echo "$seen" | grep -q '"window":"Wristband"' || fail "the window is not titled Wristband: $seen"
+echo "$seen" | grep -q '"title":"Wristband"' || fail "the page is not titled Wristband: $seen"
+echo "$seen" | grep -q '"folders_screen":"Wristband / ' || fail "the folders screen did not open: $seen"
 
 echo "dmg ok: Wristband $version (commit $commit), $(du -k "$dmg" | cut -f1) KB"
 echo "self-check from the installed app: $seen"

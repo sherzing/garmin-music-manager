@@ -61,6 +61,8 @@ window() { WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 xvfb-run -a wristband --se
 said=$(window 2>&1) || { echo "$said" >&2; fail "the self-check failed from the installed program"; }
 seen=$(echo "$said" | tail -n 1)
 echo "$seen" | grep -q '"window":"Wristband"' || fail "the window is not titled Wristband: $seen"
+echo "$seen" | grep -q '"title":"Wristband"' || fail "the page is not titled Wristband: $seen"
+echo "$seen" | grep -q '"folders_screen":"Wristband / ' || fail "the folders screen did not open: $seen"
 
 # The owner's config is not the package's: removing leaves it, a newer version keeps it.
 config="${HOME:-/root}/.config/garmin-music-manager/config.toml"

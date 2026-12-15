@@ -12,19 +12,43 @@ use garmin_music_manager::watch::simulated::SimulatedWatch;
 /// How often the page is asked.
 pub(crate) const EVERY: Duration = Duration::from_millis(400);
 
-/// Asked of the page: what it shows, as a JSON text. An error in the page
-/// comes back as text too, since the web view drops exceptions.
+/// Asked of the page, again and again: what it shows, as a JSON text. Once
+/// the panes show the watch and rows, it notes them and presses "Folders",
+/// so the next answers also say what the folders screen shows in this web
+/// view. An error in the page comes back as text too, since the web view
+/// drops exceptions.
 pub(crate) const QUESTION: &str = r#"(function () {
   try {
     var text = function (selector) {
       var element = document.querySelector(selector);
       return element ? (element.innerText || element.textContent || '') : '';
     };
+    var panes = window.__selfCheckPanes;
+    if (!panes) {
+      var now = {
+        watch: text('#watch'),
+        shown: text('#shown'),
+        rows: document.querySelectorAll('#list [role="listitem"]').length
+      };
+      var open = document.querySelector('#folders-open');
+      if (now.rows > 0 && now.watch && open && !open.hidden) {
+        // The folders screen hides the panes: keep what they showed.
+        window.__selfCheckPanes = now;
+        open.click();
+      }
+      panes = now;
+    }
+    var screen = document.querySelector('#setup');
+    var folders = screen && !screen.hidden ? {
+      heading: text('#setup-head'),
+      music: document.querySelectorAll('#setup input[data-kind="music"]').length
+    } : null;
     return JSON.stringify({
       title: document.title,
-      watch: text('#watch'),
-      shown: text('#shown'),
-      rows: document.querySelectorAll('#list [role="listitem"]').length,
+      watch: panes.watch,
+      shown: panes.shown,
+      rows: panes.rows,
+      folders: folders,
       web_view: navigator.userAgent
     });
   } catch (error) {
@@ -147,14 +171,27 @@ impl Check {
     }
 
     /// Takes the page's answer. When the page is up (it shows the watch and
-    /// the library's rows), gives what it shows, and the window's title, as
-    /// one line of JSON.
+    /// the library's rows, and "Folders" opened the folders screen with a
+    /// field for the music folder), gives what it shows, and the window's
+    /// title, as one line of JSON.
     pub(crate) fn answer(&mut self, answer: &str, window_title: &str) -> Option<String> {
         let seen = page_answer(answer);
+        let lines = |text: &serde_json::Value| -> Vec<String> {
+            text.as_str()
+                .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()))
+                .into_iter()
+                .flatten()
+                .map(str::to_string)
+                .collect()
+        };
+        let heading = lines(&seen["folders"]["heading"]);
+        let music_folders = seen["folders"]["music"].as_u64().unwrap_or(0);
         let up = seen["rows"].as_u64().is_some_and(|rows| rows > 0)
             && seen["watch"]
                 .as_str()
-                .is_some_and(|watch| watch.contains(SimulatedWatch::NAME));
+                .is_some_and(|watch| watch.contains(SimulatedWatch::NAME))
+            && !heading.is_empty()
+            && music_folders > 0;
         if !up {
             self.last = seen.to_string();
             return None;
@@ -171,6 +208,8 @@ impl Check {
                 "watch": first_line(&seen["watch"]),
                 "shown": first_line(&seen["shown"]),
                 "rows": seen["rows"],
+                "folders_screen": heading.join(" / "),
+                "music_folders": music_folders,
                 "web_view": seen["web_view"],
                 "window": window_title,
             })
@@ -213,6 +252,7 @@ mod tests {
             "watch": "\n Simulated watch \n1.2 GB free",
             "shown": "Library · 2",
             "rows": 2,
+            "folders": { "heading": "Wristband\nFOLDERS", "music": 1 },
             "web_view": "AppleWebKit"
         })
         .to_string();
@@ -223,6 +263,8 @@ mod tests {
             .expect("the page is up");
         let seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
         assert_eq!(seen["window"], "Wristband");
+        assert_eq!(seen["folders_screen"], "Wristband / FOLDERS");
+        assert_eq!(seen["music_folders"], 1);
         assert_eq!(seen["watch"], "Simulated watch");
         assert_eq!(seen["rows"], 2);
         assert_eq!(seen["web_view"], "AppleWebKit");
@@ -239,6 +281,24 @@ mod tests {
             assert_eq!(check.answer(&page.to_string(), "Wristband"), None);
         }
         assert!(check.why_it_failed().contains("ReferenceError"));
+    }
+
+    /// The check is over only once "Folders" has opened in this web view
+    /// too: the panes alone are not enough.
+    #[test]
+    fn the_page_is_not_up_until_the_folders_screen_shows_its_fields() {
+        let mut check = check();
+        let panes = serde_json::json!({ "watch": "Simulated watch", "rows": 2 });
+        for folders in [
+            serde_json::Value::Null,
+            serde_json::json!({ "heading": "Wristband\nFOLDERS", "music": 0 }),
+            serde_json::json!({ "heading": "", "music": 1 }),
+        ] {
+            let mut page = panes.clone();
+            page["folders"] = folders;
+            assert_eq!(check.answer(&page.to_string(), "Wristband"), None, "{page}");
+        }
+        assert!(check.why_it_failed().contains("\"music\":1"));
     }
 
     #[test]
