@@ -147,8 +147,9 @@ impl Check {
     }
 
     /// Takes the page's answer. When the page is up (it shows the watch and
-    /// the library's rows), gives what it shows as one line of JSON.
-    pub(crate) fn answer(&mut self, answer: &str) -> Option<String> {
+    /// the library's rows), gives what it shows, and the window's title, as
+    /// one line of JSON.
+    pub(crate) fn answer(&mut self, answer: &str, window_title: &str) -> Option<String> {
         let seen = page_answer(answer);
         let up = seen["rows"].as_u64().is_some_and(|rows| rows > 0)
             && seen["watch"]
@@ -171,6 +172,7 @@ impl Check {
                 "shown": first_line(&seen["shown"]),
                 "rows": seen["rows"],
                 "web_view": seen["web_view"],
+                "window": window_title,
             })
             .to_string(),
         )
@@ -216,8 +218,11 @@ mod tests {
         .to_string();
         // As the web view hands it over: the text as a JSON string.
         let answer = serde_json::Value::String(page).to_string();
-        let seen = check().answer(&answer).expect("the page is up");
+        let seen = check()
+            .answer(&answer, "Wristband")
+            .expect("the page is up");
         let seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
+        assert_eq!(seen["window"], "Wristband");
         assert_eq!(seen["watch"], "Simulated watch");
         assert_eq!(seen["rows"], 2);
         assert_eq!(seen["web_view"], "AppleWebKit");
@@ -231,7 +236,7 @@ mod tests {
             serde_json::json!({ "watch": "", "rows": 3 }),
             serde_json::json!({ "error": "ReferenceError" }),
         ] {
-            assert_eq!(check.answer(&page.to_string()), None);
+            assert_eq!(check.answer(&page.to_string(), "Wristband"), None);
         }
         assert!(check.why_it_failed().contains("ReferenceError"));
     }
@@ -239,7 +244,7 @@ mod tests {
     #[test]
     fn an_answer_that_is_no_json_is_kept_as_the_reason() {
         let mut check = check();
-        assert_eq!(check.answer("not json"), None);
+        assert_eq!(check.answer("not json", "Wristband"), None);
         assert!(check.why_it_failed().contains("not json"));
     }
 

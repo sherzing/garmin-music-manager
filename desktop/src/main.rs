@@ -227,7 +227,7 @@ fn run_window(
             }
             Event::UserEvent(Outside::Seen(answer)) => {
                 if let Some(check) = &mut check
-                    && let Some(seen) = check.answer(&answer)
+                    && let Some(seen) = check.answer(&answer, &window.title())
                 {
                     println!("{seen}");
                     check.tidy();
