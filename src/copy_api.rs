@@ -101,9 +101,15 @@ fn plan_for(state: &AppState, ids: &[String]) -> Result<copy::Plan, (StatusCode,
     let Some(now) = watch_now(&state.keeper.seen()) else {
         return Err((StatusCode::CONFLICT, NO_WATCH.to_string()));
     };
-    let library = state.scanner.library();
-    copy::plan(&library, ids, &now, &state.store.kept(), &state.tools)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))
+    let in_use = state.in_use();
+    copy::plan(
+        &in_use.scanner.library(),
+        ids,
+        &now,
+        &in_use.store.kept(),
+        &state.tools,
+    )
+    .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))
 }
 
 /// What a copy of the picks would do. Never touches the watch: it plans
@@ -176,8 +182,10 @@ fn start_copy(state: &Arc<AppState>, ids: Vec<String>) -> Response {
         running: true,
     };
     drop(current);
+    let in_use = state.in_use();
     let copy = Arc::new(OneCopy {
-        library: state.scanner.library(),
+        library: in_use.scanner.library(),
+        store: in_use.store.clone(),
         ids,
         progress: progress.clone(),
         plan: Mutex::new(None),
@@ -193,6 +201,8 @@ const GOES_ON: usize = 3;
 /// and the copy goes on with the next once the watch is back (D-81).
 struct OneCopy {
     library: Arc<crate::library::Library>,
+    /// The copy record of the library the copy started in.
+    store: Arc<crate::store::Store>,
     ids: Vec<String>,
     progress: Progress,
     /// Made by the first part, against the watch as it was then.
@@ -214,14 +224,14 @@ fn run_part(state: Arc<AppState>, copy: Arc<OneCopy>) {
                             &copy.library,
                             &copy.ids,
                             session,
-                            &state.store,
+                            &copy.store,
                             &state.tools,
                             &copy.progress,
                         );
                     }
                     match plan.as_ref() {
                         Some(plan) => {
-                            copy::go_on(plan, session, &state.store, &state.tools, &copy.progress)
+                            copy::go_on(plan, session, &copy.store, &state.tools, &copy.progress)
                         }
                         None => copy::PartEnd::Over,
                     }

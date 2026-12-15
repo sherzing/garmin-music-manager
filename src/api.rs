@@ -80,11 +80,40 @@ fn ui_file(content_type: &'static str, body: &'static str) -> Response {
         .into_response()
 }
 
-pub(crate) struct AppState {
+/// What follows from the library folders: the config file that names
+/// them, their scanner and their copy record. Swapped as one unit when the
+/// folders change, so a request never sees the scanner of one set of
+/// folders with the store of another.
+pub(crate) struct InUse {
     pub config: LoadedConfig,
     pub scanner: Scanner,
-    pub keeper: Keeper,
     pub store: Arc<Store>,
+}
+
+/// The [`InUse`] now. Shared with the watch keeper's clean-up, which takes
+/// the store that is current when it runs.
+#[derive(Clone)]
+pub(crate) struct InUseNow(Arc<std::sync::RwLock<Arc<InUse>>>);
+
+impl InUseNow {
+    pub fn new(in_use: InUse) -> InUseNow {
+        InUseNow(Arc::new(std::sync::RwLock::new(Arc::new(in_use))))
+    }
+
+    pub fn get(&self) -> Arc<InUse> {
+        self.0.read().unwrap().clone()
+    }
+
+    /// Puts `in_use` in place; the one before ends once the last request
+    /// that holds it is done.
+    pub fn set(&self, in_use: InUse) {
+        *self.0.write().unwrap() = Arc::new(in_use);
+    }
+}
+
+pub(crate) struct AppState {
+    pub in_use: InUseNow,
+    pub keeper: Keeper,
     pub copier: crate::copy_api::Copier,
     pub remover: crate::remove_api::Remover,
     /// Held while a copy or a removal starts, so only one job takes the
@@ -95,6 +124,17 @@ pub(crate) struct AppState {
     pub log: crate::Log,
     /// How long a copy the connection broke waits for the watch.
     pub resume_within: std::time::Duration,
+    /// The folders of this computer the app uses outside the library.
+    pub places: crate::Places,
+    /// Whether the page may change the library folders.
+    pub offer: crate::folders::Offer,
+}
+
+impl AppState {
+    /// The config, scanner and store now, as one.
+    pub fn in_use(&self) -> Arc<InUse> {
+        self.in_use.get()
+    }
 }
 
 pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
@@ -123,6 +163,7 @@ pub(crate) fn router(state: Arc<AppState>, guard: Arc<Guard>) -> Router {
         .route("/api/listening/set", post(listening_set))
         .merge(crate::copy_api::routes())
         .merge(crate::remove_api::routes())
+        .merge(crate::folders::routes())
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(guard, guard::check))
 }
@@ -202,15 +243,16 @@ fn folders(library: &Library, kind: Kind) -> Vec<FolderStatus> {
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
-    let library = state.scanner.library();
-    let progress = state.scanner.progress();
+    let in_use = state.in_use();
+    let library = in_use.scanner.library();
+    let progress = in_use.scanner.progress();
     Json(Status {
         version: env!("CARGO_PKG_VERSION"),
         build: BUILD.as_str(),
         config: ConfigStatus {
-            path: state.config.path.clone(),
-            found: state.config.found,
-            note: state.config.note(),
+            path: in_use.config.path.clone(),
+            found: in_use.config.found,
+            note: in_use.config.note(),
         },
         library: LibraryStatus {
             music: folders(&library, Kind::Music),
@@ -234,7 +276,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
             files_read: progress.scan.files_read,
         },
         watch: watch_status(&state.keeper.seen(), state.keeper.is_simulated()),
-        state_file: state.store.where_kept(),
+        state_file: in_use.store.where_kept(),
         removing: state.remover.is_running(),
         copying: state.copier.is_running(),
         convert: ConvertStatus {
@@ -629,8 +671,9 @@ async fn library_units(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListQuery>,
 ) -> Json<serde_json::Value> {
-    let library = state.scanner.library();
-    let kept = state.store.kept();
+    let in_use = state.in_use();
+    let library = in_use.scanner.library();
+    let kept = in_use.store.kept();
     // One look at the watch for its files and its lists.
     let seen = state.keeper.seen();
     let on_watch = files_seen(&seen);
@@ -771,14 +814,15 @@ fn not_found(what: &str, id: &str) -> Response {
 /// An album with its tracks, each with its own id so one track can be picked
 /// and whether it is on the watch.
 async fn album(State(state): State<Arc<AppState>>, Query(query): Query<IdQuery>) -> Response {
-    let library = state.scanner.library();
+    let in_use = state.in_use();
+    let library = in_use.scanner.library();
     let Some(Unit::Album(album)) = library.unit(&query.id) else {
         return not_found("album", &query.id);
     };
     let matches = Matches::new(
         &library,
         &files_seen(&state.keeper.seen()),
-        state.store.kept().copied(),
+        in_use.store.kept().copied(),
     );
     Json(serde_json::json!({
         "id": album.id,
@@ -842,14 +886,15 @@ fn entry_view<'a>(entry: &'a Entry, matches: &Matches) -> EntryView<'a> {
 /// A playlist with its entries in order, each a track (with whether it is
 /// on the watch), left out or not found (spec PV1).
 async fn playlist(State(state): State<Arc<AppState>>, Query(query): Query<IdQuery>) -> Response {
-    let library = state.scanner.library();
+    let in_use = state.in_use();
+    let library = in_use.scanner.library();
     let Some(playlist) = library.playlist(&query.id) else {
         return not_found("playlist", &query.id);
     };
     let matches = playlist_matches(
         &library,
         &files_seen(&state.keeper.seen()),
-        &state.store.kept(),
+        &in_use.store.kept(),
     );
     Json(serde_json::json!({
         "id": playlist.id,
@@ -867,7 +912,8 @@ async fn playlist(State(state): State<Arc<AppState>>, Query(query): Query<IdQuer
 /// Scans the library again (also the Retry for an unreachable folder). The
 /// scan runs in the background; `/api/status` follows it.
 async fn rescan(State(state): State<Arc<AppState>>) -> StatusCode {
-    state.scanner.rescan();
+    let in_use = state.in_use();
+    in_use.scanner.rescan();
     StatusCode::ACCEPTED
 }
 
@@ -894,13 +940,14 @@ fn lists_seen(seen: &Seen) -> Arc<Vec<WatchPlaylist>> {
 /// watch, each with whether this program wrote it (spec PV3). Empty lists when no watch
 /// is plugged in; `state` says which.
 async fn watch_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let in_use = state.in_use();
     let seen = state.keeper.seen();
     let watch_state = watch_status(&seen, state.keeper.is_simulated())["state"].clone();
     let files = files_seen(&seen);
-    let kept = state.store.kept();
+    let kept = in_use.store.kept();
     // A track copied for a playlist from outside the music folders is in
     // the library too.
-    let matches = playlist_matches(&state.scanner.library(), &files, &kept);
+    let matches = playlist_matches(&in_use.scanner.library(), &files, &kept);
     let of_kind = |kind: Kind| {
         files
             .iter()
@@ -999,10 +1046,11 @@ async fn listening_step(
     State(state): State<Arc<AppState>>,
     Json(request): Json<StepRequest>,
 ) -> Response {
-    if let Err(refusal) = check_listened(&state.scanner.library(), &request.id) {
+    let in_use = state.in_use();
+    if let Err(refusal) = check_listened(&in_use.scanner.library(), &request.id) {
         return refusal;
     }
-    let store = state.store.clone();
+    let store = in_use.store.clone();
     let id = request.id.clone();
     // Keeping the state may write to a network share: off the async runtime.
     let stepped = tokio::task::spawn_blocking(move || store.step(&id))
@@ -1028,13 +1076,14 @@ async fn listening_set(
     State(state): State<Arc<AppState>>,
     Json(request): Json<SetRequest>,
 ) -> Response {
-    let library = state.scanner.library();
+    let in_use = state.in_use();
+    let library = in_use.scanner.library();
     for id in &request.ids {
         if let Err(refusal) = check_listened(&library, id) {
             return refusal;
         }
     }
-    let store = state.store.clone();
+    let store = in_use.store.clone();
     let ids = request.ids.clone();
     let set = tokio::task::spawn_blocking(move || store.set(&ids, request.listening))
         .await

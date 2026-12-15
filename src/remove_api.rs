@@ -134,8 +134,8 @@ fn plan_for(state: &AppState, picks: &remove::Picks) -> Result<remove::Plan, (St
         Seen::NotOffering { .. } => return Err((StatusCode::CONFLICT, NOT_OFFERING.to_string())),
         _ => return Err((StatusCode::CONFLICT, NO_WATCH.to_string())),
     };
-    let library = state.scanner.library();
-    remove::plan(&library, picks, &now, &state.store.kept()).map_err(|e| {
+    let in_use = state.in_use();
+    remove::plan(&in_use.scanner.library(), picks, &now, &in_use.store.kept()).map_err(|e| {
         let status = match e {
             PlanError::Unknown(_) => StatusCode::NOT_FOUND,
             PlanError::NotRemovable(_) => StatusCode::BAD_REQUEST,
@@ -199,8 +199,10 @@ async fn start(State(state): State<Arc<AppState>>, Json(start): Json<Start>) -> 
         running: true,
     };
     drop(current);
+    let in_use = state.in_use();
     let removal = OneRemoval {
-        library: state.scanner.library(),
+        library: in_use.scanner.library(),
+        store: in_use.store.clone(),
         picks,
         key: start.key,
         progress: progress.clone(),
@@ -211,6 +213,8 @@ async fn start(State(state): State<Arc<AppState>>, Json(start): Json<Start>) -> 
 
 struct OneRemoval {
     library: Arc<crate::library::Library>,
+    /// The copy record of the library the removal started in.
+    store: Arc<crate::store::Store>,
     picks: remove::Picks,
     key: String,
     progress: Progress,
@@ -229,7 +233,7 @@ fn run(state: Arc<AppState>, removal: OneRemoval) {
                     &removal.picks,
                     &removal.key,
                     session,
-                    &state.store,
+                    &removal.store,
                     state.tools.list_check,
                     &removal.progress,
                 );

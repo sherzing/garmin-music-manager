@@ -34,6 +34,7 @@ fn options(dir: &Path, port: u16) -> Options {
         places: common::places(dir),
         timing: common::fast_watch_timing(),
         log: garmin_music_manager::Log::stderr(),
+        choose_folder: None,
     }
 }
 
@@ -520,52 +521,6 @@ fn while_a_removal_runs_the_app_asks_first_and_quit_stops_it() {
         MayQuit::Ask("A removal is running. Quit and stop it?".to_string())
     );
     assert!(!still_held, "the watch is still held after quit");
-}
-
-/// For the change of folders (next task): the core starts afresh from the
-/// config file in place, on the same port, and the window is told to load
-/// the page again.
-#[test]
-fn a_restart_reads_the_config_file_again_and_serves_on_the_same_port() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = quiet_server();
-    let config = config(dir.path(), &server);
-    let (watch, made, make) = watch_maker(dir.path());
-    let (seen, on_event) = events();
-    let mut desktop = started(desktop::open(
-        &config,
-        make,
-        options(dir.path(), free_port()),
-        on_event,
-    ));
-    let url = desktop.url();
-    let music = dir.path().join("music");
-    std::fs::create_dir_all(&music).unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "{}{server}",
-            common::library_config(Some(&music), None, None)
-        ),
-    )
-    .unwrap();
-
-    let restarted = desktop.restart();
-    let status = wait_for(port_of(&desktop.url()), "/api/status", |s| {
-        s["watch"]["state"] == "plugged_in"
-    });
-    let new_url = desktop.url();
-    desktop.quit();
-
-    assert_eq!(restarted, Ok(()));
-    assert_eq!(new_url, url);
-    assert_eq!(
-        status["library"]["music"][0]["path"],
-        music.to_str().unwrap()
-    );
-    assert_eq!(made.load(Ordering::SeqCst), 2);
-    assert!(!watch.is_held());
-    assert_eq!(*seen.lock().unwrap(), [Event::PageMoved(url)]);
 }
 
 /// A watch whose open never comes back: a stuck USB call.

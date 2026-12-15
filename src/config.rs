@@ -98,6 +98,9 @@ pub struct LoadedConfig {
     pub path: PathBuf,
     /// False when there was no file at `path`; `config` then holds the defaults.
     pub found: bool,
+    /// The library folders as written in the file, before a leading `~`
+    /// is replaced.
+    pub written: LibraryConfig,
 }
 
 impl LoadedConfig {
@@ -149,6 +152,7 @@ impl Config {
                     config: Config::default(),
                     path: path.to_path_buf(),
                     found: false,
+                    written: LibraryConfig::default(),
                 });
             }
             Err(e) => {
@@ -162,6 +166,7 @@ impl Config {
             path: path.to_path_buf(),
             reason: e.to_string(),
         })?;
+        let written = config.library.clone();
         if let Some(home) = home {
             config.library.expand_home(home);
             if let Some(ffmpeg) = &mut config.convert.ffmpeg
@@ -174,6 +179,7 @@ impl Config {
             config,
             path: path.to_path_buf(),
             found: true,
+            written,
         })
     }
 }

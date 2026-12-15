@@ -3,10 +3,12 @@
 
 mod api;
 pub mod config;
+pub mod config_writer;
 pub mod convert;
 pub mod copy;
 mod copy_api;
 pub mod desktop;
+mod folders;
 mod guard;
 pub mod library;
 mod listing;
@@ -24,7 +26,7 @@ use std::sync::Arc;
 
 use axum::Router;
 
-use crate::api::AppState;
+use crate::api::{AppState, InUse, InUseNow};
 use crate::config::{Config, ConfigError, LoadedConfig};
 use crate::guard::Guard;
 use crate::scanner::Scanner;
@@ -161,7 +163,14 @@ impl App {
         let listen = SocketAddr::new(address, server.port);
         let guard = Arc::new(Guard::new(address, &server.names));
         Ok(App::assemble(
-            config, listen, guard, watch, places, timing, log,
+            config,
+            listen,
+            guard,
+            watch,
+            places,
+            timing,
+            log,
+            folders::Offer::No,
         ))
     }
 
@@ -175,16 +184,25 @@ impl App {
         timing: WatchTiming,
         log: Log,
         port: u16,
+        choose: Option<desktop::ChooseFolder>,
     ) -> Result<App, StartError> {
         let config = Config::load(path, places.home.as_deref()).map_err(StartError::Config)?;
         let address = IpAddr::from([127, 0, 0, 1]);
         let guard = Arc::new(Guard::new(address, &[]));
         let listen = SocketAddr::new(address, port);
         Ok(App::assemble(
-            config, listen, guard, watch, places, timing, log,
+            config,
+            listen,
+            guard,
+            watch,
+            places,
+            timing,
+            log,
+            folders::Offer::Yes { choose },
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         config: LoadedConfig,
         listen: SocketAddr,
@@ -193,14 +211,16 @@ impl App {
         places: Places,
         timing: WatchTiming,
         log: Log,
+        offer: folders::Offer,
     ) -> App {
-        let store = Store::open(&config.config.library, places.config_folder().as_deref());
-        let scanner = Scanner::start(config.config.library.clone(), places.cache_folder());
+        let in_use = InUseNow::new(in_use(config, &places));
         // Whenever the app takes hold of the watch, it first removes what a
-        // copy cut off by an unplug left there.
-        let cleaning = store.clone();
+        // copy cut off by an unplug left there, with the copy record of the
+        // folders in use then.
+        let cleaning = in_use.clone();
         let on_open = Box::new(move |session: &mut dyn crate::watch::Session| {
-            if let Err(error) = copy::clean_up(session, &cleaning, &crate::watch::Stop::new()) {
+            let store = cleaning.get().store.clone();
+            if let Err(error) = copy::clean_up(session, &store, &crate::watch::Stop::new()) {
                 crate::log::stderr_line(&format!(
                     "gmm: cannot remove the part of a file an unplug left: {error}"
                 ));
@@ -208,22 +228,22 @@ impl App {
         });
         let keeper = Keeper::start(Box::new(watch), timing, on_open, log.clone());
         let tools = copy::Tools {
-            converter: convert::Converter::find(&config.config.convert),
+            converter: convert::Converter::find(&in_use.get().config.config.convert),
             temp_folder: places.temp_folder.clone(),
             list_check: timing.list_check,
         };
         App {
             state: Arc::new(AppState {
-                config,
-                scanner,
+                in_use,
                 keeper,
-                store,
                 copier: Default::default(),
                 remover: Default::default(),
                 starting: Default::default(),
                 tools,
                 log,
                 resume_within: timing.resume_within,
+                places,
+                offer,
             }),
             guard,
             listen,
@@ -232,7 +252,7 @@ impl App {
 
     /// The listening state and the copy record.
     pub fn store(&self) -> Arc<Store> {
-        self.state.store.clone()
+        self.state.in_use().store.clone()
     }
 
     /// The one address and port the server listens on.
@@ -261,11 +281,23 @@ impl App {
 
     /// A line for the user about the config, such as where to create it.
     pub fn config_note(&self) -> Option<String> {
-        self.state.config.note()
+        self.state.in_use().config.note()
     }
 
     pub fn router(&self) -> Router {
         api::router(self.state.clone(), self.guard.clone())
+    }
+}
+
+/// The config, scanner and store for the folders `config` names. The scan
+/// starts in the background.
+pub(crate) fn in_use(config: LoadedConfig, places: &Places) -> InUse {
+    let store = Store::open(&config.config.library, places.config_folder().as_deref());
+    let scanner = Scanner::start(config.config.library.clone(), places.cache_folder());
+    InUse {
+        config,
+        scanner,
+        store,
     }
 }
 

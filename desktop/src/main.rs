@@ -7,11 +7,14 @@
 mod menu;
 mod self_check;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use garmin_music_manager::desktop::{self, Desktop, MayQuit, Opened, Options, Standby};
+use garmin_music_manager::desktop::{
+    self, ChooseFolder, Desktop, MayQuit, Opened, Options, Standby,
+};
 use garmin_music_manager::stderr_line;
 use garmin_music_manager::watch::Watch;
 use garmin_music_manager::watch::mtp::MtpWatch;
@@ -53,6 +56,12 @@ pub(crate) enum Outside {
     /// "Quit" was picked in the menu.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     QuitAsked,
+    /// "Choose" was pressed on the page: open the system's folder dialog on
+    /// `start` and send what was chosen, or `None`, to `reply`.
+    ChooseFolder {
+        start: PathBuf,
+        reply: mpsc::Sender<Option<PathBuf>>,
+    },
 }
 
 /// What the window shows, kept for as long as it is open.
@@ -113,7 +122,10 @@ fn main() -> ExitCode {
             Some(config) => desktop::open(
                 &config,
                 || Box::new(MtpWatch::new()) as Box<dyn Watch>,
-                Options::default(),
+                Options {
+                    choose_folder: Some(folder_dialog(event_loop.create_proxy())),
+                    ..Options::default()
+                },
                 on_event,
             ),
             None => Err("no home folder is set, so there is no place for the config".to_string()),
@@ -146,6 +158,26 @@ fn main() -> ExitCode {
     stderr_line(&format!("wristband: the page is at {url}"));
 
     run_window(event_loop, url, shown, scratch)
+}
+
+/// The page's "Choose" as the core calls it, on a thread of its own: the
+/// dialog has to open on the window's thread, so the request goes there and
+/// this waits for the answer.
+fn folder_dialog(to_the_window: EventLoopProxy<Outside>) -> ChooseFolder {
+    let to_the_window = Mutex::new(to_the_window);
+    Arc::new(move |start: &Path| {
+        let (reply, chosen) = mpsc::channel();
+        let asked = to_the_window
+            .lock()
+            .unwrap()
+            .send_event(Outside::ChooseFolder {
+                start: start.to_path_buf(),
+                reply,
+            });
+        // No window any more, or it closed while the dialog was open: nothing chosen.
+        asked.ok()?;
+        chosen.recv().ok().flatten()
+    })
 }
 
 /// Starts the core for the self-check: the scratch config, a simulated
@@ -240,10 +272,13 @@ fn run_window(
                 window.set_minimized(false);
                 window.set_focus();
             }
-            Event::UserEvent(Outside::Core(desktop::Event::PageMoved(url))) => {
-                if let Err(error) = web_view.load_url(&url) {
-                    stderr_line(&format!("wristband: cannot show {url}: {error}"));
-                }
+            Event::UserEvent(Outside::ChooseFolder { start, reply }) => {
+                let chosen = rfd::FileDialog::new()
+                    .set_title("Choose a folder")
+                    .set_directory(&start)
+                    .set_parent(&window)
+                    .pick_folder();
+                let _ = reply.send(chosen);
             }
             // The self-check has nobody to ask.
             Event::UserEvent(Outside::QuitAsked)

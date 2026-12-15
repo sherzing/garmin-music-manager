@@ -29,7 +29,16 @@ pub struct Options {
     pub places: Places,
     pub timing: WatchTiming,
     pub log: Log,
+    /// The system's folder dialog, for "Choose" on the page; `None` when
+    /// there is none, and then the path is typed.
+    pub choose_folder: Option<ChooseFolder>,
 }
+
+/// Opens the system's folder dialog on a start folder and blocks until the
+/// user is done: the folder chosen, or `None` when the dialog was closed
+/// without one. Called on a thread of its own, never on the app's async
+/// worker threads.
+pub type ChooseFolder = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
 
 impl Default for Options {
     /// Port 8377, the folders from the environment, the usual looks at the
@@ -40,6 +49,7 @@ impl Default for Options {
             places: Places::from_environment(),
             timing: WatchTiming::default(),
             log: Log::stderr(),
+            choose_folder: None,
         }
     }
 }
@@ -49,8 +59,6 @@ impl Default for Options {
 pub enum Event {
     /// Another start of the app asked this one to show itself.
     ToTheFront,
-    /// The page moved to this URL: load it.
-    PageMoved(String),
 }
 
 /// What a start gave.
@@ -130,18 +138,13 @@ pub enum MayQuit {
 /// [`Desktop::quit`] does; never drop it from inside an async task.
 pub struct Desktop {
     runtime: tokio::runtime::Runtime,
-    /// The core now; `None` after a restart that failed.
+    /// The core; `None` once it has stopped.
     core: Option<Core>,
-    /// Where the core listens, or last listened.
+    /// Where the core listens.
     address: SocketAddr,
     /// The lock file, locked while this app runs (spec WA3); `None` where
     /// the system cannot lock it.
-    lock: Option<File>,
-    /// What a restart needs.
-    config: PathBuf,
-    watch: Box<dyn Fn() -> Box<dyn Watch> + Send + Sync>,
-    options: Options,
-    events: Events,
+    _lock: Option<File>,
 }
 
 impl std::fmt::Debug for Desktop {
@@ -187,33 +190,6 @@ impl Desktop {
         } else {
             MayQuit::Yes
         }
-    }
-
-    /// Stops the core and starts a fresh one from the config file, on the
-    /// same port when it is free. The window is told the page's URL with
-    /// [`Event::PageMoved`]. A running job is stopped as by [`Desktop::quit`],
-    /// so ask [`Desktop::may_quit`] first.
-    ///
-    /// When the fresh core cannot start, the error says why and the app
-    /// has no core until a restart works; quit then.
-    pub fn restart(&mut self) -> Result<(), String> {
-        self.stop_core();
-        let core = start_core(
-            &self.runtime,
-            &self.config,
-            &self.watch,
-            &self.options,
-            &self.events,
-            self.address.port(),
-        )?;
-        self.address = core.address;
-        self.core = Some(core);
-        let url = self.url();
-        if let Some(lock) = &self.lock {
-            note_the_url(lock, &url);
-        }
-        (self.events)(Event::PageMoved(url));
-        Ok(())
     }
 
     /// Ends the app: the server ends and the watch is let go of before
@@ -274,7 +250,7 @@ pub fn open(
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start: {error}"))?;
-    let core = start_core(&runtime, config, &watch, &options, &events, options.port)?;
+    let core = start_core(&runtime, config, &watch, &options, &events)?;
     if let Some(lock) = &lock {
         note_the_url(lock, &url_for(core.address.port()));
     }
@@ -282,24 +258,20 @@ pub fn open(
         runtime,
         address: core.address,
         core: Some(core),
-        lock,
-        config: config.to_path_buf(),
-        watch: Box::new(watch),
-        options,
-        events,
+        _lock: lock,
     })))
 }
 
 /// Builds the app from the config file and serves it on 127.0.0.1, port
-/// `port` when it is free, else any free port.
+/// `options.port` when it is free, else any free port.
 fn start_core(
     runtime: &tokio::runtime::Runtime,
     config: &Path,
     watch: &dyn Fn() -> Box<dyn Watch>,
     options: &Options,
     events: &Events,
-    port: u16,
 ) -> Result<Core, String> {
+    let port = options.port;
     let app = App::for_desktop(
         config,
         watch(),
@@ -307,6 +279,7 @@ fn start_core(
         options.timing,
         options.log.clone(),
         port,
+        options.choose_folder.clone(),
     )
     .map_err(|error| error.to_string())?;
     let preferred = app.listen_address();
