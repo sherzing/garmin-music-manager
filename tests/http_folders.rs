@@ -90,6 +90,9 @@ fn open_counting_opens(
         timing: common::fast_watch_timing(),
         log: garmin_music_manager::Log::stderr(),
         choose_folder: choose,
+        // Some of these tests start with no config file: a terminal
+        // version that runs on this computer must not take them over.
+        look_for_terminal_version: false,
     };
     let opened = desktop::open(
         config,

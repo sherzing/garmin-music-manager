@@ -35,6 +35,7 @@ fn options(dir: &Path, port: u16) -> Options {
         timing: common::fast_watch_timing(),
         log: garmin_music_manager::Log::stderr(),
         choose_folder: None,
+        look_for_terminal_version: true,
     }
 }
 
@@ -245,6 +246,43 @@ fn with_the_terminal_version_running_here_the_desktop_app_shows_that_one() {
     }
     assert_eq!(made.load(Ordering::SeqCst), 0, "a second core was started");
     assert_eq!(get(port, "/api/status").0, 200);
+}
+
+/// The switch for tests of a first start (they have no config file to name
+/// a port of their own): told not to look for a terminal version, the
+/// desktop app starts its own core even with one running at the config's
+/// port. Seen first on a computer whose terminal version runs at the
+/// default port: `not started: Attached { url: "http://localhost:8377/" }`.
+#[test]
+fn told_not_to_look_for_the_terminal_version_the_desktop_app_starts_its_own_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = config(
+        dir.path(),
+        &format!("[server]\naddress = \"127.0.0.1\"\nport = {port}\n"),
+    );
+    let _terminal = terminal_version(dir.path(), &config);
+    let (_watch, made, make) = watch_maker(dir.path());
+    let (_events, on_event) = events();
+
+    let opened = desktop::open(
+        &config,
+        make,
+        Options {
+            look_for_terminal_version: false,
+            ..options(dir.path(), free_port())
+        },
+        on_event,
+    );
+
+    let desktop = match opened {
+        Ok(Opened::Started(desktop)) => desktop,
+        other => panic!("not started: {other:?}"),
+    };
+    let own = port_of(&desktop.url());
+    desktop.quit();
+    assert_ne!(own, port);
+    assert_eq!(made.load(Ordering::SeqCst), 1);
 }
 
 /// Spec WA3 with WA4: while the window shows the terminal version, a second

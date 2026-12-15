@@ -32,6 +32,12 @@ pub struct Options {
     /// The system's folder dialog, for "Choose" on the page; `None` when
     /// there is none, and then the path is typed.
     pub choose_folder: Option<ChooseFolder>,
+    /// Whether to look for a terminal version that already runs on this
+    /// computer and show that one (spec WA4). On, except in tests of a
+    /// start with no config file: they have no config to point the look
+    /// at a port of their own, and a terminal version that happens to run
+    /// on the computer must not take them over.
+    pub look_for_terminal_version: bool,
 }
 
 /// Opens the system's folder dialog on a start folder and blocks until the
@@ -50,6 +56,7 @@ impl Default for Options {
             timing: WatchTiming::default(),
             log: Log::stderr(),
             choose_folder: None,
+            look_for_terminal_version: true,
         }
     }
 }
@@ -232,7 +239,8 @@ pub fn open(
     };
     let loaded = Config::load(config, options.places.home.as_deref()).map_err(|e| e.to_string())?;
     let events: Events = Arc::new(events);
-    if let Some(address) = terminal_address(&loaded.config.server)
+    if options.look_for_terminal_version
+        && let Some(address) = terminal_address(&loaded.config.server)
         && answers_as_this_app(address)
     {
         return Ok(if address.ip().is_loopback() {
