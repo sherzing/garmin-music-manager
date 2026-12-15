@@ -612,3 +612,28 @@ async fn gmm_serve_with_a_simulated_watch_labels_it_and_never_shows_or_logs_the_
         assert!(!text.contains(SimulatedWatch::IDENTITY_SENTINEL), "{text}");
     }
 }
+
+/// Spec WA6: when the terminal version stops (SIGTERM or Ctrl-C end
+/// `run`; `run_until` ends the same way on its own signal), it lets go of
+/// the watch before the program ends.
+#[tokio::test]
+async fn a_stopped_server_lets_go_of_the_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = simulated_watch(dir.path());
+    let switches = watch.clone();
+    let app = start_with_watch(dir.path(), "[server]\nport = 0\n", watch);
+    wait_for_watch(&app, "plugged_in").await;
+    let server = app.bind().await.unwrap();
+    let held_while_serving = switches.is_held();
+
+    server
+        .run_until(tokio::time::sleep(Duration::from_millis(50)))
+        .await
+        .unwrap();
+
+    assert!(held_while_serving);
+    assert!(
+        !switches.is_held(),
+        "the watch is still held after the server stopped"
+    );
+}

@@ -385,6 +385,13 @@ impl SimulatedWatch {
         self.switches(|s| s.unplugged = false);
     }
 
+    /// Whether a session of this program holds the watch now: opened, and
+    /// not closed yet.
+    pub fn is_held(&self) -> bool {
+        let switches = &self.inner.state.lock().unwrap().switches;
+        switches.held_by_us == Some(switches.unplugs)
+    }
+
     fn switches(&self, change: impl FnOnce(&mut Switches)) {
         change(&mut self.inner.state.lock().unwrap().switches);
     }

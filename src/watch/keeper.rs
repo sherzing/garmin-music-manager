@@ -5,7 +5,7 @@
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     OnUsbNow, Session, Space, Stop, Watch, WatchError, WatchFile, WatchPlaylist, WatchTiming,
@@ -75,7 +75,14 @@ enum Call {
     /// Wake a watch that is plugged in but not offering its storage.
     WakeTheWatch,
     Job(Job),
+    /// Close the session and end the thread; then say so on the sender.
+    LetGo(mpsc::Sender<()>),
 }
+
+/// The longest wait for the keeper to let go of the watch: a stuck watch
+/// must not keep the program from ending. Closing a session takes at most
+/// a few seconds (the MTP adapter gives up after two).
+const LET_GO_WITHIN: Duration = Duration::from_secs(5);
 
 /// The handle the API holds. Dropping it ends the keeper's thread.
 pub(crate) struct Keeper {
@@ -134,6 +141,19 @@ impl Keeper {
     pub fn is_simulated(&self) -> bool {
         self.simulated
     }
+
+    /// Closes the session, if the keeper holds one, and ends the keeper's
+    /// thread, once a job running now is over. Waits for that at most
+    /// [`LET_GO_WITHIN`]; gives whether it happened in that time. Jobs
+    /// asked for afterwards never run.
+    pub fn let_go(&self) -> bool {
+        let (done, let_go) = mpsc::channel();
+        if self.wake.lock().unwrap().send(Call::LetGo(done)).is_err() {
+            // The thread has ended already.
+            return true;
+        }
+        let_go.recv_timeout(LET_GO_WITHIN).is_ok()
+    }
 }
 
 fn run(
@@ -186,6 +206,12 @@ fn run(
     // the state changes.
     let mut wake_failed: Option<String> = None;
     loop {
+        if let Some(Call::LetGo(done)) = wake {
+            // Dropping the session closes it.
+            drop(held);
+            let _ = done.send(());
+            return;
+        }
         let mut after_job: Option<Box<dyn FnOnce() + Send>> = None;
         if let Some(Call::WakeTheWatch) = wake {
             // Only ever when the watch is not offering its storage, so a wake
@@ -233,7 +259,7 @@ fn run(
             (Some((mut session, _)), Some(Call::Retry)) => {
                 look(session.as_mut()).map(|on_watch| (session, Arc::new(on_watch)))
             }
-            (Some((mut session, before)), None | Some(Call::WakeTheWatch)) => {
+            (Some((mut session, before)), None | Some(Call::WakeTheWatch | Call::LetGo(_))) => {
                 // Between Retries only the space is read: it is cheap, and
                 // it is how an unplugged watch is noticed.
                 session

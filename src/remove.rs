@@ -620,6 +620,8 @@ pub struct Report {
 pub struct Progress {
     report: Arc<Mutex<Report>>,
     cancelled: Stop,
+    /// Stops what the removal asks of the watch at once.
+    halted: Stop,
 }
 
 impl Progress {
@@ -650,6 +652,13 @@ impl Progress {
         self.cancelled.stop();
     }
 
+    /// Stops the removal at once, the way an unplug would: what was
+    /// removed stays removed, the rest stays on the watch.
+    pub fn halt(&self) {
+        self.cancelled.stop();
+        self.halted.stop();
+    }
+
     fn update(&self, change: impl FnOnce(&mut Report)) {
         let mut report = self.report.lock().unwrap();
         change(&mut report);
@@ -673,7 +682,7 @@ pub fn run(
     list_check: ListCheck,
     progress: &Progress,
 ) -> Report {
-    let stop = Stop::new();
+    let stop = progress.halted.clone();
     let planned = look(session, &stop)
         .map_err(|e| e.to_string())
         .and_then(|now| plan(library, picks, &now, &store.kept()).map_err(|e| e.to_string()));

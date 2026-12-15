@@ -67,6 +67,14 @@ impl Remover {
     pub(crate) fn is_running(&self) -> bool {
         self.current.lock().unwrap().running
     }
+
+    /// Stops the running removal at once, the way an unplug would.
+    pub(crate) fn halt(&self) {
+        let current = self.current.lock().unwrap();
+        if current.running {
+            current.progress.halt();
+        }
+    }
 }
 
 /// The line a copy is refused with while a removal runs (spec RP5).

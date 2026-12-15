@@ -6,6 +6,7 @@ pub mod config;
 pub mod convert;
 pub mod copy;
 mod copy_api;
+pub mod desktop;
 mod guard;
 pub mod library;
 mod listing;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use axum::Router;
 
 use crate::api::AppState;
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, LoadedConfig};
 use crate::guard::Guard;
 use crate::scanner::Scanner;
 use crate::store::Store;
@@ -159,6 +160,40 @@ impl App {
         }
         let listen = SocketAddr::new(address, server.port);
         let guard = Arc::new(Guard::new(address, &server.names));
+        Ok(App::assemble(
+            config, listen, guard, watch, places, timing, log,
+        ))
+    }
+
+    /// The app for the desktop app: like [`App::with_log`], but it listens
+    /// on this computer only (127.0.0.1, port `port`), whatever the config
+    /// names under `[server]`; that is for the terminal version (spec WA2).
+    pub(crate) fn for_desktop(
+        path: &Path,
+        watch: impl Watch,
+        places: Places,
+        timing: WatchTiming,
+        log: Log,
+        port: u16,
+    ) -> Result<App, StartError> {
+        let config = Config::load(path, places.home.as_deref()).map_err(StartError::Config)?;
+        let address = IpAddr::from([127, 0, 0, 1]);
+        let guard = Arc::new(Guard::new(address, &[]));
+        let listen = SocketAddr::new(address, port);
+        Ok(App::assemble(
+            config, listen, guard, watch, places, timing, log,
+        ))
+    }
+
+    fn assemble(
+        config: LoadedConfig,
+        listen: SocketAddr,
+        guard: Arc<Guard>,
+        watch: impl Watch,
+        places: Places,
+        timing: WatchTiming,
+        log: Log,
+    ) -> App {
         let store = Store::open(&config.config.library, places.config_folder().as_deref());
         let scanner = Scanner::start(config.config.library.clone(), places.cache_folder());
         // Whenever the app takes hold of the watch, it first removes what a
@@ -177,7 +212,7 @@ impl App {
             temp_folder: places.temp_folder.clone(),
             list_check: timing.list_check,
         };
-        Ok(App {
+        App {
             state: Arc::new(AppState {
                 config,
                 scanner,
@@ -192,7 +227,7 @@ impl App {
             }),
             guard,
             listen,
-        })
+        }
     }
 
     /// The listening state and the copy record.
@@ -207,10 +242,20 @@ impl App {
 
     /// Binds the listen address. Port 0 picks a free port (used by tests).
     pub async fn bind(&self) -> std::io::Result<Server> {
-        let listener = tokio::net::TcpListener::bind(self.listen).await?;
+        self.bind_on(self.listen, self.router()).await
+    }
+
+    /// Binds `address` instead of the listen address, to serve `router`.
+    pub(crate) async fn bind_on(
+        &self,
+        address: SocketAddr,
+        router: Router,
+    ) -> std::io::Result<Server> {
+        let listener = tokio::net::TcpListener::bind(address).await?;
         Ok(Server {
             listener,
-            router: self.router(),
+            router,
+            state: self.state.clone(),
         })
     }
 
@@ -228,6 +273,7 @@ impl App {
 pub struct Server {
     listener: tokio::net::TcpListener,
     router: Router,
+    state: Arc<AppState>,
 }
 
 impl Server {
@@ -239,9 +285,35 @@ impl Server {
 
     /// Serves until Ctrl-C or SIGTERM.
     pub async fn run(self) -> std::io::Result<()> {
-        axum::serve(self.listener, self.router)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
+        self.run_until(shutdown_signal()).await
+    }
+
+    /// Serves until `stop` is done, then lets go of the watch (spec WA6):
+    /// the session is closed and the watch keeper has ended when this
+    /// returns, unless the watch did not answer within a few seconds.
+    pub async fn run_until(
+        self,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let served = axum::serve(self.listener, self.router)
+            .with_graceful_shutdown(stop)
+            .await;
+        let state = self.state;
+        let _ = tokio::task::spawn_blocking(move || let_go_of_the_watch(&state)).await;
+        served
+    }
+}
+
+/// Stops a running copy or removal the way an unplug would, then closes
+/// the watch session and ends the watch keeper. Logs when the watch did not
+/// let itself be closed in time.
+fn let_go_of_the_watch(state: &AppState) {
+    state.copier.halt();
+    state.remover.halt();
+    if !state.keeper.let_go() {
+        state
+            .log
+            .line("gmm: the watch did not answer while letting go of it");
     }
 }
 

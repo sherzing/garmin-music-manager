@@ -974,6 +974,8 @@ pub const UNPLUG: &str = "Unplug the watch so it can index the new files.";
 pub struct Progress {
     report: std::sync::Arc<std::sync::Mutex<Report>>,
     cancelled: Stop,
+    /// Stops what the copy asks of the watch at once, mid-file.
+    halted: Stop,
 }
 
 impl Progress {
@@ -989,6 +991,14 @@ impl Progress {
     /// Asks the copy to stop after the file it is on.
     pub fn cancel(&self) {
         self.cancelled.stop();
+    }
+
+    /// Stops the copy at once, the way an unplug would: the files sent
+    /// stay, and what is left of the file under way is removed the next
+    /// time the app takes hold of the watch ([`clean_up`]).
+    pub fn halt(&self) {
+        self.cancelled.stop();
+        self.halted.stop();
     }
 
     /// A progress that shows `plan` as about to run: every file waiting.
@@ -1133,7 +1143,7 @@ pub(crate) fn go_on(
     tools: &Tools,
     progress: &Progress,
 ) -> PartEnd {
-    let stop = Stop::new();
+    let stop = progress.halted.clone();
     crate::convert::remove_left_over(&tools.temp_folder);
     let _ = clean_up(session, store, &stop);
     let waiting = progress.report();

@@ -62,6 +62,14 @@ impl Copier {
     pub(crate) fn is_running(&self) -> bool {
         self.current.lock().unwrap().running
     }
+
+    /// Stops the running copy at once, the way an unplug would.
+    pub(crate) fn halt(&self) {
+        let current = self.current.lock().unwrap();
+        if current.running {
+            current.progress.halt();
+        }
+    }
 }
 
 #[derive(Deserialize)]

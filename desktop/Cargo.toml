@@ -13,8 +13,20 @@ path = "src/main.rs"
 
 [dependencies]
 garmin-music-manager = { path = ".." }
+# The system's own dialogs: the question before quitting, the folder chooser.
+# On Linux through GTK 3, which the window uses anyway.
+rfd = { version = "0.18.0", default-features = false, features = ["gtk3"] }
 serde_json = "1.0.157"
 # The window and the system's web view (WKWebView on macOS, WebKitGTK on Linux).
 tao = "0.38.0"
 wry = "0.58.2"
-tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+# Not used by this program itself. It picks, for the window libraries' URL
+# handling, the backend without the Unicode-licensed data packages (ICU4X),
+# so everything compiled in stays within the licence rule (decided.md D-48).
+# packaging/third-party-licenses.py guards that.
+idna_adapter = "=1.0.0"
+
+# The menu bar. Only macOS needs one: there the system's keys for cut, copy
+# and paste work through the Edit menu.
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = "0.22.2"
