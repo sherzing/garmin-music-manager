@@ -1,0 +1,50 @@
+#!/bin/sh
+# Builds one of the programs for release so that it holds no path of the
+# computer that built it (spec 04 WP5), and prints where the program is.
+#
+#   sh packaging/build-release.sh wristband              # the desktop app
+#   sh packaging/build-release.sh garmin-music-manager   # the terminal version, gmm
+#
+# The compiler writes source paths into a program (for panic messages); the
+# two --remap-path-prefix flags replace this computer's cargo folder and this
+# repository's folder with short fixed names. The script then looks into the
+# program and fails if a home path is still there.
+
+set -eu
+
+package=${1:?usage: build-release.sh <wristband | garmin-music-manager>}
+case $package in
+    wristband) program=wristband ;;
+    garmin-music-manager) program=gmm ;;
+    *) echo "build-release: no program is built from the package $package" >&2; exit 1 ;;
+esac
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+
+commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)
+if [ "$commit" != unknown ] && [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then
+    commit="$commit-dirty"
+fi
+
+# The oldest macOS the program runs on: the first one for Apple silicon.
+if [ "$(uname -s)" = Darwin ]; then
+    export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-11.0}
+fi
+
+cd "$repo"
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo=/src --remap-path-prefix=$cargo_home=/cargo" \
+WRISTBAND_COMMIT=$commit \
+    cargo build --release --locked -p "$package" >&2
+
+built="${CARGO_TARGET_DIR:-$repo/target}/release/$program"
+[ -x "$built" ] || { echo "build-release: cargo built no $built" >&2; exit 1; }
+
+# grep -a reads the program as text; -c counts the lines that hold a home path.
+left=$(grep -a -c -E "/Users/|/home/" "$built" || true)
+if [ "$left" != 0 ]; then
+    echo "build-release: $program still holds a home path in $left places" >&2
+    exit 1
+fi
+echo "$built"

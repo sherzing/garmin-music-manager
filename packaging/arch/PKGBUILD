@@ -1,0 +1,47 @@
+# The Arch package of Wristband, built from this repository's own checkout
+# (spec 04 WP3):
+#
+#   cd packaging/arch && makepkg
+#
+# makes wristband-<version>-1-x86_64.pkg.tar.zst. It holds the same files as
+# the Ubuntu package (packaging/linux/install-tree.sh lays them out), plus the
+# licence where Arch keeps licences. packaging/arch/pkg-in-docker.sh runs this
+# in a container and checks the result.
+
+pkgname=wristband
+pkgver=0.1.0
+# The installer check sets WRISTBAND_PKGREL to make "a newer version" of the
+# same program, to try an upgrade.
+pkgrel=${WRISTBAND_PKGREL:-1}
+pkgdesc="Music, podcasts and audiobooks for Garmin watches"
+arch=('x86_64')
+url="https://github.com/sherzing/garmin-music-manager"
+license=('MIT')
+depends=('webkit2gtk-4.1' 'gtk3')
+makedepends=('cargo' 'git' 'python')
+optdepends=('ffmpeg: converts files the watch cannot play as they are')
+# No separate debug package; and makepkg's link-time optimisation flags are
+# for C, not for this program.
+options=('!debug' '!lto')
+
+_repo="$startdir/../.."
+
+prepare() {
+    local version
+    version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$_repo/desktop/Cargo.toml" | head -n 1)
+    if [ "$version" != "$pkgver" ]; then
+        echo "PKGBUILD says $pkgver, desktop/Cargo.toml says $version: set pkgver to match" >&2
+        return 1
+    fi
+}
+
+build() {
+    cd "$_repo"
+    sh packaging/build-release.sh wristband >/dev/null
+}
+
+package() {
+    cd "$_repo"
+    sh packaging/linux/install-tree.sh "${CARGO_TARGET_DIR:-target}/release/wristband" "$pkgdir"
+    install -D -m 644 LICENSE "$pkgdir/usr/share/licenses/wristband/LICENSE"
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wristband
+Comment=Music, podcasts and audiobooks for Garmin watches
+Exec=wristband
+Icon=wristband
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=Garmin;watch;music;podcast;audiobook;
+StartupWMClass=wristband

@@ -1,0 +1,128 @@
+name: release
+
+# Builds the three installers of the desktop app and attaches them, with their
+# checksums, to a DRAFT release (docs/sdlc/04-desktop-app/spec.md WR1). Only
+# people with write access to the repository see a draft. Nothing here
+# publishes: making a release public is done by hand on the release's page.
+#
+#   - Pushing a version tag (v0.1.0) fills the draft "v0.1.0".
+#   - Started by hand (Actions, "release", "Run workflow") it fills the draft
+#     "build-<commit>"; no tag is made.
+#
+# The files go straight to the draft and not through workflow artifacts,
+# which every signed-in GitHub user could download from a public repository.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+      version: ${{ steps.name.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: name
+        name: The draft's name
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' desktop/Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            name=$GITHUB_REF_NAME
+            [ "$name" = "v$version" ] || { echo "the tag is $name, but desktop/Cargo.toml says version $version"; exit 1; }
+          else
+            name="build-$(git rev-parse --short HEAD)"
+          fi
+          echo "name=$name" >>"$GITHUB_OUTPUT"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Make the draft, or take the one that is there
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.name.outputs.name }}
+          VERSION: ${{ steps.name.outputs.version }}
+        run: |
+          state=$(gh release view "$NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case $state in
+            true) echo "the draft $NAME is there already; its files are replaced" ;;
+            false) echo "$NAME is a published release; this build does not touch it"; exit 1 ;;
+            *) gh release create "$NAME" --draft --target "$GITHUB_SHA" \
+                 --title "Wristband $VERSION ($NAME)" --notes "The installers are being built." ;;
+          esac
+
+  dmg:
+    needs: draft
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo --version
+      - name: Build the app, make the dmg and check it
+        run: make dmg
+      - name: Attach it to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.draft.outputs.name }}" dist/Wristband-*-macos-arm64.dmg --clobber
+
+  deb:
+    needs: draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the app and the deb in a container, check it on each Ubuntu
+        run: make deb
+      - name: Attach it to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.draft.outputs.name }}" dist/wristband_*_amd64.deb --clobber
+
+  arch:
+    needs: draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the Arch package in a container and check it
+        run: make arch-package
+      - name: Attach it to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.draft.outputs.name }}" dist/wristband-*-x86_64.pkg.tar.zst --clobber
+
+  notes:
+    needs: [draft, dmg, deb, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checksums and the release text
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.draft.outputs.name }}
+          VERSION: ${{ needs.draft.outputs.version }}
+        run: |
+          mkdir files
+          gh release download "$NAME" --dir files \
+            --pattern "Wristband-*.dmg" --pattern "wristband_*.deb" --pattern "wristband-*.pkg.tar.zst"
+          (cd files && sha256sum Wristband-*.dmg wristband_*.deb wristband-*.pkg.tar.zst >SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release upload "$NAME" files/SHA256SUMS.txt --clobber
+          sh packaging/release-notes.sh "$VERSION" "$(git rev-parse --short HEAD)" unsigned >notes.md
+          gh release edit "$NAME" --draft --notes-file notes.md

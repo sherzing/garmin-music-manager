@@ -1,13 +1,16 @@
 # One check command for this repo: format, lint, tests.
 # Portable make (GNU and BSD), so it runs on Linux and macOS alike.
 
-.PHONY: check check-desktop check-remote fmt build test run install package
+.PHONY: check check-desktop check-desktop-linux check-licenses check-remote fmt build test run install package dmg deb arch-package
+
+DIST ?= dist
 
 check:
 	cargo fmt --all -- --check
 	cargo clippy --all-targets --locked -- -D warnings
 	cargo test --locked
 	sh packaging/test-setup.sh
+	$(MAKE) check-licenses
 
 fmt:
 	cargo fmt --all
@@ -21,8 +24,6 @@ test:
 run:
 	cargo run --locked -- serve
 
-# Installs the gmm program for this user (into ~/.cargo/bin, or the folder
-# named with ROOT=<folder>, which gets a bin/ below it).
 # The desktop app (desktop/, the program `wristband`): lint, tests, and the
 # self-check, which opens its window and reads the page back (spec 04 WA8).
 # Needs the system's window and web-view libraries. macOS has them. On
@@ -34,6 +35,37 @@ check-desktop:
 	cargo build -p wristband --locked
 	sh desktop/self-check.sh target/debug/wristband
 
+# The same on Linux from a computer without the window libraries: in the
+# Ubuntu build container (needs docker).
+check-desktop-linux:
+	sh packaging/linux/in-docker.sh make check-desktop
+
+# What is compiled into the two programs stays within the licence rule
+# (docs/product/decided.md D-48, D-111): MIT, Apache-2.0 or BSD, and the one
+# named exception. A new dependency under another licence fails here.
+check-licenses:
+	python3 packaging/third-party-licenses.py --check --package garmin-music-manager --target aarch64-apple-darwin
+	python3 packaging/third-party-licenses.py --check --package garmin-music-manager --target x86_64-unknown-linux-gnu
+	python3 packaging/third-party-licenses.py --check --package wristband --target aarch64-apple-darwin
+	python3 packaging/third-party-licenses.py --check --package wristband --target x86_64-unknown-linux-gnu
+
+# The installers of the desktop app (spec 04 WP1 to WP7), into dist/. Each
+# target builds the app for release, makes the installer and checks it: what
+# it holds, and that the app opens its window when installed from it.
+#   make dmg            on a Mac: dist/Wristband-<version>-macos-arm64.dmg
+#   make deb            needs docker: dist/wristband_<version>_amd64.deb
+#   make arch-package   needs docker: dist/wristband-<version>-1-x86_64.pkg.tar.zst
+dmg:
+	sh packaging/macos/make-and-check-dmg.sh "$(DIST)"
+
+deb:
+	sh packaging/linux/deb-in-docker.sh "$(DIST)"
+
+arch-package:
+	sh packaging/arch/pkg-in-docker.sh "$(DIST)"
+
+# Installs the gmm program for this user (into ~/.cargo/bin, or the folder
+# named with ROOT=<folder>, which gets a bin/ below it).
 install:
 	root="$(ROOT)"; cargo install --path . --locked --force $${root:+--root "$$root"}
 
@@ -54,7 +86,6 @@ check-remote:
 # an example config, a README and VERSION. Builds the release program first;
 # with BIN=<a gmm program> it packs that file instead. DIST=<folder> puts the
 # archive elsewhere.
-DIST ?= dist
 package:
 	@bin="$(BIN)"; \
 	if [ -z "$$bin" ]; then cargo build --release --locked || exit 1; bin=target/release/gmm; fi; \
