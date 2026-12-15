@@ -560,7 +560,14 @@ impl Served {
         served
     }
 
+    /// The first line with `text`: one already read, or the next to come.
+    /// The watch is taken before the server listens, so "watch plugged in"
+    /// may be logged before "serving on" and is then among the lines read
+    /// while waiting for that one.
     fn wait_for_line(&mut self, text: &str) -> String {
+        if let Some(line) = self.lines.iter().find(|line| line.contains(text)) {
+            return line.clone();
+        }
         loop {
             let line = self
                 .log
