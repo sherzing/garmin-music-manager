@@ -1,8 +1,8 @@
 # Architecture
 
-_Living doc: the structure as built, updated at every slice fold-back. Last update: 2026-12-14, at the fold-back of slice 02._
+_Living doc: the structure as built, updated at every slice fold-back. Last update: 2026-12-15, with slice 04 (the desktop app) built._
 
-## One program
+## One core, two programs
 
 `gmm` is one Rust package: the library `garmin_music_manager` and the binary `gmm`. `gmm serve` reads the dotfile, scans the library in the background, holds the watch, and serves one page plus a JSON API on this computer (default `127.0.0.1:8377`). The page is plain HTML, CSS and JavaScript in `ui/`, embedded into the binary when it is built; there is no build step for it. The only outside program is `ffmpeg`, called to convert files the watch cannot play. Why this shape: [ADR 001](adr/001-one-rust-program-with-a-watch-port.md).
 
@@ -15,6 +15,13 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
                                                                               ├─ simulated watch (a folder)
                                                                               └─ real watch over USB (MTP)
 ```
+
+The same core runs in two programs:
+
+- **The terminal version**, `gmm serve`: the core plus nothing; the page is opened in a browser. It listens where the dotfile says.
+- **The desktop app**, `wristband` (the app "Wristband", in `desktop/`): the core plus its own window, which shows the same page in the system's web view (WKWebView on macOS, WebKitGTK on Linux). It always listens on this computer only, on port 8377 when that is free, else on a free port.
+
+`wristband` is a second package in the same workspace. The default build and `make check` leave it out, so the core and `gmm` build on a computer without the window libraries.
 
 ## Parts
 
@@ -34,9 +41,15 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 | Convert | `src/convert.rs` | Finds and runs ffmpeg, writes the Podcast or Audiobook genre on the copy that is sent, and removes every temp file. |
 | API | `src/api.rs`, `src/copy_api.rs`, `src/remove_api.rs` | The JSON endpoints and the embedded page. The list of endpoints is in `AGENTS.md`. The page's files carry a build (a hash of the three files) in their addresses and in the status. |
 | Guard | `src/guard.rs` | Refuses requests that do not come from the page itself: the `Host` must be this computer, and a change must be a same-origin JSON request. |
-| Page | `ui/` | Two panes: the watch on the left, the library with search, filters and the tray for copying and removing on the right. One tick per row serves both; every file and list in the watch pane has a tick as well. It polls the API and follows the watch without a reload. A page that is older than the app behind it reloads itself once when nothing is ticked, else it says so. |
+| Page | `ui/` | In the desktop app, the folders screen (the first-start screen, and "Folders" in the library pane) in place of the panes while it shows. Two panes: the watch on the left, the library with search, filters and the tray for copying and removing on the right. One tick per row serves both; every file and list in the watch pane has a tick as well. It polls the API and follows the watch without a reload. A page that is older than the app behind it reloads itself once when nothing is ticked, else it says so. |
 | Log | `src/log.rs` | Every line the program writes about the watch and about copies: what USB shows of the watch when it is lost or not offering its storage, and each copy started, refused, waiting, gone on and ended. Lines to stderr start with the UTC time, unless systemd's journal stamps them. Never the watch's serial number. |
 | Package | `packaging/` | `make package` makes an archive with the program and `setup.sh` for a computer of the same kind without Rust. The script stays below the home folder, needs no sudo, keeps an existing dotfile, and on macOS can start the app at login. |
+
+| Desktop core | `src/desktop.rs` | The desktop app without its window: `desktop::open` starts the core for the config file and says what the window has to show. It keeps one instance per config file (a lock file; a second start asks the first to come to the front and ends), shows the terminal version instead of starting a second core when one already runs on this computer, says whether quitting needs a question (a copy or a removal runs), and on quitting stops the job as an unplug would and lets go of the watch. Tested without any window. |
+| Folders | `src/folders.rs`, `src/config_writer.rs` | Choosing the library folders on the page, in the desktop app only: reads them, checks them, writes only the folder lists into the dotfile (every other setting, comment and the layout stay; temp file and rename; nothing written when nothing changed), and swaps the dotfile, the scan and the state as one unit while the app keeps running and the watch stays held. Refused while a copy or a removal runs, and always in the terminal version. |
+| Window | `desktop/` | The program `wristband`: one window titled "Wristband" on the core's page, the Mac's menu with Quit and the edit keys, the question before quitting during a job, the system's folder dialog for the page's "Choose", and `--self-check` (opens the window on a simulated watch and a small library it makes, reads from the page what it shows, opens "Folders" and reads that screen too, prints all of it as JSON). All decisions are in the desktop core; this program only shows. |
+| Installers | `packaging/build-release.sh`, `packaging/macos/`, `packaging/linux/`, `packaging/arch/`, `packaging/third-party-licenses.py` | `make dmg` (on a Mac), `make deb` and `make arch-package` (in containers) build the app and its installer and then check it: content, a clean install, the self-check from the installed program, removal and upgrade keeping the dotfile. The release build holds no home path and carries the notices of every package compiled in; a package outside the licence rule fails the build. |
+| Release build | `.github/workflows/release.yml`, `packaging/macos/signed-dmg.sh`, `packaging/macos/signing-setup.sh` | On a version tag, or started by hand, GitHub builds the three installers and attaches them with their checksums to a draft release; nothing is published. Signing and notarising the dmg is one more job that exists only once my signing setup is done and that waits for my approval. |
 
 `probe/` is a separate small program for finding out how the real watch behaves. It is not part of `gmm` and not part of `make check`.
 
@@ -44,7 +57,8 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 
 | What | Where | Notes |
 |---|---|---|
-| Dotfile | `~/.config/garmin-music-manager/config.toml` | Written by the user, one per computer. |
+| Dotfile | `~/.config/garmin-music-manager/config.toml` | Written by the user, one per computer. The desktop app's Folders screen writes the folder lists into it and nothing else. Both programs read the same file. |
+| Lock file | `config.toml.lock` beside the dotfile | Held by the running desktop app; it names where to ask that app to come to the front. |
 | State file | `<first music folder>/.garmin-music-manager/state.json` | Travels with the library, so every computer that mounts the library sees the same state. Falls back to the config folder when the library cannot be written. |
 | Library index | `~/.cache/garmin-music-manager/` | A cache; safe to delete. |
 | Temp files | `<system temp>/garmin-music-manager/` | Converted and tagged copies, removed after each send. |
@@ -58,7 +72,11 @@ page (ui/)  ⇄  HTTP API (api, copy_api) behind the guard
 - A removal takes two presses, and the second removes exactly what the plan showed or nothing: the plan's key is checked against the watch as it is then.
 - A copy replaces a list on the watch only when the state file records that this tool wrote it; a list from elsewhere is never touched by a copy, also when it has the name of a picked playlist. A removal writes a list this tool wrote again without a track that goes. A list from elsewhere goes only when I tick that list itself and say that the only copy may go.
 - The watch's identity file is never read into anything that is stored, logged or shown.
-- The API listens on this computer only, unless the dotfile names another address. It never listens on every address.
+- The API listens on this computer only, unless the dotfile names another address. It never listens on every address. The desktop app listens on this computer only, whatever the dotfile names.
+- One holder of the watch per computer: a second start of the desktop app brings the first window to the front, and with the terminal version already running the window shows that one instead of starting a second core.
+- Both programs let go of the watch before they end.
+- What is shipped is compiled only from packages under MIT, Apache-2.0 or BSD licences, plus one unchanged MPL-2.0 package the window libraries bring (`option-ext`); the build fails on anything else. The system's web view and toolkit are used as installed and are never shipped.
+- Nothing becomes public by a build: releases are drafts until I publish one.
 
 ## How the watch joins USB
 
@@ -79,7 +97,7 @@ Measured on the tactix 8 (software 24.20); the details are in `docs/sdlc/02-play
 
 ## Tests
 
-Tests exist only at six seams, each driven from outside:
+Tests exist only at these seams, each driven from outside:
 
 | Seam | Test files | Runs against |
 |---|---|---|
@@ -89,13 +107,21 @@ Tests exist only at six seams, each driven from outside:
 | Remove | `tests/remove.rs`, `tests/remove_playlists.rs` | Fixture library, simulated watch; ticks, the watch as seen and the state file in, plan and result out. |
 | HTTP API | `tests/http_*.rs` | The program started in the test, over real HTTP. |
 | Browser | `tests/browser/` | A headless Chromium driving the real page. |
+| Desktop core | `tests/desktop.rs`, `tests/http_folders.rs` | `desktop::open` in the test, with a simulated watch, over real HTTP; no window. |
+| Window | `wristband --self-check` (`make check-desktop`) | The real window on the system's web view: on the Mac, and on Linux under a virtual screen. |
+| Installers | `packaging/macos/check-dmg.sh`, `packaging/linux/check-deb.sh`, `packaging/arch/check-pkg.sh` | The built installer: on the Mac, and in clean Ubuntu 24.04, Ubuntu 26.04 and Arch containers. |
 
 `packaging/test-setup.sh` tests the package and its setup script against a throwaway home.
 
-`make check` runs the format check, the linter with warnings as errors, all tests, and the package test. It runs on Linux and macOS, locally and on GitHub.
+`make check` runs the format check, the linter with warnings as errors, all tests, the package test and the licence check. It runs on Linux and macOS, locally and on GitHub. `make check-desktop` does the same for the window program and needs the window libraries; on a Linux computer without them `make check-desktop-linux` runs it in a container.
 
 ## Not built yet
 
+- The desktop app has not been used by a person yet: opening it from the dmg on a Mac and from the launcher on the Ubuntu desktop, the question before quitting, the edit keys and the folder dialog as shown, and a copy and a removal through it on the real watch are my checks. Nothing was tried on an Omarchy machine.
+- The first-start screen and "Folders" are tested flow by flow in headless Chromium. In the system web views the self-check only opens the screen through "Folders" and reads its heading and fields; saving, refusals and the folder dialog are not driven there.
+- Signing and notarising the dmg has never run: it waits for my signing setup. Until then the dmg is signed ad hoc and macOS asks before it opens a downloaded copy.
+- The desktop app keeps no log file; started from a launcher its lines are not kept.
+- A part-file left by an unplug is not cleaned up if the folders are changed before the watch is back.
 - A copy through the app from a Linux library to the real watch has not been done; the watch port itself is checked against the real watch from Linux and from macOS.
 - Whether a wake brings the real watch in has not been tried with the app (it did with the system's own reset tool).
 - Title and artist for files on the watch that are not in the library: the watch reports them, the app does not read them yet.

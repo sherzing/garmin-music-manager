@@ -1,6 +1,6 @@
 # garmin-music-manager
 
-See what audio is on a Garmin watch, browse your own music library, and copy what you pick onto the watch over the USB cable. One program for Linux and macOS that serves a local web UI. No Garmin account and no Garmin desktop software.
+See what audio is on a Garmin watch, browse your own music library, and copy what you pick onto the watch over the USB cable. For Linux and macOS, two ways from the same code: `gmm serve`, which you use in a browser, and **Wristband**, the same thing as a desktop app with its own window. No Garmin account and no Garmin desktop software.
 
 **Status: copies to a real watch and removes from it.** Browsing, search, filters, the listening state, and the whole copy (plan, convert, copy, check, cancel, retry) are built and tested on Linux and macOS. The connection to a real watch over USB (MTP) is built and has copied to a tactix 8 from a Mac. From Linux (Ubuntu) it lists, sends, reads back and deletes on the same watch; a whole copy through the app from Linux has not been done yet. Playlists are built and show in the watch's playlist menu. Removing from the watch is built; on the real watch it has run with test files only so far.
 
@@ -9,6 +9,7 @@ See what audio is on a Garmin watch, browse your own music library, and copy wha
 - [Spec for slice 01](docs/sdlc/01-copy-to-watch/spec.md)
 - [Spec for slice 02, playlists](docs/sdlc/02-playlists/spec.md)
 - [Spec for slice 03, remove from the watch](docs/sdlc/03-remove-from-watch/spec.md)
+- [Spec for slice 04, the desktop app](docs/sdlc/04-desktop-app/spec.md)
 - [Decisions so far](docs/product/decided.md)
 
 Target watches: tactix 8, and anything from the fēnix 8 generation on. It handles local files only: what streaming providers store on the watch cannot be reached over the cable.
@@ -56,7 +57,33 @@ cd garmin-music-manager-<version>-macos-arm64
 
 `setup.sh` needs no sudo. It puts `gmm` into `~/.local/bin`, writes the config below from your answers when there is none, says whether it found ffmpeg, and can start the app at login (a LaunchAgent, logging to `~/Library/Logs/garmin-music-manager.log`). To update, run the new package's `setup.sh`: the config is kept. `./setup.sh --uninstall` removes the program and the login item and keeps the config and your library. `./setup.sh --help` lists the options for a run without questions.
 
+## Wristband, the desktop app
+
+Wristband shows the same page in its own window and needs no config file to start: on a first start it asks where your music is, and "Folders" changes that later. It uses the same config file as `gmm serve`, so the two can be used on the same computer; when `gmm serve` already runs, Wristband shows that one instead of starting a second.
+
+There is no public download yet. The installers are built from this repository:
+
+```sh
+make dmg              # on a Mac (Apple silicon): dist/Wristband-<version>-macos-arm64.dmg
+make deb              # Ubuntu 24.04 and newer:    dist/wristband_<version>_amd64.deb
+make arch-package     # Arch:                      dist/wristband-<version>-1-x86_64.pkg.tar.zst
+```
+
+`make dmg` needs Rust on the Mac. `make deb` and `make arch-package` build and check in containers and need Docker, nothing else. Each target installs what it built on a clean system and opens the window there before it says it is done.
+
+```sh
+sudo apt install ./dist/wristband_<version>_amd64.deb       # Ubuntu
+sudo pacman -U dist/wristband-<version>-1-x86_64.pkg.tar.zst   # Arch
+```
+
+On a Mac, open the dmg and drag Wristband to Applications. The dmg from `make dmg` is not signed with an Apple developer certificate: a copy that was downloaded has to be allowed once under System Settings, Privacy & Security, "Open Anyway".
+
+On Linux the installers use the system's web view (WebKitGTK 4.1) and GTK 3; ffmpeg is recommended, not required. Removing Wristband leaves your config and your library's state.
+
 ## Say where your library is
+
+Wristband writes this file for you (first start, "Folders"). For `gmm serve`, or to change other settings, edit it by hand.
+
 
 Write `~/.config/garmin-music-manager/config.toml`, on Linux and macOS alike (or pass `--config <file>`, or set `GMM_CONFIG`). Without it the app starts with an empty library and says where to create it.
 
@@ -122,8 +149,10 @@ WantedBy=default.target
 ## Develop
 
 ```sh
-make check                              # format check, lint, all tests
+make check                              # format check, lint, all tests, licence check
 make check-remote REMOTE=<ssh host>     # the same on another computer, for the other operating system
+make check-desktop                      # the same for Wristband's window program (needs the window libraries)
+make check-desktop-linux                # that check in a container, for a Linux computer without them
 cargo run -- serve --simulated-watch <folder>
 ```
 
@@ -132,3 +161,5 @@ cargo run -- serve --simulated-watch <folder>
 ## Licence
 
 [MIT](LICENSE). This is an independent project and is not affiliated with Garmin.
+
+The installers carry the licence notices of every package compiled in (`THIRD-PARTY-LICENSES.txt`). Those are MIT, Apache-2.0 or BSD licensed, plus one unchanged package under the Mozilla Public License 2.0; `make check` fails on anything else.

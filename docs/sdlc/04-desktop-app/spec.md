@@ -15,7 +15,7 @@ Words as in `docs/product/glossary.md`. New here: **Wristband** (the app's name)
 - **WA5** Closing the window or Quit ends the app. While a copy or a removal runs it asks first ("A copy is running. Quit and stop it?"). Quit stops the job as an unplug would: what was sent stays, the unfinished file is cleaned up at the next plug-in.
 - **WA6** On quitting, the app lets go of the watch (the session is closed) before it ends. The terminal version does the same when it is stopped.
 - **WA7** Cut, copy, paste and select-all work in the page's fields with the system's usual keys.
-- **WA8** `wristband --self-check` opens the window against a simulated watch and a small library it makes itself, reads from the page what it shows (title, watch name, number of rows, the web view's name), prints that as JSON and exits 0. If the page has not come up after 30 s it exits 1 with the reason. This is how a machine checks the window.
+- **WA8** `wristband --self-check` opens the window against a simulated watch and a small library it makes itself, reads from the page what it shows (title, watch name, number of rows, the web view's name), opens "Folders" and reads that screen too, prints all of it as JSON and exits 0. If the page has not come up after 30 s it exits 1 with the reason. This is how a machine checks the window.
 
 **First start and folders**
 - **WS1** With no config file, or one that names no folder, the window shows the first-start screen instead of an empty library: the music folder (it suggests `~/Music` when that exists) and, optional, podcast, audiobook and playlist folders. "Choose" opens the system's folder dialog. A path can also be typed.
@@ -23,7 +23,7 @@ Words as in `docs/product/glossary.md`. New here: **Wristband** (the app's name)
 - **WS3** A folder that does not exist or cannot be read is refused with its path and the reason, and nothing is written. With no folder at all, "Start" is off.
 - **WS4** "Folders" on the page opens the same screen with the current folders; saving scans again. Other settings and comments in an existing config file stay as they are.
 - **WS5** While a copy or a removal runs, the folders cannot be changed; the page says so.
-- **WS6** When the config file cannot be written, the page says so with the path, and the app goes on with what it had.
+- **WS6** When the config file cannot be written, the page says so with the path, and the app goes on with what it had. The same holds for a config file with another setting the app cannot read (edited by hand while the app ran): it is refused with the line, before a byte is written.
 - **WS7** Saving the same folders again changes no byte of the file.
 - **WS8** The terminal version offers none of this: its API refuses a change of folders and its page shows no "Folders". Its folders stay in the config file.
 

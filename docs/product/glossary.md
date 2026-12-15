@@ -44,6 +44,32 @@ _Avoid_: disconnect, drop, glitch
 A folder on the computer that stands in for the watch, for trying the app and for tests. The page marks it as simulated.
 _Avoid_: fake watch, mock, virtual watch
 
+## The app
+
+**Wristband**:
+The app's name, as a person sees it: on the window, in the launcher, on the installers.
+_Avoid_: Garmin Music Manager (the watch maker's name is in no app name), gmm (that is the terminal program)
+
+**Desktop app**:
+Wristband as a program with its own window (`wristband`). It shows the same page as the terminal version.
+_Avoid_: GUI, native app, client
+
+**Terminal version**:
+The same app started as `gmm serve` and used in a browser.
+_Avoid_: server, daemon, web version, backend
+
+**First-start screen**:
+What the desktop app shows instead of an empty library while no library folder is known: where the music is, and optionally podcasts, audiobooks and playlists.
+_Avoid_: wizard, onboarding, setup dialog
+
+**Folders**:
+The library folders, one list per kind and one for playlists, and the screen in the desktop app that changes them.
+_Avoid_: settings, preferences, sources
+
+**Installer**:
+The file a person installs the desktop app from: the dmg for a Mac, the deb for Ubuntu, the package for Arch.
+_Avoid_: bundle, binary, artifact
+
 ## Kinds
 
 **Kind**:
