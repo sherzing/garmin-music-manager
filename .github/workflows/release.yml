@@ -106,8 +106,47 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ needs.draft.outputs.name }}" dist/wristband-*-x86_64.pkg.tar.zst --clobber
 
+  # Signs the Mac app with the owner's Developer ID, has Apple notarise the
+  # dmg, and puts it in place of the unsigned one (spec WR2).
+  #
+  # It runs only once the repository variable WRISTBAND_SIGNING is "on"
+  # (packaging/macos/signing-setup.sh sets it when the secrets are in place),
+  # and it waits for the owner's approval: the certificate and the notary key
+  # are secrets of the environment "signing", which has a required reviewer.
+  # This workflow never runs for a pull request, so no change from a fork
+  # comes near them (WR3).
+  signed-dmg:
+    needs: [draft, dmg]
+    if: vars.WRISTBAND_SIGNING == 'on'
+    runs-on: macos-latest
+    environment: signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo --version
+      - name: Build, sign, notarise, staple and check
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: sh packaging/macos/signed-dmg.sh dist
+      - name: Put it in place of the unsigned dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.draft.outputs.name }}" dist/Wristband-*-macos-arm64.dmg --clobber
+
   notes:
-    needs: [draft, dmg, deb, arch]
+    needs: [draft, dmg, deb, arch, signed-dmg]
+    # Also when signing was skipped or failed: the unsigned dmg is there then,
+    # and the text says so.
+    if: ${{ !cancelled() && needs.dmg.result == 'success' && needs.deb.result == 'success' && needs.arch.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -118,11 +157,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ needs.draft.outputs.name }}
           VERSION: ${{ needs.draft.outputs.version }}
+          SIGNING: ${{ needs.signed-dmg.result == 'success' && 'signed' || 'unsigned' }}
         run: |
           mkdir files
           gh release download "$NAME" --dir files \
             --pattern "Wristband-*.dmg" --pattern "wristband_*.deb" --pattern "wristband-*.pkg.tar.zst"
           (cd files && sha256sum Wristband-*.dmg wristband_*.deb wristband-*.pkg.tar.zst >SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release upload "$NAME" files/SHA256SUMS.txt --clobber
-          sh packaging/release-notes.sh "$VERSION" "$(git rev-parse --short HEAD)" unsigned >notes.md
+          sh packaging/release-notes.sh "$VERSION" "$(git rev-parse --short HEAD)" "$SIGNING" >notes.md
           gh release edit "$NAME" --draft --notes-file notes.md
