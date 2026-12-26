@@ -6,7 +6,9 @@
 #   sh desktop/self-check.sh <wristband program>
 #
 # Where there is no screen (Linux without DISPLAY and WAYLAND_DISPLAY) the
-# app runs under a virtual one (xvfb-run).
+# app runs under a virtual one (xvfb-run). A Mac that gives this user no
+# screen (its login window is up, or the user is not the one at its screen)
+# cannot open a window at all: the check says so and stops.
 
 set -eu
 
@@ -19,5 +21,13 @@ if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
         exit 1
     }
     exec xvfb-run -a "$bin" --self-check
+fi
+if [ "$(uname -s)" = Darwin ]; then
+    # Only a clear "0" stops the check; if the question itself fails, go on.
+    screens=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.screens.count' 2>/dev/null || true)
+    if [ "$screens" = 0 ]; then
+        echo "self-check: this Mac gives this user no screen (its login window is up, or someone else is at its screen), so the window cannot open. Log in at the Mac's screen and run this again." >&2
+        exit 1
+    fi
 fi
 exec "$bin" --self-check
