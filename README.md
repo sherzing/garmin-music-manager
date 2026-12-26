@@ -115,6 +115,8 @@ gmm serve --simulated-watch <folder>    # the same, with a simulated watch
 
 Plain `gmm serve` looks for a Garmin watch on the USB cable. On the watch, USB Mode must be MTP (on a tactix 8: Watch Settings → System → Advanced → USB Mode), and no other program may hold it: on macOS quit Garmin Express and Android File Transfer; on Linux the user needs access to the USB device (a udev rule for vendor `091e`). After a copy, unplug the watch so it can index the new files.
 
+On a Mac laptop the system asks before a USB accessory new to it may connect ("Allow accessory to connect?"). The watch joins USB twice, first in Garmin's own mode and about a minute later as its music storage, so the first time the question comes twice. Until it is allowed the app says "No watch found". If the watch does not show after the second Allow, unplug it and plug it in again (seen once, on a Mac new to the watch).
+
 On a Linux desktop two more things can be in the way (seen on Ubuntu 26.04):
 
 - **The file manager takes the watch** as soon as it appears. The app then says "Another program holds the watch". Eject the watch in the file manager, or run `gio mount -l` to find its `mtp://` entry and `gio mount -u <that entry>`, then press Retry.

@@ -44,6 +44,7 @@ Words as in `docs/product/glossary.md`. New here: **Wristband** (the app's name)
 **Real checks**
 - **WX1** First, before any installer work (stop rule): the bare window shows the page on the Mac at home and on GitHub's Ubuntu runner under a virtual screen. Evidence: the self-check's output on both.
 - **WX2** Mine, on a Mac (D-103): download the dmg, drag the app to Applications, open it, choose my music folder, copy one item to the watch and remove it again.
+  - Found in this check on 2026-12-26 (bead garmin-music-manager-hit): on a Mac new to the watch, macOS asked twice to allow the accessory, the app said "No watch found" with hints that did not name that question, and the watch came in only when plugged in again. On a Mac the hints for a watch that is not found now name the question, that it can come twice, and the replug (D-120).
 - **WX3** Mine, on the Ubuntu desktop: install the deb, open Wristband from the launcher, see my library.
 
 ## Test seams

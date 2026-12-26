@@ -293,6 +293,26 @@ const CHECKS: [&str; 2] = [
     "USB Mode = MTP on the watch (Watch Settings > System > Advanced > USB Mode).",
 ];
 
+/// One more thing to check on a Mac. A Mac laptop asks before a USB
+/// accessory new to it may connect and keeps it off its USB list until
+/// then, so the app sees no watch. The watch joins USB twice, first in
+/// Garmin's own mode and then as its music storage, and the Mac takes these
+/// for two accessories: at the first plug-in it asks twice. Seen by the
+/// owner on 2026-12-26 (bead garmin-music-manager-hit): after the second
+/// question the watch showed only when plugged in again.
+const MAC_CHECK: &str = "If the Mac asks to allow the accessory, choose Allow. The first time \
+                         it can ask twice, about a minute apart. If the watch does not show \
+                         after that, unplug it and plug it in again.";
+
+/// The things to check when no watch is found, on a Mac (`mac`) or elsewhere.
+fn checks(mac: bool) -> Vec<&'static str> {
+    let mut checks = CHECKS.to_vec();
+    if mac {
+        checks.push(MAC_CHECK);
+    }
+    checks
+}
+
 /// What to do when the watch is plugged in but has not offered its music
 /// storage within the grace, in the order the cause is likeliest.
 const NOT_OFFERING_CHECKS: [&str; 3] = [
@@ -352,7 +372,7 @@ fn watch_status(seen: &Seen, simulated: bool) -> serde_json::Value {
         }),
         Seen::None => serde_json::json!({
             "state": "none", "simulated": simulated,
-            "message": "No watch found.", "checks": CHECKS,
+            "message": "No watch found.", "checks": checks(cfg!(target_os = "macos")),
         }),
         Seen::NotOffering {
             waiting,
@@ -361,7 +381,7 @@ fn watch_status(seen: &Seen, simulated: bool) -> serde_json::Value {
         } => not_offering_status(*waiting, *waking, wake_failed.as_deref(), simulated),
         Seen::Unplugged => serde_json::json!({
             "state": "unplugged", "simulated": simulated,
-            "message": "The watch was unplugged.", "checks": CHECKS,
+            "message": "The watch was unplugged.", "checks": checks(cfg!(target_os = "macos")),
         }),
         Seen::NotAnswering => serde_json::json!({
             "state": "not_answering", "simulated": simulated,
@@ -1103,5 +1123,28 @@ async fn listening_set(
             Json(serde_json::json!({ "listening": states })).into_response()
         }
         Err(error) => not_kept(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_a_mac_the_checks_for_no_watch_name_the_question_to_allow_the_accessory() {
+        let on_a_mac = checks(true);
+
+        assert_eq!(on_a_mac[..2], CHECKS, "the two checks come first");
+        assert_eq!(on_a_mac.len(), 3, "{on_a_mac:?}");
+        let third = on_a_mac[2];
+        assert!(third.contains("asks to allow the accessory"), "{third}");
+        assert!(third.contains("Allow"), "{third}");
+        assert!(third.contains("twice"), "{third}");
+        assert!(third.contains("unplug it and plug it in again"), "{third}");
+    }
+
+    #[test]
+    fn elsewhere_the_checks_for_no_watch_are_the_two() {
+        assert_eq!(checks(false), CHECKS.to_vec());
     }
 }
