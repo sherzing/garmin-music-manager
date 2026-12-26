@@ -965,10 +965,11 @@ async fn mark_finished_sets_the_state_for_everything_picked() {
     ui.close().await;
 }
 
-/// Spec W3: no watch is one line, then the two things to check, each on a
-/// line of its own; the library stays usable and Copy is off.
+/// Spec W3: no watch is one line, then the things to check, each on a line
+/// of its own (on a Mac a third: the question to allow the accessory); the
+/// library stays usable and Copy is off.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_watch_shows_one_line_and_the_two_checks_and_copy_is_off() {
+async fn no_watch_shows_one_line_and_the_checks_and_copy_is_off() {
     let ui = Ui::open(Setup {
         plugged_in: false,
         ..Setup::default()
@@ -985,6 +986,13 @@ async fn no_watch_shows_one_line_and_the_two_checks_and_copy_is_off() {
     );
     assert!(
         lines.iter().any(|l| l.starts_with("USB Mode = MTP")),
+        "{pane}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("If the Mac asks to allow the accessory")),
+        cfg!(target_os = "macos"),
         "{pane}"
     );
     pick(&ui, &["music:rain.mp3"]).await;

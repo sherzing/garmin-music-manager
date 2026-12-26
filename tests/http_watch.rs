@@ -13,6 +13,12 @@ use garmin_music_manager::watch::simulated::SimulatedWatch;
 use garmin_music_manager::watch::{NoWatch, WatchTiming};
 use serde_json::json;
 
+/// How many things to check the app names when it finds no watch: the two
+/// of spec W3 and, on a Mac, the system's question to allow the accessory.
+fn checks_for_no_watch() -> usize {
+    if cfg!(target_os = "macos") { 3 } else { 2 }
+}
+
 #[tokio::test]
 async fn with_no_watch_the_status_says_so_and_names_the_things_to_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -23,10 +29,8 @@ async fn with_no_watch_the_status_says_so_and_names_the_things_to_check() {
     assert_eq!(watch["simulated"], false);
     assert_eq!(watch["message"], "No watch found.");
     let checks = watch["checks"].as_array().unwrap();
-    // On a Mac one more: the system's question to allow the accessory.
-    let on_a_mac = cfg!(target_os = "macos");
-    assert_eq!(checks.len(), if on_a_mac { 3 } else { 2 }, "{checks:?}");
-    if on_a_mac {
+    assert_eq!(checks.len(), checks_for_no_watch(), "{checks:?}");
+    if cfg!(target_os = "macos") {
         assert!(
             checks[2]
                 .as_str()
@@ -456,7 +460,10 @@ async fn a_watch_unplugged_while_running_shows_as_unplugged_and_comes_back_when_
     let unplugged = wait_for_watch(&app, "unplugged").await;
 
     assert_eq!(unplugged["message"], "The watch was unplugged.");
-    assert_eq!(unplugged["checks"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        unplugged["checks"].as_array().unwrap().len(),
+        checks_for_no_watch()
+    );
     let (_, files) = common::get_json(&app, "/api/watch/files").await;
     assert_eq!(files["music"], json!([]));
     switches.plug_in();
