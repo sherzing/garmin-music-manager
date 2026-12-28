@@ -1245,10 +1245,11 @@ async fn without_ffmpeg_a_pick_that_needs_converting_is_marked_and_the_rest_copi
     ui.close().await;
 }
 
-/// 40 music files on the watch, plus the tagged episode.
+/// 40 music files on the watch, each a row of its own (directly in
+/// `Music/`), plus the tagged episode.
 fn a_full_watch() -> Vec<(String, &'static str)> {
     let mut files: Vec<(String, &'static str)> = (1..=40)
-        .map(|n| (format!("Music/Long Album/{n:02}.mp3"), "untagged.mp3"))
+        .map(|n| (format!("Music/{n:02}.mp3"), "untagged.mp3"))
         .collect();
     files.push(("Podcasts/Show/episode.mp3".into(), "episode.mp3"));
     files
@@ -3815,5 +3816,511 @@ async fn screenshots_of_the_folders_screen_for_the_review() {
     ui.wait_for_text("#libnotes", "No config file at").await;
     wait_listed(&ui, "mixtape").await;
     shot(&ui, &folder.join("8-terminal-version-no-config-file.png")).await;
+    ui.close().await;
+}
+
+// ---------- a folder on the watch as one row ----------
+
+const FIRST_LIGHT: &str = "Music/Band/First Light";
+
+/// The default watch with the album's three tracks in its folder (the
+/// FLAC one is not in the library), and a second file directly in `Music/`.
+fn an_album_on_the_watch() -> Setup {
+    let mut setup = Setup::default();
+    setup.on_watch.extend([
+        (format!("{FIRST_LIGHT}/evening.mp3"), "evening.mp3"),
+        (format!("{FIRST_LIGHT}/flac.flac"), "tagged.flac"),
+        ("Music/rain.mp3".into(), "rain.mp3"),
+        ("Music/loose.ogg".into(), "untagged.ogg"),
+    ]);
+    setup
+}
+
+/// The selector of the control `act` of the group in the watch folder
+/// `folder`.
+fn group(act: &str, folder: &str) -> String {
+    format!(
+        "#watch [data-act=\"{act}\"][data-id={}]",
+        harness::js_string(folder)
+    )
+}
+
+/// The text of the row of the group in `folder`, in lower case; "" when
+/// there is none.
+async fn group_row(ui: &Ui, folder: &str) -> String {
+    ui.eval(&format!(
+        "(b => b ? b.closest('.row').innerText.toLowerCase() : '')(document.querySelector({}))",
+        harness::js_string(&group("open-watch-group", folder))
+    ))
+    .await
+}
+
+/// An attribute of the control `act` of the group in `folder`; "" when
+/// there is no such control or attribute.
+async fn group_attr(ui: &Ui, act: &str, folder: &str, name: &str) -> String {
+    ui.eval(&format!(
+        "(b => (b && b.getAttribute({})) || '')(document.querySelector({}))",
+        harness::js_string(name),
+        harness::js_string(&group(act, folder))
+    ))
+    .await
+}
+
+/// Whether the watch pane has a tick for the file at `path`.
+async fn has_pane_tick(ui: &Ui, path: &str) -> bool {
+    ui.eval(&format!(
+        "!!document.querySelector({})",
+        harness::js_string(&pane_tick(path))
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_in_one_folder_on_the_watch_are_one_row_with_the_album_the_artist_the_count_and_the_size()
+ {
+    let ui = Ui::open(an_album_on_the_watch()).await;
+    ui.wait_for_text("#watch", "Episode One").await;
+
+    let row = group_row(&ui, FIRST_LIGHT).await;
+    assert!(row.starts_with("first light"), "{row}");
+    assert!(row.contains('▸'), "{row}");
+    assert!(
+        row.contains("fixture band · 3 tracks · 1 not in the library"),
+        "{row}"
+    );
+    // 1472 + 1472 + 12068 bytes.
+    assert!(row.contains("15.0 kb"), "{row}");
+    // The second line is shown whole in the narrow pane, on two lines when
+    // it must be: its end says how many files are not in the library.
+    let cut: bool = ui
+        .eval(&format!(
+            "(b => (s => s.scrollWidth > s.clientWidth)(b.querySelector('.sub')))(document.querySelector({}))",
+            harness::js_string(&group("open-watch-group", FIRST_LIGHT))
+        ))
+        .await;
+    assert!(!cut, "the group's second line is cut off: {row}");
+    // The tick is as easy to hit as a row's own: as high as the row and
+    // wider than its box.
+    let (wide, high, row_high): (f64, f64, f64) = ui
+        .eval(&format!(
+            "(b => [b.getBoundingClientRect().width, b.getBoundingClientRect().height,
+                    b.closest('.row').getBoundingClientRect().height])(document.querySelector({}))",
+            harness::js_string(&group("pick-watch-group", FIRST_LIGHT))
+        ))
+        .await;
+    assert!(
+        wide >= 30.0 && high >= row_high - 6.0,
+        "the group's tick is {wide} x {high} in a row {row_high} high"
+    );
+    assert_eq!(
+        group_attr(&ui, "open-watch-group", FIRST_LIGHT, "aria-expanded").await,
+        "false"
+    );
+    for file in ["morning.mp3", "evening.mp3", "flac.flac"] {
+        let path = format!("{FIRST_LIGHT}/{file}");
+        assert!(!has_pane_tick(&ui, &path).await, "{path} has a tick");
+    }
+    assert_eq!(row_text(&ui, "#watch", "Evening Song").await, "");
+    // A file alone in its folder and the files directly in Music/ are rows
+    // of their own.
+    for path in [MIXTAPE_ON_WATCH, "Music/rain.mp3", "Music/loose.ogg"] {
+        assert!(has_pane_tick(&ui, path).await, "{path} has no tick");
+    }
+    assert!(
+        row_text(&ui, "#watch", "Rain Song")
+            .await
+            .contains("other band")
+    );
+    // The label counts the files: the watch's limit counts files.
+    let watch = ui.text("#watch").await.to_lowercase();
+    assert!(watch.contains("music · 6"), "{watch}");
+    ui.close().await;
+}
+
+/// Whether the group in `folder` is open: its name says so.
+fn group_open(folder: &str) -> String {
+    format!(
+        "(b => b && b.getAttribute('aria-expanded') === 'true')(document.querySelector({}))",
+        harness::js_string(&group("open-watch-group", folder))
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_on_the_watch_opens_to_its_files_each_with_a_tick_and_stays_open_when_the_pane_is_drawn_again()
+ {
+    let ui = Ui::open(an_album_on_the_watch()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Episode One").await;
+
+    ui.click(&group("open-watch-group", FIRST_LIGHT)).await;
+
+    ui.wait_until("the album is open", &group_open(FIRST_LIGHT), FIVE_SECONDS)
+        .await;
+    let row = group_row(&ui, FIRST_LIGHT).await;
+    assert!(row.contains('▾') && !row.contains('▸'), "{row:?}");
+    let ticks = pane_ticks(&ui, false).await;
+    let album: Vec<&String> = ticks
+        .iter()
+        .filter(|p| p.starts_with(FIRST_LIGHT))
+        .collect();
+    assert_eq!(
+        album,
+        [
+            &format!("{FIRST_LIGHT}/evening.mp3"),
+            &format!("{FIRST_LIGHT}/flac.flac"),
+            &format!("{FIRST_LIGHT}/morning.mp3")
+        ]
+    );
+    let evening = row_text(&ui, "#watch", "Evening Song").await;
+    assert!(evening.contains("1.5 kb"), "{evening}");
+    // Each opened row is the file's own: here the FLAC one says it is not
+    // in the library, as the others are.
+    assert!(
+        row_text(&ui, "#watch", "Flac Song")
+            .await
+            .contains("not in the library")
+    );
+    assert!(!evening.contains("not in the library"), "{evening}");
+
+    // Drawn again after a tick and after a copy, it stays open.
+    ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
+    ui.wait_until(
+        "the mixtape is ticked",
+        &format!(
+            "document.querySelector({}).getAttribute('aria-pressed') === 'true'",
+            harness::js_string(&pane_tick(MIXTAPE_ON_WATCH))
+        ),
+        FIVE_SECONDS,
+    )
+    .await;
+    assert!(ui.eval::<bool>(&group_open(FIRST_LIGHT)).await);
+    ui.click(&pane_tick(MIXTAPE_ON_WATCH)).await;
+    pick(&ui, &["audiobook:Book"]).await;
+    ui.wait_for_text("#tray", "free after the copy").await;
+    ui.click_button("#tray", "Copy to the watch").await;
+    ui.wait_for_text("#tray", "1 of 1 copied.").await;
+    ui.wait_until(
+        "the watch pane counts the book",
+        "document.querySelector('#watch').innerText.toLowerCase().includes('audiobooks · 1')",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert!(ui.eval::<bool>(&group_open(FIRST_LIGHT)).await);
+    assert!(has_pane_tick(&ui, &format!("{FIRST_LIGHT}/morning.mp3")).await);
+
+    ui.click(&group("open-watch-group", FIRST_LIGHT)).await;
+
+    ui.wait_until(
+        "the album is closed",
+        &format!("!{}", group_open(FIRST_LIGHT)),
+        FIVE_SECONDS,
+    )
+    .await;
+    assert!(!has_pane_tick(&ui, &format!("{FIRST_LIGHT}/morning.mp3")).await);
+    ui.close().await;
+}
+
+/// Waits until the group's tick in `folder` is `pressed` ("true", "mixed",
+/// "false").
+async fn wait_group_tick(ui: &Ui, folder: &str, pressed: &str) {
+    ui.wait_until(
+        &format!("the tick of {folder} is {pressed}"),
+        &format!(
+            "(b => b && b.getAttribute('aria-pressed') === {})(document.querySelector({}))",
+            harness::js_string(pressed),
+            harness::js_string(&group("pick-watch-group", folder))
+        ),
+        FIVE_SECONDS,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tick_of_a_folder_on_the_watch_ticks_all_its_files_and_they_can_be_removed() {
+    let ui = Ui::open(an_album_on_the_watch()).await;
+    wait_listed(&ui, "First Light").await;
+    ui.wait_for_text("#watch", "Episode One").await;
+    let album = [
+        format!("{FIRST_LIGHT}/evening.mp3"),
+        format!("{FIRST_LIGHT}/flac.flac"),
+        format!("{FIRST_LIGHT}/morning.mp3"),
+    ];
+    assert_eq!(
+        group_attr(&ui, "pick-watch-group", FIRST_LIGHT, "aria-label").await,
+        "Tick all of First Light"
+    );
+
+    ui.click(&group("pick-watch-group", FIRST_LIGHT)).await;
+
+    wait_group_tick(&ui, FIRST_LIGHT, "true").await;
+    // The FLAC track is the watch's only copy: it goes with its own tick.
+    ui.wait_for_text("#tray-remove", "The watch holds the only copy")
+        .await;
+    ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
+    ui.wait_for_text("#tray-remove", "3 files to remove.").await;
+    ui.click(&group("open-watch-group", FIRST_LIGHT)).await;
+    ui.wait_until("the album is open", &group_open(FIRST_LIGHT), FIVE_SECONDS)
+        .await;
+    assert_eq!(pane_ticks(&ui, true).await, album);
+    // One file unticked: the group is partly ticked and says so.
+    ui.click(&pane_tick(&album[0])).await;
+    wait_group_tick(&ui, FIRST_LIGHT, "mixed").await;
+    let row = group_row(&ui, FIRST_LIGHT).await;
+    assert!(row.contains("2 of 3 tracks ticked"), "{row}");
+    ui.wait_for_text("#tray-remove", "1 file to remove.").await;
+    // Partly ticked, a click ticks all; all ticked, a click unticks all.
+    ui.click(&group("pick-watch-group", FIRST_LIGHT)).await;
+    wait_group_tick(&ui, FIRST_LIGHT, "true").await;
+    ui.click(&group("pick-watch-group", FIRST_LIGHT)).await;
+    wait_group_tick(&ui, FIRST_LIGHT, "false").await;
+    assert!(pane_ticks(&ui, true).await.is_empty());
+    let row = group_row(&ui, FIRST_LIGHT).await;
+    assert!(row.contains("fixture band · 3 tracks"), "{row}");
+
+    // Ticked again, the group goes from the watch.
+    ui.click(&group("pick-watch-group", FIRST_LIGHT)).await;
+    ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
+    ui.wait_for_text("#tray-remove", "3 files to remove.").await;
+    wait_button_on(&ui, "Remove from the watch").await;
+    ui.watch.hold_deletes(true);
+    ui.click_button("#tray-remove", "Remove from the watch")
+        .await;
+    ui.click_button("#tray-remove", "Yes, remove 3 files").await;
+    // While the removal runs the group's tick is off, like every tick, and
+    // its name still opens and closes it.
+    wait_for_a_held_delete(&ui).await;
+    ui.wait_until(
+        "the group's tick is off while the removal runs",
+        &format!(
+            "(b => b && b.disabled)(document.querySelector({}))",
+            harness::js_string(&group("pick-watch-group", FIRST_LIGHT))
+        ),
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.click(&group("open-watch-group", FIRST_LIGHT)).await;
+    ui.wait_until(
+        "the album closes while the removal runs",
+        &format!("!{}", group_open(FIRST_LIGHT)),
+        FIVE_SECONDS,
+    )
+    .await;
+    ui.watch.hold_deletes(false);
+    ui.wait_for_text("#tray", "3 of 3 removed.").await;
+    for path in &album {
+        assert!(!on_the_watch(&ui, path), "{path} is still on the watch");
+    }
+    ui.wait_until(
+        "the album's row is gone",
+        &format!(
+            "!document.querySelector({})",
+            harness::js_string(&group("open-watch-group", FIRST_LIGHT))
+        ),
+        FIVE_SECONDS,
+    )
+    .await;
+    assert!(has_pane_tick(&ui, MIXTAPE_ON_WATCH).await);
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_on_the_watch_without_one_album_is_named_by_the_folder_and_names_its_various_artists()
+ {
+    // No "/" in it, so it can be a folder name too.
+    const HOSTILE: &str = r#"<img src=x onerror="window.__ran=1">"#;
+    let mut setup = Setup::default();
+    setup.on_watch.extend([
+        ("Music/Tapes/Demo/a.mp3".into(), "untagged.mp3"),
+        ("Music/Tapes/Demo/b.mp3".into(), "untagged.mp3"),
+        ("Music/Mix/Summer/morning.mp3".into(), "morning.mp3"),
+        ("Music/Mix/Summer/rain.mp3".into(), "rain.mp3"),
+        (format!("Music/{HOSTILE}/a.mp3"), "untagged.mp3"),
+        (format!("Music/{HOSTILE}/b.mp3"), "untagged.mp3"),
+    ]);
+    setup.prepare = Some(Box::new(|watch| {
+        for file in ["1.mp3", "2.mp3"] {
+            let track = common::put(
+                watch.folder(),
+                &format!("Music/Tagged/{file}"),
+                "morning.mp3",
+            );
+            common::set_tags(&track, HOSTILE, HOSTILE, HOSTILE);
+        }
+    }));
+    let ui = Ui::open(setup).await;
+    ui.wait_for_text("#watch", "Episode One").await;
+
+    let demo = group_row(&ui, "Music/Tapes/Demo").await;
+    assert!(demo.starts_with("demo"), "{demo}");
+    assert!(demo.contains("2 tracks · not in the library"), "{demo}");
+    let summer = group_row(&ui, "Music/Mix/Summer").await;
+    assert!(summer.starts_with("summer"), "{summer}");
+    assert!(summer.contains("various artists · 2 tracks"), "{summer}");
+    // Opened, each track names its artist.
+    ui.click(&group("open-watch-group", "Music/Mix/Summer"))
+        .await;
+    ui.wait_until(
+        "the mix is open",
+        &group_open("Music/Mix/Summer"),
+        FIVE_SECONDS,
+    )
+    .await;
+    assert!(
+        row_text(&ui, "#watch", "Morning Song")
+            .await
+            .contains("fixture band")
+    );
+    assert!(
+        row_text(&ui, "#watch", "Rain Song")
+            .await
+            .contains("other band")
+    );
+    // A folder name or tags that look like HTML are text, closed and open.
+    let closed = r#"#watch [data-act="open-watch-group"][aria-expanded="false"]"#;
+    for left in (0..3).rev() {
+        ui.click(closed).await;
+        ui.wait_until(
+            &format!("{left} groups are closed"),
+            &format!(
+                "document.querySelectorAll({}).length === {left}",
+                harness::js_string(closed)
+            ),
+            FIVE_SECONDS,
+        )
+        .await;
+    }
+    let rows: Vec<String> = ui
+        .eval("[...document.querySelectorAll('#watch .row')].map(r => r.innerText)")
+        .await;
+    let shown = rows.iter().filter(|r| r.contains("<img src=x")).count();
+    // The folder's row, the tagged group's row and its two tracks.
+    assert_eq!(shown, 4, "{rows:#?}");
+    assert!(
+        !ui.eval::<bool>("window.__ran !== undefined").await,
+        "a name or tag ran as script"
+    );
+    let planted: i64 = ui
+        .eval("document.querySelectorAll('img[src=\"x\"]').length")
+        .await;
+    assert_eq!(planted, 0, "a name or tag became an element");
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_episodes_of_one_show_and_the_files_of_one_book_are_one_row_each() {
+    let mut setup = Setup::default();
+    setup.on_watch.extend([
+        ("Podcasts/Show/chat.mp3".into(), "untagged.mp3"),
+        ("Audiobooks/Book/01.m4b".into(), "book.m4b"),
+        ("Audiobooks/Book/02.m4b".into(), "untagged.m4b"),
+    ]);
+    let ui = Ui::open(setup).await;
+    ui.wait_for_text("#watch", "Simulated watch").await;
+    ui.wait_until(
+        "the pane shows the show",
+        &format!(
+            "!!document.querySelector({})",
+            harness::js_string(&group("open-watch-group", "Podcasts/Show"))
+        ),
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // Only one of the episodes carries the show's name: named by the folder.
+    let show = group_row(&ui, "Podcasts/Show").await;
+    assert!(show.starts_with("show"), "{show}");
+    assert!(show.contains("2 episodes"), "{show}");
+    assert!(!show.contains("not in the library"), "{show}");
+    let book = group_row(&ui, "Audiobooks/Book").await;
+    assert!(book.starts_with("book"), "{book}");
+    assert!(book.contains("2 files · 1 not in the library"), "{book}");
+    let watch = ui.text("#watch").await.to_lowercase();
+    assert!(watch.contains("podcasts · 2"), "{watch}");
+    assert!(watch.contains("audiobooks · 2"), "{watch}");
+
+    // Partly ticked, it counts in episodes too.
+    ui.click(&group("pick-watch-group", "Podcasts/Show")).await;
+    wait_group_tick(&ui, "Podcasts/Show", "true").await;
+    ui.click(&group("open-watch-group", "Podcasts/Show")).await;
+    ui.click(&pane_tick("Podcasts/Show/chat.mp3")).await;
+    wait_group_tick(&ui, "Podcasts/Show", "mixed").await;
+    let show = group_row(&ui, "Podcasts/Show").await;
+    assert!(show.contains("1 of 2 episodes ticked"), "{show}");
+    ui.close().await;
+}
+
+/// The rows at the top of the watch pane's section of `kind`.
+async fn top_rows(ui: &Ui, kind: &str) -> i64 {
+    ui.eval(&format!(
+        "document.querySelectorAll('#watch details[data-kind=\"{kind}\"] .list > .row:not(.child)').length"
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_section_folds_by_its_rows_so_one_folder_of_40_files_is_open_as_one_row() {
+    let ui = Ui::open(Setup {
+        on_watch: (1..=40)
+            .map(|n| (format!("Music/Long Album/{n:02}.mp3"), "untagged.mp3"))
+            .collect(),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "40 of about 500 audio files")
+        .await;
+
+    let open: bool = ui
+        .eval("document.querySelector('#watch details[data-kind=\"music\"]').open")
+        .await;
+    assert!(open, "the music section is folded");
+    assert_eq!(top_rows(&ui, "music").await, 1);
+    let row = group_row(&ui, "Music/Long Album").await;
+    assert!(row.contains("40 tracks"), "{row}");
+    assert!(
+        ui.text("#watch")
+            .await
+            .to_lowercase()
+            .contains("music · 40")
+    );
+    ui.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_watch_of_500_tracks_in_10_folders_shows_10_rows_and_opens_one_to_its_50() {
+    let ui = Ui::open(Setup {
+        on_watch: (1..=10)
+            .flat_map(|a| {
+                (1..=50).map(move |n| (format!("Music/Album {a:02}/{n:02}.mp3"), "untagged.mp3"))
+            })
+            .collect(),
+        ..Setup::default()
+    })
+    .await;
+    ui.wait_for_text("#watch", "500 of about 500 audio files")
+        .await;
+    ui.wait_until(
+        "the music section shows 10 rows",
+        "document.querySelectorAll('#watch details[data-kind=\"music\"][open] .list > .row').length === 10",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        ui.text("#watch")
+            .await
+            .to_lowercase()
+            .contains("music · 500")
+    );
+
+    ui.click(&group("open-watch-group", "Music/Album 03")).await;
+
+    ui.wait_until(
+        "the third album shows its 50 tracks",
+        "document.querySelectorAll('#watch details[data-kind=\"music\"] .row.child [data-act=\"pick-watch\"]').length === 50",
+        FIVE_SECONDS,
+    )
+    .await;
+    assert_eq!(top_rows(&ui, "music").await, 10);
+    assert!(has_pane_tick(&ui, "Music/Album 03/50.mp3").await);
     ui.close().await;
 }

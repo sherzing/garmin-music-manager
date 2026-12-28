@@ -108,6 +108,20 @@ span.bad{color:var(--bad)}
 .A .tray{position:sticky;bottom:0;background:var(--panel);padding-bottom:4px;margin-bottom:-4px}
 .A .wl .row{grid-template-columns:minmax(0,1fr) 74px;gap:10px}
 .A .wl .row.wlist{grid-template-columns:minmax(0,1fr)}
+/* A folder on the watch as one row: its name opens it. The tick is as high
+   as the row and reaches its left edge, so it is as easy to hit as a row's
+   own; the text starts where every row's does. */
+.gpick{display:grid;grid-template-columns:auto minmax(0,1fr);min-width:0}
+.gpick .tick{background:none;border:0;padding:0 14px 0 8px;margin-left:-8px;display:flex;align-items:center}
+.gpick .tick[disabled]{cursor:default}
+.row.group .name{display:block;background:none;border:0;text-align:left;padding:6px 0;min-width:0;color:var(--muted)}
+.some .box{border-color:var(--accent)}
+.row.group .tl{display:flex;gap:6px;min-width:0}
+.row.group .tl .t{min-width:0}
+.row.group .mark{flex:none;color:var(--faint)}
+/* Its second line ends with the count: wrapped between its parts, never cut. */
+.row.group .sub{white-space:normal}
+.row.group .sub .part{white-space:nowrap}
 details>summary.label{cursor:pointer;list-style:none;border-radius:4px}
 details>summary.label::-webkit-details-marker{display:none}
 details>summary.label::after{content:" \25B8";font-weight:400}

@@ -118,6 +118,7 @@ const S = {
   stopping: false,
   problems: new Map(), // what failed -> the error's text: one line each
   folds: new Map(),    // kind -> whether its watch section is open, once the user chose
+  watchOpen: new Set(), // the watch pane's groups opened to their files, as groupKey gives
   folders: null,       // the last /api/folders
   screen: null,        // the folders screen while it shows (see openScreen)
 };
@@ -169,10 +170,11 @@ const WATCH_STATE_LABEL = {
   not_answering: 'Not answering', failed: 'Failed', not_offering: 'Not offering its storage',
 };
 
-// A full watch holds hundreds of files: a kind with more than this many is
-// folded to its count until opened. A section the user opened or folded
-// stays so.
+// A full watch holds hundreds of files: a kind with more than this many
+// rows (groups and files alone) is folded to its count until opened. A
+// section the user opened or folded stays so.
 const FOLD_OVER = 30;
+const KIND_WORDS = {music: ['track', 'tracks'], podcast: ['episode', 'episodes'], audiobook: ['file', 'files']};
 
 function watchHead(w) {
   const plugged = w.state === 'plugged_in';
@@ -217,6 +219,64 @@ function watchRow(f) {
   return `<div class="row${S.watchPicks.has(f.path) ? ' picked' : ''}${busy() ? ' onw' : ''}">${watchTick(f.path, text)}<span class="meta">${size(f.size)}</span></div>`;
 }
 
+const folderOf = path => path.slice(0, path.lastIndexOf('/'));
+const groupKey = (kind, folder) => `${kind}:${folder}`;
+
+/** The rows of a kind's section, in the order of `files`: a group of the
+ * files of one folder below the kind's folder, where its first file stands,
+ * when the folder holds 2 or more; every other file on its own. */
+function watchRows(files) {
+  const count = new Map();
+  for (const f of files) count.set(folderOf(f.path), (count.get(folderOf(f.path)) || 0) + 1);
+  const groups = new Map();
+  const rows = [];
+  for (const f of files) {
+    const folder = folderOf(f.path);
+    if (folder.split('/').length < 2 || count.get(folder) < 2) rows.push({file: f});
+    else if (groups.has(folder)) groups.get(folder).files.push(f);
+    else { const g = {folder, files: [f]}; groups.set(folder, g); rows.push(g); }
+  }
+  return rows;
+}
+
+/** The value of tag `key` when all of `files` carry the same non-empty one. */
+function shared(files, key) {
+  const v = files[0][key];
+  return v && files.every(f => f[key] === v) ? v : '';
+}
+
+/** A group's row: its title, artist, count and size, opening to its files. */
+function watchGroupRow(kind, g) {
+  const title = shared(g.files, 'album') || fileName(g.folder);
+  const artist = shared(g.files, 'artist');
+  const artists = new Set(g.files.map(f => f.artist).filter(Boolean));
+  const away = g.files.filter(f => !f.in_library).length;
+  const n = g.files.length;
+  const ticks = g.files.filter(f => S.watchPicks.has(f.path)).length;
+  const by = artist && artist !== title ? artist : artists.size > 1 ? 'Various artists' : '';
+  // The line may wrap, but only between its parts: each is kept whole.
+  const sub = (ticks && ticks < n ? [`${ticks} of ${plural(n, ...KIND_WORDS[kind])} ticked`]
+    : [by, plural(n, ...KIND_WORDS[kind]), away === n ? 'not in the library' : away ? `${away} not in the library` : ''])
+    .filter(Boolean).map((part, i, parts) => `<span class="part">${esc(part)}${i < parts.length - 1 ? ' ·' : ''}</span>`).join(' ');
+  const open = S.watchOpen.has(groupKey(kind, g.folder));
+  const state = ticks === n ? 'true' : ticks ? 'mixed' : 'false';
+  const row = `<div class="row group${ticks === n ? ' picked' : ticks ? ' some' : ''}${busy() ? ' onw' : ''}">
+    <span class="gpick"><button class="tick" data-act="pick-watch-group" data-id="${esc(g.folder)}" aria-pressed="${state}"
+      aria-label="Tick all of ${esc(title)}"${busy() ? ' disabled' : ''}><span class="box"></span></button><button class="name" data-act="open-watch-group" data-id="${esc(g.folder)}" aria-expanded="${open}">
+    <span class="tl"><span class="t">${esc(title)}</span><span class="mark">${open ? '▾' : '▸'}</span></span><span class="sub">${sub}</span></button></span>
+    <span class="meta">${size(g.files.reduce((s, f) => s + f.size, 0))}</span></div>`;
+  return open ? row + g.files.map(f => watchChildRow(f, artists.size > 1, away < n)).join('') : row;
+}
+
+/** A file of an opened group. Its second line says only what the group's
+ * row does not: its artist among various, or that it alone is not in the
+ * library. */
+function watchChildRow(f, various, someIn) {
+  const sub = [various ? f.artist : '', !f.in_library && someIn ? 'not in the library' : ''].filter(Boolean).map(esc).join(' · ');
+  const text = `<span class="t">${esc(f.title || fileName(f.path))}</span>${sub ? `<span class="sub">${sub}</span>` : ''}`;
+  return `<div class="row child${S.watchPicks.has(f.path) ? ' picked' : ''}${busy() ? ' onw' : ''}">${watchTick(f.path, text)}<span class="meta">${size(f.size)}</span></div>`;
+}
+
 /** A playlist on the watch: its name and number of tracks, and whether
  * another tool put it there. */
 function watchListRow(l) {
@@ -248,10 +308,11 @@ function renderWatch() {
     html += storage(w, files) + unreadable(w);
     for (const kind of ['music', 'podcast', 'audiobook']) {
       const list = files ? files[kind] : [];
-      const open = S.folds.has(kind) ? S.folds.get(kind) : list.length <= FOLD_OVER;
+      const rows = watchRows(list);
+      const open = S.folds.has(kind) ? S.folds.get(kind) : rows.length <= FOLD_OVER;
       html += `<hr class="sep"><details data-kind="${kind}"${open ? ' open' : ''}>
         <summary class="label" data-act="fold" data-value="${kind}">${KIND_LABEL[kind]} <span>· ${list.length}</span></summary>
-        <div class="list wl">${list.map(watchRow).join('')}</div></details>`;
+        <div class="list wl">${rows.map(r => r.file ? watchRow(r.file) : watchGroupRow(kind, r)).join('')}</div></details>`;
     }
     const lists = files ? files.playlists || [] : [];
     const open = S.folds.has('playlists') ? S.folds.get('playlists') : lists.length <= FOLD_OVER;
@@ -937,12 +998,25 @@ function ticksChanged() {
 }
 
 /** Ticks or unticks a file or list in the watch pane by its watch path
- * (spec RV4). The tick of "The watch holds the only copy" goes back to off. */
+ * (spec RV4). */
 function toggleWatchPick(path) {
+  setWatchPicks([path], !S.watchPicks.has(path));
+}
+
+/** The tick of a group in the watch pane: ticks all its files unless all
+ * are ticked, then unticks them all. */
+function toggleWatchGroup(kind, folder) {
+  const paths = S.watchFiles[kind].map(f => f.path).filter(p => folderOf(p) === folder);
+  setWatchPicks(paths, !paths.every(p => S.watchPicks.has(p)));
+}
+
+/** Ticks (`on`) or unticks the watch paths `paths`, then asks for the plan
+ * once. The tick of "The watch holds the only copy" goes back to off. */
+function setWatchPicks(paths, on) {
   if (busy()) return;
   if (S.copy) S.copy = null;
   if (S.removal) S.removal = null;
-  S.watchPicks.has(path) ? S.watchPicks.delete(path) : S.watchPicks.add(path);
+  for (const p of paths) on ? S.watchPicks.add(p) : S.watchPicks.delete(p);
   S.onlyCopies = false;
   ticksChanged();
   renderWatch();
@@ -1358,6 +1432,7 @@ function renderProblem() {
 const actions = {
   pick: b => togglePick(b.dataset.id),
   'pick-watch': b => toggleWatchPick(b.dataset.id),
+  'pick-watch-group': b => toggleWatchGroup(b.closest('details').dataset.kind, b.dataset.id),
   filter(b) {
     S.filters[b.dataset.group] = b.dataset.value;
     if (!hasListening()) S.filters.listening = 'any';
@@ -1457,6 +1532,11 @@ const actions = {
   async step(b) {
     const {id, listening} = await api.step(b.dataset.id);
     await showListening({[id]: listening});
+  },
+  'open-watch-group'(b) {
+    const key = groupKey(b.closest('details').dataset.kind, b.dataset.id);
+    S.watchOpen.has(key) ? S.watchOpen.delete(key) : S.watchOpen.add(key);
+    renderWatch();
   },
   fold(b) {
     // The click opens or folds the section after this.

@@ -80,6 +80,10 @@ _Avoid_: type, category, genre
 A set of music tracks that belong together; the usual unit I copy for music.
 _Avoid_: release, record, folder
 
+**Watch folder**:
+A folder on the watch below Music, Podcasts or Audiobooks. A copy gives each album, show and book its own; the watch pane shows the files of one as a single row that opens.
+_Avoid_: directory, group
+
 **Track**:
 A single piece of music.
 _Avoid_: song, title, file
