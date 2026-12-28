@@ -803,3 +803,354 @@ fn a_folder_the_watch_refuses_to_list_while_tidying_up_is_skipped_and_the_remova
     );
     assert!(s.on_watch().is_empty());
 }
+
+// ---------- a watch folder ticked whole ----------
+
+/// The watch folder the copy puts the album in.
+const ALBUM_FOLDER: &str = "Music/Fixture Band/First Light";
+
+#[test]
+fn a_watch_folder_ticked_whole_by_its_files_is_one_item_named_by_the_album_its_files_agree_on() {
+    let s = setup();
+    s.copy(&[ALBUM]);
+
+    let plan = s.plan(&with_paths(
+        ids(&[]),
+        &[MORNING_ON_WATCH, EVENING_ON_WATCH],
+        false,
+    ));
+
+    assert_eq!(
+        items(&plan),
+        [(
+            ALBUM_FOLDER.to_string(),
+            "First Light".to_string(),
+            vec![MORNING_ON_WATCH.to_string(), EVENING_ON_WATCH.to_string()]
+        )]
+    );
+    assert_eq!(plan.items[0].kind, library::Kind::Music);
+    assert_eq!((plan.files, plan.bytes), (2, 2 * 32_768));
+    assert_eq!(plan.message, "2 files to remove. 65.5 kB comes free.");
+}
+
+#[test]
+fn a_watch_folder_ticked_partly_is_one_item_per_file_named_by_its_file_name() {
+    let s = setup();
+    s.copy(&[ALBUM]);
+    s.watch
+        .put_foreign_fixture(&format!("{ALBUM_FOLDER}/3.mp3"), "untagged.mp3");
+
+    let plan = s.plan(&with_paths(
+        ids(&[]),
+        &[MORNING_ON_WATCH, EVENING_ON_WATCH],
+        false,
+    ));
+
+    assert_eq!(
+        items(&plan),
+        [
+            (
+                MORNING_ON_WATCH.to_string(),
+                "1.mp3".to_string(),
+                vec![MORNING_ON_WATCH.to_string()]
+            ),
+            (
+                EVENING_ON_WATCH.to_string(),
+                "2.mp3".to_string(),
+                vec![EVENING_ON_WATCH.to_string()]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_watch_folder_whose_files_do_not_agree_on_an_album_is_named_by_its_last_part() {
+    let s = setup();
+    // Another tool put two library tracks of two albums in one folder.
+    s.watch
+        .put_foreign_fixture("Music/Mix/Summer/morning.mp3", "morning.mp3");
+    s.watch
+        .put_foreign_fixture("Music/Mix/Summer/rain.mp3", "rain.mp3");
+
+    let plan = s.plan(&with_paths(
+        ids(&[]),
+        &["Music/Mix/Summer/morning.mp3", "Music/Mix/Summer/rain.mp3"],
+        false,
+    ));
+
+    assert_eq!(
+        items(&plan),
+        [(
+            "Music/Mix/Summer".to_string(),
+            "Summer".to_string(),
+            vec![
+                "Music/Mix/Summer/morning.mp3".to_string(),
+                "Music/Mix/Summer/rain.mp3".to_string()
+            ]
+        )]
+    );
+}
+
+/// The only copies of a plan as (id, name, watch paths of their files).
+fn only_copies(plan: &Plan) -> Vec<(String, String, Vec<String>)> {
+    items(&Plan {
+        items: plan.only_copies.items.clone(),
+        ..plan.clone()
+    })
+}
+
+#[test]
+fn a_watch_folder_of_files_only_the_watch_holds_ticked_whole_is_one_only_copy_that_goes_only_with_that_tick()
+ {
+    let s = setup();
+    s.copy(&[RAIN]);
+    // Untagged: the folder's last part names it.
+    s.watch
+        .put_foreign_fixture("Music/Tapes/Demo/a.mp3", "untagged.mp3");
+    s.watch
+        .put_foreign_fixture("Music/Tapes/Demo/b.mp3", "untagged.ogg");
+    let demo = ["Music/Tapes/Demo/a.mp3", "Music/Tapes/Demo/b.mp3"];
+
+    let without = s.plan(&with_paths(ids(&[RAIN]), &demo, false));
+
+    assert_eq!(
+        only_copies(&without),
+        [(
+            "Music/Tapes/Demo".to_string(),
+            "Demo".to_string(),
+            demo.map(String::from).to_vec()
+        )]
+    );
+    assert_eq!(without.files, 1);
+
+    let with = s.plan(&with_paths(ids(&[RAIN]), &demo, true));
+
+    assert_eq!(with.only_copies.items, without.only_copies.items);
+    assert_eq!(with.files, 3);
+}
+
+#[test]
+fn a_watch_folder_ticked_whole_with_files_of_both_kinds_is_one_item_in_each_part_and_a_part_of_one_file_names_that_file()
+ {
+    let s = setup();
+    s.copy(&[ALBUM]);
+    // Of the same album, but not in the library: the watch's only copy.
+    let flac = format!("{ALBUM_FOLDER}/flac.flac");
+    s.watch.put_foreign_fixture(&flac, "tagged.flac");
+    let picks = with_paths(ids(&[]), &[MORNING_ON_WATCH, &flac, EVENING_ON_WATCH], true);
+
+    let plan = s.plan(&picks);
+
+    assert_eq!(
+        items(&plan),
+        [(
+            ALBUM_FOLDER.to_string(),
+            "First Light".to_string(),
+            vec![MORNING_ON_WATCH.to_string(), EVENING_ON_WATCH.to_string()]
+        )]
+    );
+    assert_eq!(
+        only_copies(&plan),
+        [(flac.clone(), "flac.flac".to_string(), vec![flac.clone()])]
+    );
+    assert_eq!(plan.files, 3);
+}
+
+#[test]
+fn files_directly_in_music_and_a_folder_of_one_file_keep_an_item_per_file() {
+    let s = setup();
+    s.watch.put_foreign_fixture("Music/a.mp3", "untagged.mp3");
+    s.watch.put_foreign_fixture("Music/b.ogg", "untagged.ogg");
+    s.watch
+        .put_foreign_fixture("Music/Tapes/Single/c.mp3", "untagged.mp3");
+
+    let plan = s.plan(&with_paths(
+        ids(&[]),
+        &["Music/a.mp3", "Music/b.ogg", "Music/Tapes/Single/c.mp3"],
+        true,
+    ));
+
+    assert_eq!(
+        only_copies(&plan),
+        [
+            (
+                "Music/a.mp3".to_string(),
+                "a.mp3".to_string(),
+                vec!["Music/a.mp3".to_string()]
+            ),
+            (
+                "Music/b.ogg".to_string(),
+                "b.ogg".to_string(),
+                vec!["Music/b.ogg".to_string()]
+            ),
+            (
+                "Music/Tapes/Single/c.mp3".to_string(),
+                "c.mp3".to_string(),
+                vec!["Music/Tapes/Single/c.mp3".to_string()]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_album_ticked_in_the_library_and_its_watch_folder_ticked_in_the_pane_is_planned_once() {
+    let s = setup();
+    s.copy(&[ALBUM]);
+
+    let plan = s.plan(&with_paths(
+        ids(&[ALBUM]),
+        &[MORNING_ON_WATCH, EVENING_ON_WATCH],
+        false,
+    ));
+
+    assert_eq!(
+        items(&plan),
+        [(
+            ALBUM.to_string(),
+            "First Light".to_string(),
+            vec![MORNING_ON_WATCH.to_string(), EVENING_ON_WATCH.to_string()]
+        )]
+    );
+    assert_eq!((plan.files, plan.bytes), (2, 2 * 32_768));
+}
+
+#[test]
+fn a_watch_folder_ticked_whole_is_removed_with_its_key_and_the_report_has_one_item_for_it() {
+    let s = setup();
+    s.copy(&[ALBUM, RAIN]);
+    let whole = with_paths(ids(&[]), &[MORNING_ON_WATCH, EVENING_ON_WATCH], false);
+    let key = s.plan(&whole).key;
+
+    assert_ne!(
+        s.plan(&with_paths(ids(&[]), &[MORNING_ON_WATCH], false))
+            .key,
+        key,
+        "one file fewer"
+    );
+
+    let report = s.remove_with_key(&whole, &key);
+
+    assert_eq!(report.state, RunState::Done, "{}", report.line);
+    assert_eq!(s.on_watch(), [RAIN_ON_WATCH]);
+    let one: Vec<(&str, &str, remove::Step)> = report
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.name.as_str(), i.step))
+        .collect();
+    assert_eq!(one, [(ALBUM_FOLDER, "First Light", remove::Step::Removed)]);
+    assert_eq!(
+        steps(&report),
+        [
+            (MORNING_ON_WATCH.to_string(), remove::Step::Removed),
+            (EVENING_ON_WATCH.to_string(), remove::Step::Removed),
+        ]
+    );
+    assert!(
+        report.line.starts_with("2 of 2 removed. "),
+        "{}",
+        report.line
+    );
+}
+
+#[test]
+fn a_file_of_a_folded_watch_folder_the_watch_refuses_is_named_under_that_one_item_and_the_others_go()
+ {
+    let s = setup();
+    s.copy(&[ALBUM]);
+
+    let report = s.remove_hooked(
+        &with_paths(ids(&[]), &[MORNING_ON_WATCH, EVENING_ON_WATCH], false),
+        |session| {
+            session.on_delete(|name| {
+                (name == "1.mp3")
+                    .then(|| WatchError::Refused(Refusal::Other("access denied".into())))
+            })
+        },
+    );
+
+    assert_eq!(report.state, RunState::Done);
+    assert_eq!(s.on_watch(), [MORNING_ON_WATCH]);
+    assert_eq!(report.items.len(), 1);
+    let album = &report.items[0];
+    assert_eq!(album.id, ALBUM_FOLDER);
+    assert_eq!(album.step, remove::Step::Refused);
+    assert_eq!(
+        album.why.as_deref(),
+        Some("the watch refused: access denied")
+    );
+    assert_eq!(
+        steps(&report),
+        [
+            (MORNING_ON_WATCH.to_string(), remove::Step::Refused),
+            (EVENING_ON_WATCH.to_string(), remove::Step::Removed),
+        ]
+    );
+}
+
+#[test]
+fn the_episodes_of_one_show_ticked_whole_are_one_item_of_kind_podcast() {
+    let s = setup();
+    s.watch
+        .put_foreign_fixture("Podcasts/Talk/a.mp3", "untagged.mp3");
+    s.watch
+        .put_foreign_fixture("Podcasts/Talk/b.mp3", "untagged.ogg");
+
+    let plan = s.plan(&with_paths(
+        ids(&[]),
+        &["Podcasts/Talk/a.mp3", "Podcasts/Talk/b.mp3"],
+        true,
+    ));
+
+    assert_eq!(
+        only_copies(&plan),
+        [(
+            "Podcasts/Talk".to_string(),
+            "Talk".to_string(),
+            vec![
+                "Podcasts/Talk/a.mp3".to_string(),
+                "Podcasts/Talk/b.mp3".to_string()
+            ]
+        )]
+    );
+    assert_eq!(plan.only_copies.items[0].kind, library::Kind::Podcast);
+}
+
+#[test]
+fn a_list_ticked_in_a_watch_folder_ticked_whole_stays_an_item_of_its_own() {
+    let s = setup();
+    s.watch
+        .put_foreign_fixture("Music/Tapes/Demo/a.mp3", "untagged.mp3");
+    s.watch
+        .put_foreign_fixture("Music/Tapes/Demo/b.mp3", "untagged.ogg");
+    s.watch
+        .put_foreign("Music/Tapes/Demo/Mix.m3u8", b"0:/MUSIC/A.MP3\r\n");
+
+    let plan = s.plan(&with_paths(
+        ids(&[]),
+        &[
+            "Music/Tapes/Demo/a.mp3",
+            "Music/Tapes/Demo/Mix.m3u8",
+            "Music/Tapes/Demo/b.mp3",
+        ],
+        true,
+    ));
+
+    assert_eq!(
+        only_copies(&plan),
+        [
+            (
+                "Music/Tapes/Demo".to_string(),
+                "Demo".to_string(),
+                vec![
+                    "Music/Tapes/Demo/a.mp3".to_string(),
+                    "Music/Tapes/Demo/b.mp3".to_string()
+                ]
+            ),
+            (
+                "Music/Tapes/Demo/Mix.m3u8".to_string(),
+                "Mix".to_string(),
+                vec!["Music/Tapes/Demo/Mix.m3u8".to_string()]
+            ),
+        ]
+    );
+}

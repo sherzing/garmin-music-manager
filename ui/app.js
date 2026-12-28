@@ -224,7 +224,10 @@ const groupKey = (kind, folder) => `${kind}:${folder}`;
 
 /** The rows of a kind's section, in the order of `files`: a group of the
  * files of one folder below the kind's folder, where its first file stands,
- * when the folder holds 2 or more; every other file on its own. */
+ * when the folder holds 2 or more; every other file on its own. The plan of
+ * a removal folds a watch folder ticked whole by the same rule
+ * (`watch_folder` and `fold_watch_folders` in `src/remove.rs`): a change to
+ * one is made to both. */
 function watchRows(files) {
   const count = new Map();
   for (const f of files) count.set(folderOf(f.path), (count.get(folderOf(f.path)) || 0) + 1);
@@ -245,7 +248,9 @@ function shared(files, key) {
   return v && files.every(f => f[key] === v) ? v : '';
 }
 
-/** A group's row: its title, artist, count and size, opening to its files. */
+/** A group's row: its title, artist, count and size, opening to its files.
+ * The plan of a removal names a watch folder ticked whole by the same title
+ * (`folder_name` in `src/remove.rs`). */
 function watchGroupRow(kind, g) {
   const title = shared(g.files, 'album') || fileName(g.folder);
   const artist = shared(g.files, 'artist');

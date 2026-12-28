@@ -49,10 +49,12 @@ pub struct PlannedFile {
     pub size: u64,
 }
 
-/// One pick with its files on the watch.
+/// One pick with its files on the watch: what the library ticked, a file
+/// or list ticked in the watch pane, or a watch folder ticked whole there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlannedItem {
-    /// The library id, or the watch path for a pick in the watch pane.
+    /// The library id; for a pick in the watch pane the watch path of the
+    /// file or list, or of the watch folder, such as `Music/Band/Album`.
     pub id: String,
     pub kind: Kind,
     pub name: String,
@@ -64,7 +66,8 @@ pub struct PlannedItem {
 /// playlist.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct OnlyCopies {
-    /// The ticks in the watch pane for such things, in the order picked.
+    /// The ticks in the watch pane for such things, in the order picked,
+    /// the files of a watch folder ticked whole as one item.
     pub items: Vec<PlannedItem>,
     /// Whether they go: the tick of "The watch holds the only copy". Off,
     /// they stay, and they are not counted in the plan's files and bytes.
@@ -166,6 +169,12 @@ impl std::error::Error for PlanError {}
 
 /// Plans a removal of `picks` from the watch as it is `now`. `kept` holds
 /// the copy record and the record of lists this program wrote.
+///
+/// The page ticks a watch folder file by file. When every file the listing
+/// holds in a watch folder is ticked (at least 2), they are planned as one
+/// item named like its row in the watch pane, one in each part: in the
+/// library, and the watch's only copy. Files, bytes and key are those of the
+/// files, however they are folded.
 pub fn plan(
     library: &Library,
     picks: &Picks,
@@ -245,6 +254,7 @@ pub fn plan(
         items: Vec::new(),
         go: picks.only_copies,
     };
+    let from_pane = items.len();
     for wanted in &picks.watch_paths {
         if let Some(list) = now
             .playlists
@@ -295,6 +305,13 @@ pub fn plan(
             only_copies.items.push(item);
         }
     }
+    let items = fold_watch_folders(items, from_pane, now, &picks.watch_paths);
+    only_copies.items = fold_watch_folders(
+        std::mem::take(&mut only_copies.items),
+        0,
+        now,
+        &picks.watch_paths,
+    );
     let going_only_copies = if only_copies.go {
         only_copies.items.as_slice()
     } else {
@@ -494,6 +511,95 @@ fn removable_path(path: &str) -> bool {
         && KIND_FOLDERS.contains(&top.as_str())
         && (crate::library::tags::audio_extension(std::path::Path::new(name)).is_some()
             || (top == "music" && is_list_name(name)))
+}
+
+/// The watch folder of the file at `path`: the folder it lies in directly,
+/// when that is below one of the kind folders (`Music/Band/Album`,
+/// `Podcasts/Show`, `Audiobooks/Book`). None for a file directly in
+/// `Music`, `Podcasts` or `Audiobooks`. The same rule makes the rows of the
+/// watch pane (`watchRows` in `ui/app.js`): a change to one is made to both.
+fn watch_folder(path: &str) -> Option<&str> {
+    path.rsplit_once('/')
+        .map(|(folder, _)| folder)
+        .filter(|folder| folder.contains('/'))
+}
+
+/// `items` with the audio files ticked in the watch pane, those from `from`
+/// on, folded per watch folder ticked whole: a watch folder where the
+/// listing holds at least 2 files, all of them among `ticked`. The files of
+/// such a folder become one item that stands where the first of them stood,
+/// when at least 2 of them are in `items`; a single one keeps its own item.
+/// Lists stay items of their own.
+fn fold_watch_folders(
+    items: Vec<PlannedItem>,
+    from: usize,
+    now: &WatchNow,
+    ticked: &[String],
+) -> Vec<PlannedItem> {
+    let ticked: HashSet<String> = ticked.iter().map(|p| p.to_lowercase()).collect();
+    // Per watch folder in lower case: how many files the listing holds
+    // there, and whether every one of them is ticked.
+    let mut listed: HashMap<String, (usize, bool)> = HashMap::new();
+    for file in &now.files {
+        if let Some(folder) = watch_folder(&file.path) {
+            let seen = listed.entry(folder.to_lowercase()).or_insert((0, true));
+            seen.0 += 1;
+            seen.1 &= ticked.contains(&file.path.to_lowercase());
+        }
+    }
+    // The watch folder ticked whole that the item at `at` can fold into.
+    let folder_of = |at: usize, item: &PlannedItem| {
+        let path = &item.files[0].watch_path;
+        let folder = watch_folder(path)?;
+        let whole = listed
+            .get(&folder.to_lowercase())
+            .is_some_and(|&(files, all)| files >= 2 && all);
+        (at >= from && item.files.len() == 1 && !is_list_name(path) && whole)
+            .then(|| folder.to_string())
+    };
+    let mut here: HashMap<String, usize> = HashMap::new();
+    for (at, item) in items.iter().enumerate() {
+        if let Some(folder) = folder_of(at, item) {
+            *here.entry(folder.to_lowercase()).or_default() += 1;
+        }
+    }
+    let mut folded: Vec<PlannedItem> = Vec::new();
+    let mut folded_at: HashMap<String, usize> = HashMap::new();
+    for (at, item) in items.into_iter().enumerate() {
+        let Some(folder) = folder_of(at, &item).filter(|f| here[&f.to_lowercase()] >= 2) else {
+            folded.push(item);
+            continue;
+        };
+        if let Some(&first) = folded_at.get(&folder.to_lowercase()) {
+            folded[first].files.extend(item.files);
+            continue;
+        }
+        folded_at.insert(folder.to_lowercase(), folded.len());
+        folded.push(PlannedItem {
+            name: folder_name(now, &folder),
+            id: folder,
+            kind: item.kind,
+            files: item.files,
+        });
+    }
+    folded
+}
+
+/// The name of the watch folder `folder`, as its row in the watch pane
+/// gives it (`watchGroupRow` in `ui/app.js`): the album that all the files
+/// the listing holds there agree on, else the folder's last part.
+fn folder_name(now: &WatchNow, folder: &str) -> String {
+    let mut albums = now
+        .files
+        .iter()
+        .filter(|f| watch_folder(&f.path).is_some_and(|w| w.eq_ignore_ascii_case(folder)))
+        .map(|f| f.tags.album.as_deref().unwrap_or_default());
+    let first = albums.next().unwrap_or_default();
+    if !first.is_empty() && albums.all(|a| a == first) {
+        first.to_string()
+    } else {
+        file_name(folder).to_string()
+    }
 }
 
 /// The last part of a watch path.

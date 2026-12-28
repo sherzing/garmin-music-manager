@@ -4035,6 +4035,25 @@ async fn wait_group_tick(ui: &Ui, folder: &str, pressed: &str) {
     .await;
 }
 
+/// The lines of the tray's removal part for what goes, each as its name
+/// and its count; a line of what the watch holds as the only copy starts
+/// with "only copy: ".
+async fn going_lines(ui: &Ui) -> Vec<String> {
+    ui.eval(
+        "[...document.querySelectorAll('#tray-remove .steps.going .step')].map(s =>
+           (s.closest('.only') ? 'only copy: ' : '') + s.innerText.replace(/\\s+/g, ' ').trim())",
+    )
+    .await
+}
+
+/// The lines of a removal in the tray, each as its name and its step.
+async fn removal_lines(ui: &Ui) -> Vec<String> {
+    ui.eval(
+        "[...document.querySelectorAll('#tray .steps:not(.going) .step')].map(s => s.innerText.replace(/\\s+/g, ' ').trim())",
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tick_of_a_folder_on_the_watch_ticks_all_its_files_and_they_can_be_removed() {
     let ui = Ui::open(an_album_on_the_watch()).await;
@@ -4057,6 +4076,12 @@ async fn the_tick_of_a_folder_on_the_watch_ticks_all_its_files_and_they_can_be_r
     ui.wait_for_text("#tray-remove", "The watch holds the only copy")
         .await;
     ui.wait_for_text("#tray-remove", "2 files to remove.").await;
+    // Ticked whole, the folder is one line with its number of files; its
+    // one file that the watch holds the only copy of is named.
+    assert_eq!(
+        going_lines(&ui).await,
+        ["First Light 2 files", "only copy: flac.flac 1 file"]
+    );
     ui.click(r#"#tray-remove [data-act="only-copies"]"#).await;
     ui.wait_for_text("#tray-remove", "3 files to remove.").await;
     ui.click(&group("open-watch-group", FIRST_LIGHT)).await;
@@ -4069,6 +4094,11 @@ async fn the_tick_of_a_folder_on_the_watch_ticks_all_its_files_and_they_can_be_r
     let row = group_row(&ui, FIRST_LIGHT).await;
     assert!(row.contains("2 of 3 tracks ticked"), "{row}");
     ui.wait_for_text("#tray-remove", "1 file to remove.").await;
+    // Partly ticked, each file is a line of its own.
+    assert_eq!(
+        going_lines(&ui).await,
+        ["morning.mp3 1 file", "only copy: flac.flac 1 file"]
+    );
     // Partly ticked, a click ticks all; all ticked, a click unticks all.
     ui.click(&group("pick-watch-group", FIRST_LIGHT)).await;
     wait_group_tick(&ui, FIRST_LIGHT, "true").await;
@@ -4111,6 +4141,10 @@ async fn the_tick_of_a_folder_on_the_watch_ticks_all_its_files_and_they_can_be_r
     for path in &album {
         assert!(!on_the_watch(&ui, path), "{path} is still on the watch");
     }
+    assert_eq!(
+        removal_lines(&ui).await,
+        ["First Light removed", "flac.flac removed"]
+    );
     ui.wait_until(
         "the album's row is gone",
         &format!(
@@ -4121,6 +4155,14 @@ async fn the_tick_of_a_folder_on_the_watch_ticks_all_its_files_and_they_can_be_r
     )
     .await;
     assert!(has_pane_tick(&ui, MIXTAPE_ON_WATCH).await);
+    // Closed, nothing of the folder is still ticked.
+    ui.click_button("#tray", "Close").await;
+    ui.wait_until(
+        "the tray has no removal part",
+        "!document.querySelector('#tray-remove').innerText.trim()",
+        FIVE_SECONDS,
+    )
+    .await;
     ui.close().await;
 }
 
