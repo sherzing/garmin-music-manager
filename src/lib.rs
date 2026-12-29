@@ -216,15 +216,10 @@ impl App {
         let in_use = InUseNow::new(in_use(config, &places));
         // Whenever the app takes hold of the watch, it first removes what a
         // copy cut off by an unplug left there, with the copy record of the
-        // folders in use then.
+        // folders in use then and of folders used before in this run.
         let cleaning = in_use.clone();
         let on_open = Box::new(move |session: &mut dyn crate::watch::Session| {
-            let store = cleaning.get().store.clone();
-            if let Err(error) = copy::clean_up(session, &store, &crate::watch::Stop::new()) {
-                crate::log::stderr_line(&format!(
-                    "gmm: cannot remove the part of a file an unplug left: {error}"
-                ));
-            }
+            cleaning.clean_up(session);
         });
         let keeper = Keeper::start(Box::new(watch), timing, on_open, log.clone());
         let tools = copy::Tools {

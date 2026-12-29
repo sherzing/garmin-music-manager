@@ -8,13 +8,15 @@ mod common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use garmin_music_manager::desktop::{self, ChooseFolder, Desktop, Opened, Options};
-use garmin_music_manager::watch::Watch;
 use garmin_music_manager::watch::simulated::SimulatedWatch;
+use garmin_music_manager::watch::{
+    Handle, Object, Refusal, Session, Space, Stop, Watch, WatchError,
+};
 use serde_json::{Value, json};
 
 /// A port no program listens on now.
@@ -53,25 +55,87 @@ fn open(dir: &Path, config: &Path, choose: Option<ChooseFolder>) -> (Desktop, Si
 }
 
 /// The simulated watch, counting how often a session is opened on it.
+/// While `refuse_a_list` is set, the next listing in a session is refused
+/// with a general error (and the switch is cleared); the session goes on.
 struct Counted {
     watch: SimulatedWatch,
     opens: Arc<AtomicUsize>,
+    refuse_a_list: Arc<AtomicBool>,
 }
 
 impl Watch for Counted {
     fn open(
         &self,
         limits: garmin_music_manager::watch::Limits,
-    ) -> Result<
-        Box<dyn garmin_music_manager::watch::Session>,
-        garmin_music_manager::watch::WatchError,
-    > {
+    ) -> Result<Box<dyn Session>, WatchError> {
         self.opens.fetch_add(1, Ordering::SeqCst);
-        self.watch.open(limits)
+        let inner = self.watch.open(limits)?;
+        Ok(Box::new(RefusingAList {
+            inner,
+            refuse: self.refuse_a_list.clone(),
+        }))
     }
 
     fn is_simulated(&self) -> bool {
         true
+    }
+}
+
+/// A session that hands every call on, but refuses one listing when told.
+struct RefusingAList {
+    inner: Box<dyn Session>,
+    refuse: Arc<AtomicBool>,
+}
+
+impl Session for RefusingAList {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    fn space(&mut self, stop: &Stop) -> Result<Space, WatchError> {
+        self.inner.space(stop)
+    }
+
+    fn list(&mut self, folder: Handle, stop: &Stop) -> Result<Vec<Object>, WatchError> {
+        if self.refuse.swap(false, Ordering::SeqCst) {
+            return Err(WatchError::Refused(Refusal::Other(
+                "General error".to_string(),
+            )));
+        }
+        self.inner.list(folder, stop)
+    }
+
+    fn create_folder(
+        &mut self,
+        parent: Handle,
+        name: &str,
+        stop: &Stop,
+    ) -> Result<Handle, WatchError> {
+        self.inner.create_folder(parent, name, stop)
+    }
+
+    fn send(
+        &mut self,
+        parent: Handle,
+        name: &str,
+        size: u64,
+        data: &mut dyn std::io::Read,
+        stop: &Stop,
+    ) -> Result<Handle, WatchError> {
+        self.inner.send(parent, name, size, data, stop)
+    }
+
+    fn delete(&mut self, object: Handle, stop: &Stop) -> Result<(), WatchError> {
+        self.inner.delete(object, stop)
+    }
+
+    fn read(
+        &mut self,
+        object: Handle,
+        out: &mut dyn std::io::Write,
+        stop: &Stop,
+    ) -> Result<(), WatchError> {
+        self.inner.read(object, out, stop)
     }
 }
 
@@ -81,9 +145,27 @@ fn open_counting_opens(
     config: &Path,
     choose: Option<ChooseFolder>,
 ) -> (Desktop, SimulatedWatch, u16, Arc<AtomicUsize>) {
+    let (desktop, watch, port, opens, _refuse) = open_with_switches(dir, config, choose);
+    (desktop, watch, port, opens)
+}
+
+/// Like [`open`], with how often a session was opened on the watch and
+/// the switch that refuses the next listing.
+fn open_with_switches(
+    dir: &Path,
+    config: &Path,
+    choose: Option<ChooseFolder>,
+) -> (
+    Desktop,
+    SimulatedWatch,
+    u16,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+) {
     let watch = SimulatedWatch::with_capacity(&dir.join("watch"), 10_000_000).unwrap();
     let opens = Arc::new(AtomicUsize::new(0));
-    let (maker, counter) = (watch.clone(), opens.clone());
+    let refuse_a_list = Arc::new(AtomicBool::new(false));
+    let (maker, counter, refuse) = (watch.clone(), opens.clone(), refuse_a_list.clone());
     let options = Options {
         port: free_port(),
         places: common::places(dir),
@@ -100,6 +182,7 @@ fn open_counting_opens(
             Box::new(Counted {
                 watch: maker.clone(),
                 opens: counter.clone(),
+                refuse_a_list: refuse.clone(),
             })
         },
         options,
@@ -117,7 +200,7 @@ fn open_counting_opens(
         .unwrap()
         .parse()
         .unwrap();
-    (desktop, watch, port, opens)
+    (desktop, watch, port, opens, refuse_a_list)
 }
 
 /// One HTTP request to this computer's `port`, the way the page in the
@@ -513,13 +596,29 @@ fn saving_the_same_folders_again_leaves_the_file_untouched_and_scans_again() {
 /// The desktop app over the filter library (see `common::filter_library`),
 /// scanned and holding the simulated watch.
 fn open_over_the_library(dir: &Path) -> (Desktop, SimulatedWatch, u16, PathBuf, String) {
+    let (desktop, watch, port, config, text, _refuse) = open_over_the_library_with_switch(dir);
+    (desktop, watch, port, config, text)
+}
+
+/// Like [`open_over_the_library`], with the switch that refuses the next
+/// listing on the watch.
+fn open_over_the_library_with_switch(
+    dir: &Path,
+) -> (
+    Desktop,
+    SimulatedWatch,
+    u16,
+    PathBuf,
+    String,
+    Arc<AtomicBool>,
+) {
     let text = format!("{}{}", common::filter_library(dir), quiet_server());
     let config = config_file(dir, &text);
-    let (desktop, watch, port) = open(dir, &config, None);
+    let (desktop, watch, port, _opens, refuse) = open_with_switches(dir, &config, None);
     wait_for(port, "/api/status", |s| {
         s["scan"]["scans_finished"] == 1 && s["watch"]["state"] == "plugged_in"
     });
-    (desktop, watch, port, config, text)
+    (desktop, watch, port, config, text, refuse)
 }
 
 /// Starts a copy of `ids` and waits until it sends its first file.
@@ -799,4 +898,382 @@ fn a_config_file_that_names_no_folder_needs_setup() {
 
     assert_eq!(folders["needs_setup"], true, "{folders}");
     assert_eq!(folders["suggested_music"], Value::Null, "{folders}");
+}
+
+/// The files below the simulated watch's music folder (in `dir/watch`)
+/// with their sizes, sorted.
+fn music_on_watch(dir: &Path) -> Vec<(String, u64)> {
+    let top = dir.join("watch");
+    let mut found = Vec::new();
+    let mut folders = vec![top.join("Music")];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+            } else {
+                let rel = entry.path().strip_prefix(&top).unwrap().to_path_buf();
+                let size = entry.metadata().unwrap().len();
+                found.push((rel.to_string_lossy().replace('\\', "/"), size));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Rain Song (rain.mp3, 1467 bytes), then the album First Light.
+const RAIN_THEN_ALBUM: [&str; 3] = [
+    "music:rain.mp3",
+    "music:Band/First Light/1.mp3",
+    "music:Band/First Light/2.mp3",
+];
+
+/// The desktop app over the filter library after a copy the cable was
+/// pulled from in the middle of Morning Song (1.mp3, cut after 500
+/// bytes): the copy waited for the watch and ended. The watch stays out.
+fn after_a_copy_cut_by_an_unplug(dir: &Path) -> (Desktop, SimulatedWatch, u16) {
+    let (desktop, watch, port, _refuse) = after_a_copy_cut_by_an_unplug_with_switch(dir);
+    (desktop, watch, port)
+}
+
+/// Like [`after_a_copy_cut_by_an_unplug`], with the switch that refuses
+/// the next listing on the watch.
+fn after_a_copy_cut_by_an_unplug_with_switch(
+    dir: &Path,
+) -> (Desktop, SimulatedWatch, u16, Arc<AtomicBool>) {
+    let (desktop, watch, port, _config, _text, refuse) = open_over_the_library_with_switch(dir);
+    watch.unplug_after_bytes(1467 + 500);
+    let (code, copy) = post(port, "/api/copy", json!({ "ids": RAIN_THEN_ALBUM }));
+    assert_eq!(code, 202, "{copy}");
+    let ended = wait_for(port, "/api/copy", |c| c["state"] != "running");
+    assert_eq!(ended["state"], "stopped", "{ended}");
+    assert_eq!(ended["reason"], "The watch was unplugged.", "{ended}");
+    assert_eq!(
+        music_on_watch(dir),
+        [
+            ("Music/Fixture Band/First Light/1.mp3".to_string(), 500),
+            ("Music/Other Band/Second Wind/rain.mp3".to_string(), 1467),
+        ],
+        "the part of Morning Song is on the watch"
+    );
+    (desktop, watch, port, refuse)
+}
+
+/// Changes the music folder to `music` (podcasts and books none) and waits
+/// until the new library is scanned.
+fn change_the_music_folder(port: u16, music: &Path) {
+    let (code, answer) = post(
+        port,
+        "/api/folders",
+        json!({ "music": [music.to_str().unwrap()] }),
+    );
+    assert_eq!(code, 200, "{answer}");
+    wait_for(port, "/api/status", |s| {
+        s["scan"]["running"] == false && s["library"]["music"][0]["path"] == music.to_str().unwrap()
+    });
+}
+
+/// Bead d0p: the part of a file an unplug left is removed when the watch
+/// is back, even though the folders were changed in between so that the
+/// copy record moved; the file that arrived whole is not touched.
+#[test]
+fn the_part_an_unplug_left_is_removed_when_the_watch_is_back_after_a_change_of_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let (desktop, watch, port) = after_a_copy_cut_by_an_unplug(dir.path());
+    let other = dir.path().join("other");
+    common::put(&other, "rain.mp3", "rain.mp3");
+    change_the_music_folder(port, &other);
+
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    let on_watch = music_on_watch(dir.path());
+    desktop.quit();
+
+    assert_eq!(
+        on_watch,
+        [("Music/Other Band/Second Wind/rain.mp3".to_string(), 1467)]
+    );
+}
+
+/// Bead d0p: once the part an unplug left is removed, a copy from the new
+/// folders does not send under its name again (the watch may drop a file
+/// sent under a name deleted before): it gets a new file name.
+#[test]
+fn after_a_change_of_folders_a_copy_does_not_use_the_name_of_the_part_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (desktop, watch, port) = after_a_copy_cut_by_an_unplug(dir.path());
+    let other = dir.path().join("other");
+    common::put(&other, "Band/First Light/1.mp3", "morning.mp3");
+    change_the_music_folder(port, &other);
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+
+    let (code, copy) = post(
+        port,
+        "/api/copy",
+        json!({ "ids": ["music:Band/First Light"] }),
+    );
+    assert_eq!(code, 202, "{copy}");
+    let ended = wait_for(port, "/api/copy", |c| c["state"] != "running");
+    let on_watch = music_on_watch(dir.path());
+    desktop.quit();
+
+    assert_eq!(ended["line"], "1 of 1 copied.", "{ended}");
+    assert_eq!(
+        on_watch,
+        [
+            ("Music/Fixture Band/First Light/1-2.mp3".to_string(), 1472),
+            ("Music/Other Band/Second Wind/rain.mp3".to_string(), 1467),
+        ]
+    );
+}
+
+/// Bead d0p: a file at the noted path that is whole (exactly the size of
+/// the file sent) arrived although the send was cut: after a change of
+/// folders it stays on the watch when the watch is back.
+#[test]
+fn a_whole_file_at_the_path_of_a_cut_send_stays_after_a_change_of_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let (desktop, watch, port) = after_a_copy_cut_by_an_unplug(dir.path());
+    // The rest of Morning Song arrived before the cable was out.
+    std::fs::copy(
+        common::fixture("morning.mp3"),
+        dir.path()
+            .join("watch/Music/Fixture Band/First Light/1.mp3"),
+    )
+    .unwrap();
+    let other = dir.path().join("other");
+    common::put(&other, "rain.mp3", "rain.mp3");
+    change_the_music_folder(port, &other);
+
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    let on_watch = music_on_watch(dir.path());
+    desktop.quit();
+
+    assert_eq!(
+        on_watch,
+        [
+            ("Music/Fixture Band/First Light/1.mp3".to_string(), 1472),
+            ("Music/Other Band/Second Wind/rain.mp3".to_string(), 1467),
+        ]
+    );
+}
+
+/// Bead d0p: the send an unplug cut is settled once. After its part was
+/// removed, a file put at the same path later (smaller than the file that
+/// was sent) is still there when the watch is unplugged and back again.
+#[test]
+fn the_send_settled_after_a_change_of_folders_is_not_settled_again_at_the_next_plug_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (desktop, watch, port) = after_a_copy_cut_by_an_unplug(dir.path());
+    let other = dir.path().join("other");
+    common::put(&other, "rain.mp3", "rain.mp3");
+    change_the_music_folder(port, &other);
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    assert_eq!(music_on_watch(dir.path()).len(), 1, "the part is removed");
+
+    watch.unplug();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "unplugged");
+    let morning = std::fs::read(common::fixture("morning.mp3")).unwrap();
+    std::fs::write(
+        dir.path()
+            .join("watch/Music/Fixture Band/First Light/1.mp3"),
+        &morning[..300],
+    )
+    .unwrap();
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    let on_watch = music_on_watch(dir.path());
+    desktop.quit();
+
+    assert_eq!(
+        on_watch,
+        [
+            ("Music/Fixture Band/First Light/1.mp3".to_string(), 300),
+            ("Music/Other Band/Second Wind/rain.mp3".to_string(), 1467),
+        ]
+    );
+}
+
+/// Bead d0p: folders changed while no send is noted keep nothing of the
+/// folders before. The cut send was settled when the watch came back
+/// before the change; a file put at its path later is still there when the
+/// watch is unplugged and back again after the change.
+#[test]
+fn folders_changed_while_no_send_is_noted_touch_nothing_on_the_watch_at_the_next_plug_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (desktop, watch, port) = after_a_copy_cut_by_an_unplug(dir.path());
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    assert_eq!(music_on_watch(dir.path()).len(), 1, "the part is removed");
+    let other = dir.path().join("other");
+    common::put(&other, "rain.mp3", "rain.mp3");
+    change_the_music_folder(port, &other);
+
+    watch.unplug();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "unplugged");
+    let morning = std::fs::read(common::fixture("morning.mp3")).unwrap();
+    std::fs::write(
+        dir.path()
+            .join("watch/Music/Fixture Band/First Light/1.mp3"),
+        &morning[..300],
+    )
+    .unwrap();
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    let on_watch = music_on_watch(dir.path());
+    desktop.quit();
+
+    assert_eq!(
+        on_watch,
+        [
+            ("Music/Fixture Band/First Light/1.mp3".to_string(), 300),
+            ("Music/Other Band/Second Wind/rain.mp3".to_string(), 1467),
+        ]
+    );
+}
+
+/// Bead d0p: when the clean-up at taking hold of the watch fails but the
+/// session stays, a copy from the new folders still never sends under the
+/// path of the send the unplug cut, so the record of the folders before
+/// can never meet one of its files there: every file it put on the watch
+/// is still there, whole, after the next plug-in.
+#[test]
+fn a_copy_from_the_new_folders_is_safe_when_the_clean_up_at_open_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (desktop, watch, port, refuse_a_list) =
+        after_a_copy_cut_by_an_unplug_with_switch(dir.path());
+    // The watch did not keep the part.
+    std::fs::remove_file(
+        dir.path()
+            .join("watch/Music/Fixture Band/First Light/1.mp3"),
+    )
+    .unwrap();
+    // The new folders hold the same album.
+    let other = dir.path().join("other");
+    common::put(&other, "Band/First Light/1.mp3", "morning.mp3");
+    change_the_music_folder(port, &other);
+    // The clean-up at open is refused its first listing; the session stays.
+    refuse_a_list.store(true, Ordering::SeqCst);
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    assert!(!refuse_a_list.load(Ordering::SeqCst), "nothing was listed");
+
+    let (code, copy) = post(
+        port,
+        "/api/copy",
+        json!({ "ids": ["music:Band/First Light"] }),
+    );
+    assert_eq!(code, 202, "{copy}");
+    let ended = wait_for(port, "/api/copy", |c| c["state"] != "running");
+    assert_eq!(ended["line"], "1 of 1 copied.", "{ended}");
+    let copied = ended["items"][0]["files"][0]["watch_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    watch.unplug();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "unplugged");
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    let on_watch = music_on_watch(dir.path());
+    desktop.quit();
+
+    assert_ne!(copied, "Music/Fixture Band/First Light/1.mp3");
+    assert_eq!(
+        on_watch,
+        [
+            (copied, 1472),
+            ("Music/Other Band/Second Wind/rain.mp3".to_string(), 1467),
+        ]
+    );
+}
+
+/// Bead d0p: a list whose send an unplug cut is settled only with the
+/// folders it was sent from. The rule for a list ("whatever is at its path
+/// is its own") holds at the cut, not later against other folders: after a
+/// change of folders, the list the new folders write under the same name
+/// stays on the watch, even when the clean-up at open failed and the watch
+/// is unplugged and back again after their copy.
+#[test]
+fn the_list_of_the_new_folders_stays_when_a_list_send_was_cut_before_the_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let playlists = dir.path().join("share/Playlists");
+    common::put_text(
+        &playlists,
+        "Road Trip.m3u8",
+        "../Music/Band/First Light/2.mp3\n../Music/rain.mp3\n",
+    );
+    let text = format!(
+        "{}playlists = [{:?}]\n{}",
+        common::filter_library(dir.path()),
+        playlists.to_str().unwrap(),
+        quiet_server()
+    );
+    let config = config_file(dir.path(), &text);
+    let (desktop, watch, port, _opens, refuse_a_list) =
+        open_with_switches(dir.path(), &config, None);
+    wait_for(port, "/api/status", |s| {
+        s["scan"]["scans_finished"] == 1 && s["watch"]["state"] == "plugged_in"
+    });
+    // Both tracks arrive (1472 and 1467 bytes); the list is cut after 20.
+    watch.unplug_after_bytes(1472 + 1467 + 20);
+    let (code, copy) = post(
+        port,
+        "/api/copy",
+        json!({ "ids": ["playlist:Road Trip.m3u8"] }),
+    );
+    assert_eq!(code, 202, "{copy}");
+    let ended = wait_for(port, "/api/copy", |c| c["state"] != "running");
+    assert_eq!(ended["state"], "stopped", "{ended}");
+    let list_on_watch = dir.path().join("watch/Music/Road Trip.m3u8");
+    assert_eq!(std::fs::metadata(&list_on_watch).unwrap().len(), 20);
+    // The watch did not keep the part of the list.
+    std::fs::remove_file(&list_on_watch).unwrap();
+    // The new folders have a playlist of the same name.
+    let other = dir.path().join("other");
+    common::put(&other, "Music/Band/First Light/1.mp3", "morning.mp3");
+    common::put_text(
+        &other.join("Playlists"),
+        "Road Trip.m3u8",
+        "../Music/Band/First Light/1.mp3\n",
+    );
+    let (code, answer) = post(
+        port,
+        "/api/folders",
+        json!({
+            "music": [other.join("Music").to_str().unwrap()],
+            "playlists": [other.join("Playlists").to_str().unwrap()],
+        }),
+    );
+    assert_eq!(code, 200, "{answer}");
+    wait_for(port, "/api/status", |s| {
+        s["scan"]["running"] == false
+            && s["library"]["music"][0]["path"] == other.join("Music").to_str().unwrap()
+    });
+    refuse_a_list.store(true, Ordering::SeqCst);
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    assert!(!refuse_a_list.load(Ordering::SeqCst), "nothing was listed");
+
+    let (code, copy) = post(
+        port,
+        "/api/copy",
+        json!({ "ids": ["playlist:Road Trip.m3u8"] }),
+    );
+    assert_eq!(code, 202, "{copy}");
+    let ended = wait_for(port, "/api/copy", |c| c["state"] != "running");
+    assert_eq!(ended["playlists"][0]["list"], "written", "{ended}");
+    watch.unplug();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "unplugged");
+    watch.plug_in();
+    wait_for(port, "/api/status", |s| s["watch"]["state"] == "plugged_in");
+    let list = std::fs::read_to_string(&list_on_watch);
+    desktop.quit();
+
+    assert_eq!(list.unwrap(), "0:/MUSIC/FIXTURE BAND/FIRST LIGHT/1.MP3\r\n");
 }

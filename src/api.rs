@@ -93,22 +93,94 @@ pub(crate) struct InUse {
 /// The [`InUse`] now. Shared with the watch keeper's clean-up, which takes
 /// the store that is current when it runs.
 #[derive(Clone)]
-pub(crate) struct InUseNow(Arc<std::sync::RwLock<Arc<InUse>>>);
+pub(crate) struct InUseNow {
+    now: Arc<std::sync::RwLock<Arc<InUse>>>,
+    /// The copy records of folders no longer in use that still note a
+    /// send of audio under way, kept until that send is settled. In memory
+    /// only, for this run of the app. Never one that notes a list: a list
+    /// is settled by "whatever is at its path is its own", which holds at
+    /// the cut but not against other folders, which may write a list of
+    /// the same name there. A list cut before a change of folders is
+    /// settled once its folders are in use again.
+    before: Arc<std::sync::Mutex<Vec<Arc<Store>>>>,
+}
 
 impl InUseNow {
     pub fn new(in_use: InUse) -> InUseNow {
-        InUseNow(Arc::new(std::sync::RwLock::new(Arc::new(in_use))))
+        InUseNow {
+            now: Arc::new(std::sync::RwLock::new(Arc::new(in_use))),
+            before: Default::default(),
+        }
     }
 
     pub fn get(&self) -> Arc<InUse> {
-        self.0.read().unwrap().clone()
+        self.now.read().unwrap().clone()
     }
 
     /// Puts `in_use` in place; the one before ends once the last request
-    /// that holds it is done.
+    /// that holds it is done. Its copy record is kept while it notes a send
+    /// of audio under way (never a list, see `before`), so the next
+    /// clean-up still settles that send. The path of every kept note goes
+    /// among the names never used again of the record now in use, so no
+    /// copy from these folders sends under it and a kept record never meets
+    /// one of their files there. Reads the state files, so not on the async
+    /// runtime.
     pub fn set(&self, in_use: InUse) {
-        *self.0.write().unwrap() = Arc::new(in_use);
+        let store = in_use.store.clone();
+        let gone = std::mem::replace(&mut *self.now.write().unwrap(), Arc::new(in_use));
+        let mut before = self.before.lock().unwrap();
+        if audio_send(&gone.store).is_some() && !before.iter().any(|s| Arc::ptr_eq(s, &gone.store))
+        {
+            before.push(gone.store.clone());
+        }
+        for kept in before.iter() {
+            if let Some(sending) = audio_send(kept)
+                && let Err(error) = store.add_deleted(&sending.watch_path)
+            {
+                crate::log::stderr_line(&format!("gmm: cannot keep the copy record: {error}"));
+            }
+        }
     }
+
+    /// Settles every send under way that a cut-off copy left noted, when
+    /// the app takes hold of the watch: first with the copy record in use,
+    /// then with each one kept from folders used before. A kept record is
+    /// let go once its send is settled; one the watch failed for stays for
+    /// the next time.
+    pub fn clean_up(&self, session: &mut dyn crate::watch::Session) {
+        let stop = crate::watch::Stop::new();
+        let store = self.get().store.clone();
+        if let Err(error) = crate::copy::clean_up(session, &store, &stop) {
+            cannot_clean_up(&error);
+        }
+        let before = self.before.lock().unwrap().clone();
+        for kept in before {
+            // Only a send of audio; a list noted there now is not this
+            // record's to settle (the record in use may share its file).
+            if audio_send(&kept).is_some()
+                && let Err(error) = crate::copy::clean_up(session, &kept, &stop)
+            {
+                cannot_clean_up(&error);
+            }
+            if audio_send(&kept).is_none() {
+                self.before
+                    .lock()
+                    .unwrap()
+                    .retain(|s| !Arc::ptr_eq(s, &kept));
+            }
+        }
+    }
+}
+
+/// The send of audio `store` notes as under way, if any.
+fn audio_send(store: &Store) -> Option<crate::store::Sending> {
+    store.sending_now().filter(|sending| !sending.list)
+}
+
+fn cannot_clean_up(error: &crate::watch::WatchError) {
+    crate::log::stderr_line(&format!(
+        "gmm: cannot remove the part of a file an unplug left: {error}"
+    ));
 }
 
 pub(crate) struct AppState {
